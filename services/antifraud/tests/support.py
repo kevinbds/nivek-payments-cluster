@@ -1,6 +1,7 @@
 """The real broker, the real telemetry service and the service as processes."""
 
 import asyncio
+import atexit
 import json
 import os
 import signal
@@ -8,7 +9,6 @@ import subprocess
 import sys
 import tempfile
 import time
-import unittest
 import urllib.error
 import urllib.parse
 import urllib.request
@@ -17,8 +17,10 @@ from datetime import UTC, datetime
 from functools import cache
 from pathlib import Path
 from socket import socket
-from typing import Any
+from typing import Any, overload
 from uuid import uuid4
+
+from antifraud.velocity import Conflict
 
 HERE = Path(__file__).parent
 SERVICE = HERE.parent
@@ -29,7 +31,7 @@ def peer() -> str:
     """The Go side of the tests, built once."""
     binary = Path(tempfile.gettempdir()) / f"antifraud-peer-{os.getpid()}"
     subprocess.run(["go", "build", "-o", str(binary), "./services/antifraud/tests/peer"], cwd=SERVICE.parent.parent, check=True)
-    unittest.addModuleCleanup(binary.unlink)
+    atexit.register(binary.unlink)
     return str(binary)
 
 
@@ -105,7 +107,11 @@ def fetch(url: str, method: str = "GET", body: bytes | None = None) -> tuple[int
             return err.code, err.read().decode()
 
 
-async def until[T](what: str, check: Callable[[], Awaitable[T] | T], seconds: float = 20) -> T:
+@overload
+async def until[T](what: str, check: Callable[[], Awaitable[T | None]], seconds: float = 20) -> T: ...
+@overload
+async def until[T](what: str, check: Callable[[], T | None], seconds: float = 20) -> T: ...
+async def until(what: str, check: Callable[[], Any], seconds: float = 20) -> Any:
     """The first answer of `check` that is not false."""
     end = time.monotonic() + seconds
     while True:
@@ -117,6 +123,26 @@ async def until[T](what: str, check: Callable[[], Awaitable[T] | T], seconds: fl
         if time.monotonic() > end:
             raise AssertionError(f"timeout: {what}")
         await asyncio.sleep(0.02)
+
+
+class MemoryBucket:
+    """velocity.Bucket without a broker."""
+
+    def __init__(self) -> None:
+        self.keys: dict[str, tuple[bytes, int]] = {}
+        self.writes = 0
+
+    async def get(self, key: str) -> tuple[bytes, int] | None:
+        await asyncio.sleep(0)
+        return self.keys.get(key)
+
+    async def put(self, key: str, value: bytes, revision: int) -> int:
+        await asyncio.sleep(0)
+        if self.keys.get(key, (b"", 0))[1] != revision:
+            raise Conflict(key)
+        self.writes += 1
+        self.keys[key] = value, self.writes
+        return self.writes
 
 
 def payment(**changes: Any) -> dict[str, Any]:

@@ -16,10 +16,9 @@ import nats
 from nats.aio.client import Client
 from nats.aio.msg import Msg
 from nats.errors import Error as NatsError
-from nats.errors import NoRespondersError
 from nats.js import JetStreamContext
 from nats.js.api import AckPolicy, ConsumerConfig, DiscardPolicy, StorageType, StreamConfig
-from nats.js.errors import APIError, BadRequestError, KeyWrongLastSequenceError, NotFoundError
+from nats.js.errors import APIError, BadRequestError, KeyWrongLastSequenceError, NotFoundError, ServiceUnavailableError
 from nats.js.kv import KeyValue
 
 from .telemetry import Telemetry
@@ -79,7 +78,7 @@ async def eventually[T](what: str, attempt: Callable[[], Awaitable[T]]) -> T:
             async with asyncio.timeout(10):
                 return await attempt()
         except (NatsError, OSError, TimeoutError) as err:
-            if isinstance(err, APIError) and err.code not in (404, 503):
+            if isinstance(err, APIError) and not isinstance(err, (NotFoundError, ServiceUnavailableError)):
                 raise
             if not said and time.monotonic() - since > 5:
                 said = True
@@ -141,11 +140,13 @@ class Worker:
                 break
             fetch = asyncio.ensure_future(sub.fetch(1, timeout=5))
             stopping = asyncio.ensure_future(self._stop.wait())
-            await asyncio.wait([fetch, stopping], return_when=asyncio.FIRST_COMPLETED)
-            stopping.cancel()
-            if not fetch.done():
-                # The broker takes back what it may have sent after AckWait.
+            try:
+                await asyncio.wait([fetch, stopping], return_when=asyncio.FIRST_COMPLETED)
+            finally:
+                stopping.cancel()
+                # Nothing happens when it is done. Otherwise the broker takes back what it may have sent after AckWait.
                 fetch.cancel()
+            if not fetch.done():
                 await asyncio.wait([fetch])
                 break
             try:
@@ -155,7 +156,8 @@ class Worker:
                 continue
             except (NatsError, OSError) as err:
                 log.warning("cannot read the queue", extra={"consumer": self._spec.name, "err": repr(err)})
-                if isinstance(err, (NoRespondersError, NotFoundError)):
+                # Nobody answers for this consumer. A broker that starts looks the same for a moment.
+                if isinstance(err, (ServiceUnavailableError, NotFoundError)):
                     silent += 1
                     if silent == 5:
                         raise RuntimeError(f"consumer {self._spec.name} is gone") from err

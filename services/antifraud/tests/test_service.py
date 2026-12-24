@@ -11,6 +11,7 @@ import nats
 from nats.aio.client import Client
 from nats.errors import Error as NatsError
 from nats.js import JetStreamContext
+from nats.js.api import RawStreamMsg
 from nats.js.errors import NotFoundError
 
 from tests.support import SERVICE, Backend, Pod, fetch, payment, peer, until
@@ -136,6 +137,39 @@ class ServiceTest(unittest.IsolatedAsyncioTestCase):
         other = await self.scored(await self.request(payment(customer_id="cust.2", device_id="phone.2")))
         self.assertEqual(other["decision"], "approve")
 
+    async def test_the_model_over_http(self) -> None:
+        closed = await self.start("closed")
+        for path, method in (("/v1/model", "PUT"), ("/v1/model/rollback", "POST")):
+            self.assertEqual(closed.call(path, method, b"")[0], 403)
+        self.assertEqual(closed.stop(), 0)
+
+        pod = await self.start(MODEL_UPLOAD="true")
+        other = await self.start("antifraud-2", MODEL_UPLOAD="true")
+        builtin = json.loads(pod.call("/v1/model")[1])
+        self.assertTrue(builtin["builtin"] and builtin["upload"] and "def score(" in builtin["source"])
+        self.assertEqual(pod.call("/v1/model/rollback", "POST", b"")[0], 409)
+
+        status, body = pod.call("/v1/model", "PUT", b"def score(p, v): return 0, []")
+        refused = json.loads(body)
+        self.assertEqual((status, refused["model"], refused["test"]["fraud_caught"]), (422, builtin["model"], 0))
+        self.assertIn("catches 0%", refused["error"])
+        self.assertEqual(pod.call("/v1/model", "PUT", b"\xff")[0], 422)
+        self.assertEqual(pod.call("/v1/model", "DELETE")[0], 405)
+
+        # It passes the test set, and then a merchant arrives that was not in it.
+        fragile = builtin["source"].replace('NAME = "logistic-1"', 'NAME = "fragile"').replace(
+            "    found = signals(payment, velocity)", "    if payment.merchant_id == 'new':\n        raise KeyError('new')\n    found = signals(payment, velocity)")  # fmt: skip
+        status, body = pod.call("/v1/model", "PUT", fragile.encode())
+        self.assertEqual(status, 200, body)
+        active = json.loads(body)["model"]
+        await until("the other replica", lambda: json.loads(other.call("/v1/model")[1])["model"] == active)
+        self.assertEqual((await self.scored(await self.request(payment())))["model"], active)
+        self.assertEqual((await self.scored(await self.request(payment(merchant_id="new"))))["model"], builtin["model"])
+        await until("the way back everywhere", lambda: all(json.loads(p.call("/v1/model")[1])["builtin"] for p in (pod, other)))
+        rollbacks = [json.loads(p.call("/metrics.json")[1])["model"]["rollbacks"] for p in (pod, other)]
+        self.assertEqual(sum(rollbacks), 1)
+        self.assertIn("model rolled back", pod.said() + other.said())
+
     async def test_the_broker_restarts(self) -> None:
         pod = await self.start()
         await self.scored(await self.request(payment()))
@@ -185,7 +219,7 @@ class ServiceTest(unittest.IsolatedAsyncioTestCase):
         await self.request(payment(amount=-1))
         await self.scored(p)
 
-        async def buried() -> Any:
+        async def buried() -> RawStreamMsg | None:
             try:
                 return await self.js.get_last_msg("DLQ", "dlq.antifraud.payments.requested")
             except NotFoundError:

@@ -20,18 +20,17 @@ NAME = "logistic-1"
 THRESHOLD = 0.5
 """A payment with this score or more is declined."""
 
-BIAS = -11.49
+BIAS = -11.39
 
 # What each signal is worth. A weight of 1 multiplies the odds of fraud by 2.7.
 WEIGHTS = {
-    "card": 6.08,
-    "amount": 0.35,
-    "amount_above_usual": 1.4,
-    "new_device": 3.55,
-    "new_country": 2.73,
-    "many_payments": 3.4,
-    "repeated_payment": 3.62,
-    "shared_device": -0.17,
+    "card": 6.0,
+    "amount": 0.36,
+    "amount_above_usual": 1.41,
+    "new_device": 3.41,
+    "new_country": 2.77,
+    "many_payments": 3.27,
+    "repeated_payment": 3.72,
 }
 
 # Rough value of one unit in BRL, only to compare sizes.
@@ -50,7 +49,6 @@ def signals(payment: Payment, velocity: Velocity) -> dict[str, float]:
         "new_country": float(velocity.new_country),
         "many_payments": min(max(velocity.customer_payments_10m, velocity.device_payments_10m), 12) / 4,
         "repeated_payment": min(velocity.customer_repeats_10m, 8) / 4,
-        "shared_device": min(velocity.device_customers_1h, 6) / 2,
     }
 
 
