@@ -18,7 +18,9 @@ import (
 	"time"
 
 	"github.com/kevinbds/nivek-payments-cluster/internal/platform"
-	"github.com/kevinbds/nivek-payments-cluster/internal/service"
+	"go.opentelemetry.io/contrib/instrumentation/net/http/otelhttp"
+	"go.opentelemetry.io/otel/codes"
+	"go.opentelemetry.io/otel/trace"
 )
 
 // Client talks to one S3 endpoint, path style.
@@ -33,9 +35,41 @@ type Client struct {
 func FromEnv() *Client {
 	return &Client{
 		Endpoint:    strings.TrimRight(platform.Env("S3_ENDPOINT", "http://object-store:8080"), "/"),
-		HTTP:        service.HTTPClient(2 * time.Minute),
+		HTTP:        &http.Client{Timeout: 2 * time.Minute, Transport: Transport(platform.Transport())},
 		Credentials: Credentials{AccessKey: os.Getenv("AWS_ACCESS_KEY_ID"), SecretKey: os.Getenv("AWS_SECRET_ACCESS_KEY"), Region: platform.Env("AWS_REGION", "us-east-1")},
 	}
+}
+
+// Transport adds a span to each request, like service.HTTPClient, but does not
+// call an answer an error when the caller asked for it: whether an object
+// exists, or whether it is still the version that a write depends on.
+func Transport(base http.RoundTripper) http.RoundTripper {
+	return otelhttp.NewTransport(expected{base})
+}
+
+type expected struct{ http.RoundTripper }
+
+func (e expected) RoundTrip(r *http.Request) (*http.Response, error) {
+	res, err := e.RoundTripper.RoundTrip(r)
+	if err != nil {
+		return res, err
+	}
+	conditional := r.Header.Get("If-Match") != "" || r.Header.Get("If-None-Match") != ""
+	switch res.StatusCode {
+	case http.StatusNotFound:
+		if r.Method == http.MethodPut || r.Method == http.MethodPost {
+			return res, nil // there is no bucket, or no upload
+		}
+	case http.StatusPreconditionFailed, http.StatusConflict:
+		if !conditional {
+			return res, nil
+		}
+	default:
+		return res, nil
+	}
+	// Ok is final, so the error that otelhttp sets for every 4xx has no effect.
+	trace.SpanFromContext(r.Context()).SetStatus(codes.Ok, "")
+	return res, nil
 }
 
 // Error is an answer that is not a success.

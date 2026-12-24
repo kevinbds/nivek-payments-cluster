@@ -248,13 +248,15 @@ func (r *reader) commit(ctx context.Context, msgs []received) (err error) {
 		})
 	}
 	wg.Wait()
-	if failed != nil || written == 0 {
+	if failed != nil {
 		return failed
 	}
 	r.Committed.Add(int64(written))
 	r.Position.Store(last.seq)
 	// The purge is the acknowledgement. It keeps the last message, whose id
-	// proves the position of the tables, and where cdc finds its own.
+	// proves the position of the tables, and where cdc finds its own. It also
+	// runs when every row was in the lake already: whoever wrote them may have
+	// died before its purge, or lost another table of the batch.
 	return r.st.Purge(ctx, jetstream.WithPurgeSequence(last.seq))
 }
 
@@ -297,10 +299,18 @@ func (r *reader) cursor(ctx context.Context, name string) (*cursor, error) {
 	c = &cursor{table: t, stored: positionOf(t.Metadata().Current())}
 	if c.stored.seq > 0 && c.stored.id != "" {
 		m, err := r.st.GetMsg(ctx, c.stored.seq)
-		switch {
-		case err == nil && m.Header.Get(jetstream.MsgIDHeader) == c.stored.id:
+		if errors.Is(err, jetstream.ErrMsgNotFound) {
+			// If it was purged, so were the messages before it, and a purge comes
+			// after the commit of every table. This pass may still hold some that
+			// it received earlier.
+			var info *jetstream.StreamInfo
+			if info, err = r.st.Info(ctx); err == nil && info.State.FirstSeq > c.stored.seq {
+				c.skip = c.stored.seq
+			}
+		} else if err == nil && m.Header.Get(jetstream.MsgIDHeader) == c.stored.id {
 			c.skip = c.stored.seq
-		case err != nil && !errors.Is(err, jetstream.ErrMsgNotFound):
+		}
+		if err != nil {
 			return nil, err
 		}
 	}

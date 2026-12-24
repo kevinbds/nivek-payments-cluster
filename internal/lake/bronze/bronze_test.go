@@ -287,6 +287,104 @@ func TestIdleTable(t *testing.T) {
 	onceEach(t, got, 602)
 }
 
+// A writer has messages in hand while another one commits them, goes on, and
+// purges the message that would prove the position of an idle table.
+func TestPurgedUnderAWriter(t *testing.T) {
+	testkit.NATS(t)
+	url, mq := laketest.Store(t, nil), queue(t)
+	send := func(from, to int, table string) {
+		for i := from; i < to; i++ {
+			change(t, mq, table, int64(i), "c", fmt.Sprintf(`{"id":%d}`, i))
+		}
+		flush(t, mq)
+	}
+	send(0, 5, "idle")
+	send(5, 10, "busy")
+	slow, asked, release := newStream(t, url), make(chan struct{}), make(chan struct{})
+	once := sync.OnceFunc(func() { close(asked) })
+	slow.Catalog.S3.HTTP.Transport = hook(func(r *http.Request) (*http.Response, error) {
+		once() // the first thing it does with a batch is to look at the tables
+		<-release
+		return http.DefaultTransport.RoundTrip(r)
+	})
+	stopSlow := start(t, slow)
+	<-asked
+	start(t, newStream(t, url))
+	eventually(t, "the other writer", drained(t, mq))
+	send(10, 12, "busy")
+	eventually(t, "the other writer again", drained(t, mq))
+	close(release)
+	stopSlow() // finishes its batch
+	got := longs(t, url, "bronze.payments_busy", "id")
+	maps.Copy(got, longs(t, url, "bronze.payments_idle", "id"))
+	onceEach(t, got, 12)
+}
+
+// Two writers hold the same batch and each wins one of its tables, so both
+// drop it. Everything is in the lake then, and somebody still has to purge,
+// even if no other change ever comes.
+func TestEachWriterWinsATable(t *testing.T) {
+	testkit.NATS(t)
+	url, mq := laketest.Store(t, nil), queue(t)
+	send := func(from, to int) {
+		for i := from; i < to; i++ {
+			change(t, mq, []string{"a", "b"}[i%2], int64(i), "c", fmt.Sprintf(`{"id":%d}`, i))
+		}
+		flush(t, mq)
+	}
+	stop := start(t, newStream(t, url))
+	send(0, 10) // creates the tables
+	eventually(t, "the tables", drained(t, mq))
+	stop()
+
+	var arrived, conflicts atomic.Int32
+	all, won := make(chan struct{}), map[string]chan struct{}{"a": make(chan struct{}), "b": make(chan struct{})}
+	writer := func(wins string) {
+		var seen sync.Map
+		s := newStream(t, url)
+		s.Wait = 300 * time.Millisecond // the same batch for both
+		s.Catalog.S3.HTTP.Transport = hook(func(r *http.Request) (*http.Response, error) {
+			if r.Method != http.MethodPut || !strings.HasSuffix(r.URL.Path, "version-hint.text") {
+				return http.DefaultTransport.RoundTrip(r)
+			}
+			table := "a"
+			if strings.Contains(r.URL.Path, "payments_b/") {
+				table = "b"
+			}
+			if _, again := seen.LoadOrStore(table, true); again {
+				return http.DefaultTransport.RoundTrip(r)
+			}
+			if arrived.Add(1) == 4 {
+				close(all)
+			}
+			<-all
+			if table != wins {
+				<-won[table]
+			}
+			res, err := http.DefaultTransport.RoundTrip(r)
+			if table == wins {
+				close(won[table])
+			} else if err == nil && res.StatusCode == http.StatusPreconditionFailed {
+				conflicts.Add(1)
+			}
+			return res, err
+		})
+		start(t, s)
+	}
+	send(10, 30)
+	writer("a")
+	writer("b")
+	eventually(t, "both conflicts", func() bool { return conflicts.Load() == 2 })
+	eventually(t, "an empty stream", drained(t, mq))
+	got := longs(t, url, "bronze.payments_a", "id")
+	maps.Copy(got, longs(t, url, "bronze.payments_b", "id"))
+	onceEach(t, got, 30)
+}
+
+type hook func(*http.Request) (*http.Response, error)
+
+func (h hook) RoundTrip(r *http.Request) (*http.Response, error) { return h(r) }
+
 // The queue lost its volume and counts from 1 again. By the time the writer
 // looks, the new stream is already longer than the old one, so the sequence
 // it stored exists and names another message.
@@ -405,14 +503,20 @@ out({'Types': {f.name: str(f.field_type) for f in t.schema().fields}, 'Rows': ro
 	}
 }
 
+// recorder is set once, because a tracer in a package variable stays with the
+// first provider of the process.
+var recorder = sync.OnceValue(func() *tracetest.SpanRecorder {
+	spans := tracetest.NewSpanRecorder()
+	otel.SetTracerProvider(sdktrace.NewTracerProvider(sdktrace.WithSpanProcessor(spans)))
+	otel.SetTextMapPropagator(propagation.TraceContext{})
+	return spans
+})
+
 // The commit leads to the requests whose changes it stores.
 func TestLinks(t *testing.T) {
 	testkit.NATS(t)
-	spans := tracetest.NewSpanRecorder()
-	before := otel.GetTracerProvider()
-	otel.SetTracerProvider(sdktrace.NewTracerProvider(sdktrace.WithSpanProcessor(spans)))
-	otel.SetTextMapPropagator(propagation.TraceContext{})
-	t.Cleanup(func() { otel.SetTracerProvider(before) })
+	spans := recorder()
+	spans.Reset()
 	url, mq := laketest.Store(t, nil), queue(t)
 	for i, parent := range []string{"00-0af7651916cd43dd8448eb211c80319c-b7ad6b7169203331-01", "00-0af7651916cd43dd8448eb211c80319c-b7ad6b7169203332-01", "00-1bf7651916cd43dd8448eb211c80319c-b7ad6b7169203331-01", ""} {
 		m := &nats.Msg{Subject: "cdc.payments.payments", Header: nats.Header{jetstream.MsgIDHeader: {fmt.Sprint("cdc:", i)}, "traceparent": {parent}},
