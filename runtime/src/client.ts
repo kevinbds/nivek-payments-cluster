@@ -1,0 +1,154 @@
+// What a page uses to run a cluster.
+
+import { request } from './http.ts';
+import { Network } from './net.ts';
+import type { KernelToPage, PageToKernel } from './protocol.ts';
+import type { PodEvent, PodSpec } from './types.ts';
+
+export type { PodEvent, PodSpec } from './types.ts';
+
+export interface ClusterOptions {
+  /** Directory with the output of `npm run build`. Must be on the origin of the page. */
+  baseUrl: string;
+  /** YAML documents to apply after the control plane starts. Empty keeps the state of the last visit. */
+  manifests: string;
+  /** Changes to the pod that runs the control plane. */
+  controlPlane?: Partial<PodSpec>;
+  /** Sees every event, including the ones before `start` resolves. */
+  onpod?: (event: PodEvent) => void;
+}
+
+const CONTROL_PLANE: PodSpec = {
+  name: 'control-plane',
+  image: 'payments-cluster',
+  args: ['control-plane'],
+  env: {},
+  memoryMiB: 128,
+  volume: { name: 'control-plane', path: '/data' },
+  labels: { app: 'control-plane' },
+};
+
+/** Fired as `pod` for everything that happens to a pod, log lines included. `error` means that the kernel broke. */
+export type ClusterEvent = CustomEvent<PodEvent>;
+
+export class Cluster extends EventTarget {
+  readonly #kernel: Worker;
+  readonly #network: Network;
+  readonly #calls = new Map<number, (error?: string) => void>();
+  readonly #started = Promise.withResolvers<void>();
+  #called = 0;
+  #stopped: Promise<void> | null = null;
+
+  private constructor(baseUrl: string) {
+    super();
+    this.#kernel = new Worker(new URL(`kernel.js?v=${BUILD}`, baseUrl), { type: 'module', name: 'kernel' });
+    this.#network = new Network('page', (m, transfer) => this.#send(m, transfer));
+    this.#kernel.onmessage = (e: MessageEvent<KernelToPage>) => this.#receive(e.data);
+    this.#kernel.onerror = (e) => {
+      const error = new Error(e.message || 'the kernel worker could not start');
+      this.#started.reject(error);
+      this.dispatchEvent(new ErrorEvent('error', { message: error.message, error }));
+    };
+  }
+
+  /** Resolves when the control plane answers and accepted the manifests. */
+  static async start(options: ClusterOptions): Promise<Cluster> {
+    const baseUrl = new URL(options.baseUrl, document.baseURI);
+    if (!baseUrl.pathname.endsWith('/')) baseUrl.pathname += '/';
+    const cluster = new Cluster(baseUrl.href);
+    const { onpod } = options;
+    if (onpod) cluster.addEventListener('pod', (e) => onpod((e as ClusterEvent).detail));
+    try {
+      cluster.#send({ t: 'start', uid: 'page', controlPlane: { ...CONTROL_PLANE, ...options.controlPlane } });
+      await cluster.#started.promise;
+      await cluster.#ready();
+      if (options.manifests.trim() !== '') {
+        const res = await cluster.fetch('control-plane', '/api/manifests', {
+          method: 'PUT',
+          headers: { 'content-type': 'application/yaml' },
+          body: options.manifests,
+        });
+        if (!res.ok) throw new Error(`manifests refused: ${await res.text()}`);
+        await res.body?.cancel();
+      }
+      return cluster;
+    } catch (err) {
+      cluster.#kernel.terminate();
+      throw err;
+    }
+  }
+
+  /** Real HTTP/1.1 to a pod of the service, on port 8080 unless the name says another (`telemetry:4318`). */
+  fetch(service: string, path: string, init: RequestInit = {}): Promise<Response> {
+    if (this.#stopped) return Promise.reject(new Error('the cluster was asked to stop'));
+    const { method, headers, body, signal } = init;
+    return request(this.#network, service, path, {
+      ...(method !== undefined && { method }),
+      ...(headers !== undefined && { headers }),
+      body: body ?? null,
+      signal: signal ?? null,
+    });
+  }
+
+  /** Ends a pod with no warning, like SIGKILL. */
+  kill(pod: string): Promise<void> {
+    if (this.#stopped) return Promise.reject(new Error('the cluster was asked to stop'));
+    return this.#call((call) => ({ t: 'kill', call, pod }));
+  }
+
+  /**
+   * Asks every pod to stop and kills the ones that take longer than the grace
+   * period: first the control plane, then the pods without a volume, then the
+   * rest. Volumes stay. The browser takes back the memory when it resolves.
+   */
+  stop(graceMs = 5_000): Promise<void> {
+    this.#stopped ??= this.#call((call) => ({ t: 'stop', call, graceMs })).then(() => this.#kernel.terminate());
+    return this.#stopped;
+  }
+
+  async #ready(): Promise<void> {
+    let last: unknown;
+    const deadline = AbortSignal.timeout(60_000);
+    while (!deadline.aborted) {
+      try {
+        const res = await this.fetch('control-plane', '/readyz', { signal: deadline });
+        last = new Error(`${res.status} ${await res.text()}`);
+        if (res.ok) return;
+      } catch (err) {
+        last = err;
+      }
+      await new Promise((resolve) => setTimeout(resolve, 50));
+    }
+    throw new Error('the control plane did not become ready', { cause: last });
+  }
+
+  #call(m: (call: number) => PageToKernel): Promise<void> {
+    const call = ++this.#called;
+    return new Promise((resolve, reject) => {
+      this.#calls.set(call, (error) => (error === undefined ? resolve() : reject(new Error(error))));
+      this.#send(m(call));
+    });
+  }
+
+  #send(m: PageToKernel, transfer: Transferable[] = []): void {
+    this.#kernel.postMessage(m, transfer);
+  }
+
+  #receive(m: KernelToPage): void {
+    switch (m.t) {
+      case 'ready':
+        return this.#started.resolve();
+      case 'failed':
+        return this.#started.reject(new Error(m.error));
+      case 'done':
+        this.#calls.get(m.call)?.(m.error);
+        this.#calls.delete(m.call);
+        return;
+      case 'event':
+        this.dispatchEvent(new CustomEvent('pod', { detail: m.event }));
+        return;
+      default:
+        return this.#network.handle(m);
+    }
+  }
+}

@@ -1,0 +1,1 @@
+{ "assets": [{ "from": "test/browser/fixtures/script/asset.txt", "to": "files/asset.txt" }] }

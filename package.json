@@ -8,7 +8,9 @@
   "scripts": {
     "build": "node scripts/build.mjs",
     "typecheck": "tsc --noEmit",
-    "test:browser": "node --test test/browser/"
+    "test:runtime": "node --test --test-timeout=60000 \"runtime/test/*.test.ts\" \"scripts/*.test.mjs\"",
+    "test:wasm": "GOOS=js GOARCH=wasm go test -exec=\"env -i PATH=$PATH $(go env GOROOT)/lib/wasm/go_js_wasm_exec\" ./internal/platform",
+    "test:browser": "node --test --test-concurrency=1 --test-timeout=180000 \"test/browser/*.test.ts\""
   },
   "dependencies": {
     "@duckdb/duckdb-wasm": "1.33.1-dev57.0",

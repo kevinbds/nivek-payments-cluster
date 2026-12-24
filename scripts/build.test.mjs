@@ -1,0 +1,101 @@
+import assert from 'node:assert/strict';
+import { mkdtemp, mkdir, readFile, rm, writeFile } from 'node:fs/promises';
+import { tmpdir } from 'node:os';
+import path from 'node:path';
+import { after, before, describe, test } from 'node:test';
+import { build } from './build.mjs';
+import { check, goSources, join, PART } from './release.mjs';
+
+const root = path.resolve(import.meta.dirname, '..');
+
+describe('generated assets of an image', () => {
+  let dir;
+  let image;
+  let outside;
+  const name = `build-test-${process.pid}`;
+  const declare = (inputs) => writeFile(path.join(image, 'image.json'), JSON.stringify({ inputs }));
+  const asset = async () => {
+    await build({ out: path.join(dir, 'dist'), go: {}, js: { [name]: image } });
+    return readFile(path.join(dir, 'dist/images', name, 'packed.txt'), 'utf8');
+  };
+
+  before(async () => {
+    await mkdir(path.join(root, 'build'), { recursive: true });
+    dir = await mkdtemp(path.join(root, 'build/test-'));
+    image = path.join(dir, 'image');
+    outside = path.join(dir, 'service');
+    await mkdir(image);
+    await mkdir(outside);
+    await writeFile(path.join(image, 'index.ts'), 'export const run = async () => {};');
+    await writeFile(path.join(outside, 'code.py'), 'one');
+    await writeFile(
+      path.join(image, 'build.ts'),
+      `import { readFileSync, writeFileSync } from 'node:fs';
+       const code = readFileSync(${JSON.stringify(path.join(outside, 'code.py'))}, 'utf8');
+       writeFileSync(process.argv[2] + '/packed.txt', code + ' ' + Math.random());`,
+    );
+    await declare([path.relative(root, outside)]);
+  });
+  after(async () => {
+    await rm(dir, { recursive: true, force: true });
+    for (const f of [name, `${name}.sha256`]) await rm(path.join(root, 'build/images', f), { recursive: true, force: true });
+  });
+
+  test('are kept while nothing changes, and made again after a change outside the folder', async () => {
+    const first = await asset();
+    assert.match(first, /^one /);
+    assert.equal(await asset(), first, 'the same inputs do not run build.ts again');
+    await writeFile(path.join(outside, 'code.py'), 'two');
+    assert.match(await asset(), /^two /);
+  });
+
+  test('cannot come from a file that is not declared', async () => {
+    await declare([]);
+    await assert.rejects(asset(), /service\/code\.py is not among its inputs: declare it in "inputs" of image\.json/);
+  });
+});
+
+describe('a release', () => {
+  const pod = (image, annotation = '') => `kind: Deployment\nspec:\n  template:\n${annotation}    spec:\n      containers:\n        - image: ${image}\n`;
+
+  test('has every image that the manifests use', () => {
+    const files = [pod('ghcr.io/x/api:1.2@sha256:00'), 'kind: Service\n---\n' + pod('postgres:18', '    # cluster.browser/image: db\n')];
+    assert.equal(join(files, ['api', 'db']).split(/^---$/m).length, 3);
+    assert.throws(() => join(files, ['api', 'postgres']), /the image db, which is not in the build/);
+    assert.throws(() => join(files, ['db']), /the image api, which is not in the build/);
+  });
+
+  test('has the code that the compiler read, and only ours', async () => {
+    const files = (await goSources('./cmd/payments-cluster')).map((f) => path.relative(root, f));
+    for (const f of ['cmd/payments-cluster/main.go', 'internal/platform/net_js.go', 'db/migrations/0001_payments.sql']) assert.ok(files.includes(f), f);
+    assert.deepEqual(files.filter((f) => /^\.\.|_test\.go$|_linux\.go$|stop_native/.test(f)), []);
+  });
+
+  test('is refused with anything that must not be published', async () => {
+    const out = await mkdtemp(path.join(tmpdir(), 'release-'));
+    try {
+      const good = { 'client.js': '', 'kernel.js': 'const url = "//# sourceMappingURL=x";', 'pod.js': '', 'wasm_exec.js': '', 'manifests.yaml': '', 'LICENSES.txt': '', 'images/a.wasm': Buffer.alloc(PART), 'source/a.go': '' };
+      for (const [f, text] of Object.entries(good)) {
+        await mkdir(path.dirname(path.join(out, f)), { recursive: true });
+        await writeFile(path.join(out, f), text);
+      }
+      await check(out);
+      const bad = [
+        ['images/b.wasm', Buffer.alloc(PART + 1), /images\/b\.wasm is larger than 20 MiB/],
+        ['pod.js.map', '{}', /pod\.js\.map has a source map/],
+        ['pod.js', 'run();\n//# sourceMappingURL=pod.js.map\n', /pod\.js has a source map/],
+        ['images/c.js', `// ../..${root}/node_modules/x.js`, /images\/c\.js has the path /],
+      ];
+      for (const [f, text, message] of bad) {
+        await writeFile(path.join(out, f), text);
+        await assert.rejects(check(out), message);
+        if (f in good) await writeFile(path.join(out, f), good[f]);
+        else await rm(path.join(out, f));
+      }
+      await rm(path.join(out, 'LICENSES.txt'));
+      await assert.rejects(check(out), /LICENSES\.txt is missing/);
+    } finally {
+      await rm(out, { recursive: true, force: true });
+    }
+  });
+});

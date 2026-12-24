@@ -7,6 +7,8 @@ export interface PodConn {
   send(b: Uint8Array): void;
   /** Tells the sender that n bytes were consumed. */
   credit(n: number): void;
+  /** Half close: the peer reads the end of the stream and may keep sending. */
+  closeWrite(): void;
   /** After this no callback fires. */
   close(): void;
 }
@@ -41,6 +43,8 @@ export interface PodEvent {
 
 export interface PodHost {
   create(spec: string): Promise<void>;
+  /** Asks the pod to stop, like SIGTERM, and kills it when the grace period ends first. */
+  stop(pod: string, graceMs: number): void;
   kill(pod: string): void;
   endpoints(service: string, pods: string): void;
   watch(cb: (event: string) => void): void;
@@ -50,9 +54,38 @@ export interface PodHost {
 export interface JsPodContext {
   pod: PodSpec;
   net: PodNet;
+  /**
+   * Aborts when the pod is asked to stop. An image that uses it ends by itself:
+   * `run` returns when the work in progress is done. One that never touches it
+   * is ended at once, as a process without a handler for SIGTERM.
+   */
+  readonly stopping: AbortSignal;
   log(line: string): void;
-  /** Absolute URL of a file published next to the image. */
+  /** Absolute URL of a file published next to the image. Fails for a file that was split. */
   asset(path: string): string;
+  /** The same file as a response, joined again when the build had to split it. */
+  fetchAsset(path: string): Promise<Response>;
 }
 
 export type JsPodMain = (ctx: JsPodContext) => Promise<void>;
+
+/** dist/images/index.json, written by scripts/build.mjs. Paths are relative to dist/images/. */
+export type ImageIndex = Record<string, GoImage | JsImage>;
+
+/** A file cut in pieces, because static hosts limit the size of each file. */
+export interface SplitFile {
+  size: number;
+  sha256: string;
+  parts: string[];
+}
+
+export interface GoImage extends SplitFile {
+  kind: 'go';
+}
+
+export interface JsImage {
+  kind: 'js';
+  entry: string;
+  sha256: string;
+  assets: Record<string, SplitFile>;
+}

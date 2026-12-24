@@ -126,6 +126,15 @@ func (l *listener) Close() error {
 		close(l.done)
 		js.Global().Get("podnet").Call("unlisten", l.port)
 		l.fn.Release()
+		// Nobody will accept these, and their peers think they are connected.
+		for {
+			select {
+			case c := <-l.conns:
+				_ = c.Close()
+			default:
+				return
+			}
+		}
 	})
 	return nil
 }
@@ -141,8 +150,9 @@ type conn struct {
 	cond     *sync.Cond
 	in       [][]byte // chunks not read yet
 	inflight int      // bytes sent and not credited back
-	eof      bool     // the peer finished writing
-	reset    bool     // the peer died
+	ended    error    // what Read returns after the last chunk: the first of EOF or ECONNRESET
+	reset    bool     // the peer died, or closed without reading everything
+	finished bool     // CloseWrite was called
 	closed   bool
 	rd, wd   deadline
 
@@ -160,7 +170,11 @@ func newConn(v js.Value, remote addr) *conn {
 	c := &conn{js: v, remote: remote}
 	c.cond = sync.NewCond(&c.mu)
 	c.ondata = js.FuncOf(func(_ js.Value, a []js.Value) any {
-		b := make([]byte, a[0].Get("byteLength").Int())
+		n := a[0].Get("byteLength").Int()
+		if n == 0 {
+			return nil // Read would return 0 bytes and no error.
+		}
+		b := make([]byte, n)
 		js.CopyBytesToGo(b, a[0])
 		c.update(func() { c.in = append(c.in, b) })
 		return nil
@@ -172,7 +186,17 @@ func newConn(v js.Value, remote addr) *conn {
 	})
 	c.onclose = js.FuncOf(func(_ js.Value, a []js.Value) any {
 		reset := len(a) > 0 && a[0].Truthy()
-		c.update(func() { c.eof = true; c.reset = c.reset || reset })
+		c.update(func() {
+			c.reset = c.reset || reset
+			switch {
+			case c.ended != nil:
+				// A reset after a clean end only matters to writers.
+			case reset:
+				c.ended = syscall.ECONNRESET
+			default:
+				c.ended = io.EOF
+			}
+		})
 		return nil
 	})
 	v.Call("bind", c.ondata, c.oncredit, c.onclose)
@@ -196,10 +220,8 @@ func (c *conn) Read(b []byte) (int, error) {
 		switch {
 		case c.closed:
 			return 0, net.ErrClosed
-		case c.reset:
-			return 0, syscall.ECONNRESET
-		case c.eof:
-			return 0, io.EOF
+		case c.ended != nil:
+			return 0, c.ended
 		case c.rd.passed():
 			return 0, os.ErrDeadlineExceeded
 		}
@@ -241,16 +263,36 @@ func (c *conn) reserve(want int) (int, error) {
 			return 0, net.ErrClosed
 		case c.reset:
 			return 0, syscall.ECONNRESET
+		case c.finished:
+			return 0, syscall.EPIPE
 		case c.wd.passed():
 			return 0, os.ErrDeadlineExceeded
 		}
-		if room := window - c.inflight; room > 0 {
+		// Filling every gap at once would cut the data in the size of the last
+		// credit, and the pieces would never grow again.
+		if room := window - c.inflight; room >= min(want, window/16) {
 			n := min(want, room)
 			c.inflight += n
 			return n, nil
 		}
 		c.cond.Wait()
 	}
+}
+
+// CloseWrite tells the peer that no more data comes. Reading continues, as in
+// net.TCPConn. net/http uses it to end a response without losing its tail.
+func (c *conn) CloseWrite() error {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	if c.closed {
+		return net.ErrClosed
+	}
+	if !c.finished {
+		c.finished = true
+		c.js.Call("closeWrite")
+		c.cond.Broadcast()
+	}
+	return nil
 }
 
 func (c *conn) Close() error {
