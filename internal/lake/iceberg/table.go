@@ -381,53 +381,10 @@ func (t *Table) Files(ctx context.Context, s *Snapshot) ([]DataFile, error) {
 	return files, nil
 }
 
-// Change is what one snapshot did to the files of a table.
-type Change struct {
-	Snapshot *Snapshot
-	Added    []DataFile
-	Removed  []DataFile
-}
-
-// Since returns the changes after a snapshot, oldest first. ok is false when
-// the history no longer reaches it, and then only a full read is correct.
-// Rewrites by compaction are left out, because they do not change any row.
-func (t *Table) Since(ctx context.Context, m *Metadata, after int64) (changes []Change, ok bool, err error) {
-	for s := m.Current(); ; {
-		if s == nil {
-			return nil, false, nil
-		}
-		if s.ID == after {
-			slices.Reverse(changes)
-			return changes, true, nil
-		}
-		if s.Summary["operation"] != opReplace {
-			c := Change{Snapshot: s}
-			list, err := t.manifests(ctx, s)
-			if err != nil {
-				return nil, false, err
-			}
-			for _, mf := range list {
-				if mf.snapshot != s.ID {
-					continue
-				}
-				entries, err := t.entries(ctx, mf)
-				if err != nil {
-					return nil, false, err
-				}
-				for _, e := range entries {
-					switch {
-					case e.status == added:
-						c.Added = append(c.Added, e.file)
-					case e.status == deleted:
-						c.Removed = append(c.Removed, e.file)
-					}
-				}
-			}
-			changes = append(changes, c)
-		}
-		if s.Parent == nil {
-			return nil, false, nil
-		}
-		s = m.Snapshot(*s.Parent)
-	}
+// Added returns the files that a version has and that entered the table after
+// a sequence number. It needs no history, so expiry never gets in the way. A
+// file made by compaction counts as new although its rows are not.
+func (t *Table) Added(ctx context.Context, m *Metadata, after int64) ([]DataFile, error) {
+	files, err := t.Files(ctx, m.Current())
+	return slices.DeleteFunc(files, func(f DataFile) bool { return f.sequence <= after }), err
 }

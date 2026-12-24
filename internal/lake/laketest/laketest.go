@@ -5,12 +5,16 @@
 package laketest
 
 import (
+	"bufio"
 	"encoding/json"
 	"errors"
 	"net/http"
 	"net/http/httptest"
 	"os"
 	"os/exec"
+	"path/filepath"
+	"runtime"
+	"strings"
 	"testing"
 	"time"
 
@@ -73,4 +77,51 @@ def out(v): print(json.dumps(v, default=str))
 	if err := json.Unmarshal(b, into); err != nil {
 		t.Fatalf("%v\n%s", err, b)
 	}
+}
+
+// Query starts the query pod as Linux runs it, over a store, and returns its
+// URL. The test is skipped without Node or the npm packages.
+func Query(t testing.TB, store string) string {
+	t.Helper()
+	_, self, _, _ := runtime.Caller(0)
+	root := filepath.Join(filepath.Dir(self), "../../..")
+	engine := filepath.Join(root, "node_modules/@duckdb/duckdb-wasm/dist/duckdb-eh.wasm")
+	node, err := exec.LookPath("node")
+	if _, missing := os.Stat(engine); err != nil || missing != nil {
+		t.Skip("the query pod needs Node and npm ci")
+	}
+	assets := t.TempDir()
+	// The extensions are downloaded once and checked against their hashes.
+	if out, err := exec.Command(node, filepath.Join(root, "images/query/build.ts"), assets).CombinedOutput(); err != nil {
+		t.Fatalf("%v\n%s", err, out)
+	}
+	if err := os.Symlink(engine, filepath.Join(assets, "duckdb.wasm")); err != nil {
+		t.Fatal(err)
+	}
+	cmd := exec.Command(node, filepath.Join(root, "images/query/node.ts"), assets)
+	cmd.Env = append(os.Environ(), "PORT=0", "S3_ENDPOINT="+store, "AWS_ACCESS_KEY_ID="+Credentials.AccessKey, "AWS_SECRET_ACCESS_KEY="+Credentials.SecretKey, "AWS_REGION="+Credentials.Region)
+	stderr, err := cmd.StderrPipe()
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := cmd.Start(); err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = cmd.Process.Kill(); _ = cmd.Wait() })
+	url := ""
+	lines := bufio.NewScanner(stderr)
+	for lines.Scan() {
+		if port, ok := strings.CutPrefix(lines.Text(), "listening on "); ok {
+			url = "http://127.0.0.1:" + port
+		}
+		if lines.Text() == "ready" {
+			go func() {
+				for lines.Scan() { // or the pod would block when the pipe is full
+				}
+			}()
+			return url
+		}
+	}
+	t.Fatal("the query pod did not start")
+	return ""
 }

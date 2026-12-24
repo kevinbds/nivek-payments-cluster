@@ -39,6 +39,7 @@ type Stream struct {
 	Committed atomic.Int64  // rows
 	Position  atomic.Uint64 // last sequence committed
 
+	batch     sync.Mutex // held from the first commit of a batch to the last
 	tables    tables
 	tracer    trace.Tracer
 	rows      metric.Int64Counter
@@ -122,6 +123,15 @@ func (s *Stream) read(ctx context.Context) error {
 			return err
 		}
 	}
+}
+
+// Between runs f while no batch is being committed. The tables of a batch are
+// separate commits, and a reader that looks in the middle would see a transfer
+// without its payment.
+func (s *Stream) Between(f func()) {
+	s.batch.Lock()
+	defer s.batch.Unlock()
+	f()
 }
 
 // received is a message with its place in the stream.
@@ -223,6 +233,8 @@ func (r *reader) commit(ctx context.Context, msgs []received) (err error) {
 		groups[table] = append(groups[table], c)
 	}
 	last := msgs[len(msgs)-1].position
+	r.batch.Lock()
+	defer r.batch.Unlock()
 	var wg sync.WaitGroup
 	var mu sync.Mutex
 	var failed error

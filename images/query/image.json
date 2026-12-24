@@ -1,0 +1,3 @@
+{
+  "assets": [{ "from": "node_modules/@duckdb/duckdb-wasm/dist/duckdb-eh.wasm", "to": "duckdb.wasm" }]
+}

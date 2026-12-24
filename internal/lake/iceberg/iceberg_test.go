@@ -285,44 +285,43 @@ out({'amount': a.filter(pc.equal(a['id'], 100))['amount'].to_pylist(), 'nulls': 
 	}
 }
 
-func TestSince(t *testing.T) {
+func TestAdded(t *testing.T) {
 	url := laketest.Store(t, nil)
 	tb := create(t, catalog(url))
 	appendRows(t, tb, 0, 10, day0)
-	from := tb.Metadata().Current().ID
+	from := tb.Metadata().Current().Sequence
+	added := func() (files, rows int) {
+		list, err := tb.Added(t.Context(), tb.Metadata(), from)
+		if err != nil {
+			t.Fatal(err)
+		}
+		for _, f := range list {
+			rows += int(f.Rows)
+			if _, err := tb.Open(t.Context(), f.Path); err != nil {
+				t.Fatal(err)
+			}
+		}
+		return len(list), rows
+	}
+	if files, _ := added(); files != 0 {
+		t.Fatalf("%d files, and nothing was added", files)
+	}
 	// More than maxManifests appends, so one of them also merges manifests.
 	for i := range int64(20) {
 		appendRows(t, tb, 10+i*10, 10, day0+i%3)
 	}
+	if files, rows := added(); files != 20 || rows != 200 {
+		t.Fatalf("%d files with %d rows, want 20 with 200", files, rows)
+	}
+	// Nothing may get lost when the history does.
 	if n, err := tb.CompactTable(t.Context(), Compaction{MinFiles: 2, SmallBytes: 1 << 20, MaxBytes: 1 << 20}); n == 0 || err != nil {
 		t.Fatal(n, err)
 	}
-	if err := tb.Commit(t.Context(), func(tx *Tx) error {
-		return tx.Overwrite(func(f DataFile) bool { return f.Partition[0] == int64(day0+1) }, nil, nil)
-	}); err != nil {
+	if _, err := tb.Expire(t.Context(), 0, 1); err != nil {
 		t.Fatal(err)
 	}
-	changes, ok, err := tb.Since(t.Context(), tb.Metadata(), from)
-	if err != nil || !ok || len(changes) != 21 {
-		t.Fatalf("%d changes, ok %v, %v", len(changes), ok, err)
-	}
-	for i, c := range changes[:20] {
-		if len(c.Added) != 1 || len(c.Removed) != 0 || c.Added[0].Rows != 10 {
-			t.Fatalf("change %d: %+v", i, c)
-		}
-		// The file must still be readable after compaction.
-		if _, err := tb.Open(t.Context(), c.Added[0].Path); err != nil {
-			t.Fatal(err)
-		}
-	}
-	if len(changes[20].Removed) == 0 {
-		t.Fatal("the removed partition is missing")
-	}
-	if _, err := tb.Expire(t.Context(), 0, 3); err != nil {
-		t.Fatal(err)
-	}
-	if _, ok, err := tb.Since(t.Context(), tb.Metadata(), from); ok || err != nil {
-		t.Fatalf("history was expired, but Since says ok (%v)", err)
+	if files, rows := added(); files != 3 || rows != 210 {
+		t.Fatalf("%d files with %d rows, want the 3 merged ones with all 210", files, rows)
 	}
 }
 

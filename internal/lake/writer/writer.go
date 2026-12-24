@@ -1,5 +1,6 @@
 // Package writer is the lake-writer service: it moves the changes of the
-// database from the queue into the bronze tables.
+// database from the queue into the bronze tables, and builds the silver and
+// gold tables from them.
 //
 // Environment:
 //
@@ -7,9 +8,11 @@
 //	LAKE_BATCH_ROWS   the most messages of a commit, default 2000
 //	LAKE_BATCH_WAIT   how long a change waits for others, default 1s
 //	LAKE_BATCH_MAX_WAIT   the same while the stream stays busy, default 5s
+//	LAKE_MODELS_EVERY   how often silver and gold follow bronze, default 10s
+//	QUERY_URL         the pod that computes them, default http://query:8080
 //	S3_ENDPOINT, AWS_REGION, AWS_ACCESS_KEY_ID, AWS_SECRET_ACCESS_KEY
 //
-// Routes: GET /v1/status.
+// Routes: GET /v1/status, and those of internal/lake/models.
 package writer
 
 import (
@@ -23,10 +26,12 @@ import (
 
 	"github.com/kevinbds/nivek-payments-cluster/internal/lake/bronze"
 	"github.com/kevinbds/nivek-payments-cluster/internal/lake/iceberg"
+	"github.com/kevinbds/nivek-payments-cluster/internal/lake/models"
 	"github.com/kevinbds/nivek-payments-cluster/internal/natsx"
 	"github.com/kevinbds/nivek-payments-cluster/internal/objectstore/s3"
 	"github.com/kevinbds/nivek-payments-cluster/internal/platform"
 	"github.com/kevinbds/nivek-payments-cluster/internal/service"
+	"github.com/kevinbds/nivek-payments-cluster/lake"
 )
 
 func init() { service.Register("lake-writer", Run) }
@@ -51,12 +56,26 @@ func Run(ctx context.Context, _ []string) error {
 	if err != nil {
 		return err
 	}
+	every, err := duration("LAKE_MODELS_EVERY", "10s")
+	if err != nil {
+		return err
+	}
+	list, err := models.Load(lake.Models)
+	if err != nil {
+		return err
+	}
 	ctx, stop := context.WithCancel(ctx)
 	defer stop()
 	catalog := &iceberg.Catalog{S3: s3.FromEnv(), Bucket: platform.Env("LAKE_BUCKET", "lake")}
 	stream := &bronze.Stream{Catalog: catalog, Rows: rows, Bytes: 8 << 20, Wait: wait, MaxWait: maxWait}
 
+	// Handles of its own: a model must see what is published, not what a batch
+	// in progress knows.
+	runner := &models.Runner{Catalog: catalog, Models: list, Cut: stream.Between,
+		Query: &models.Query{URL: platform.Env("QUERY_URL", "http://query:8080"), HTTP: service.HTTPClient(3 * time.Minute)}}
+
 	mux := http.NewServeMux()
+	runner.Register(mux)
 	mux.HandleFunc("GET /v1/status", func(w http.ResponseWriter, _ *http.Request) {
 		w.Header().Set("Content-Type", "application/json")
 		_ = json.NewEncoder(w).Encode(Status{stream.Committed.Load(), stream.Position.Load()})
@@ -76,6 +95,8 @@ func Run(ctx context.Context, _ []string) error {
 		stream.Run(ctx)
 		ended <- nil
 	}()
+	building := make(chan struct{})
+	go func() { defer close(building); runner.Loop(ctx, every) }()
 	err = service.ServeHTTP(ctx, platform.PortHTTP, mux, func(ctx context.Context) error {
 		select {
 		case <-connected:
@@ -85,6 +106,7 @@ func Run(ctx context.Context, _ []string) error {
 		}
 	})
 	stop()
+	<-building
 	if e := <-ended; e != nil && !errors.Is(e, context.Canceled) {
 		err = errors.Join(err, fmt.Errorf("queue: %w", e))
 	}

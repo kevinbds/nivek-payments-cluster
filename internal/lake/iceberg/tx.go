@@ -90,6 +90,42 @@ func (tx *Tx) AddColumns(fields []Field) error {
 	return nil
 }
 
+// Evolve gives ids to the columns of a table that will be written from
+// scratch. A column that stays as it is keeps its id. Any other gets a new one,
+// because old snapshots still describe the old column.
+func (m *Metadata) Evolve(fields []Field) Schema {
+	s, next := Schema{Type: "struct", ID: m.CurrentSchemaID, Fields: slices.Clone(fields)}, m.LastColumnID
+	for i := range s.Fields {
+		f := &s.Fields[i]
+		if have, ok := m.Schema().Lookup(f.Name); ok && have.Type == f.Type {
+			f.ID = have.ID
+			continue
+		}
+		next++
+		f.ID = next
+	}
+	if slices.Equal(s.Fields, m.Schema().Fields) {
+		return s
+	}
+	for _, old := range m.Schemas {
+		s.ID = max(s.ID, old.ID+1)
+	}
+	return s
+}
+
+// SetSchema makes s, from Evolve, the current columns. Every file must be
+// replaced in the same transaction.
+func (tx *Tx) SetSchema(s Schema) {
+	if s.ID == tx.Meta.CurrentSchemaID {
+		return
+	}
+	for _, f := range s.Fields {
+		tx.Meta.LastColumnID = max(tx.Meta.LastColumnID, f.ID)
+	}
+	tx.Meta.Schemas = append(tx.Meta.Schemas, s)
+	tx.Meta.CurrentSchemaID = s.ID
+}
+
 // Append adds data files.
 func (tx *Tx) Append(files []DataFile, summary map[string]string) error {
 	list, err := tx.t.manifests(tx.ctx, tx.Base())
@@ -103,7 +139,6 @@ func (tx *Tx) Append(files []DataFile, summary map[string]string) error {
 	}
 	kept := slices.DeleteFunc(slices.Clone(list), func(m manifest) bool { return !m.hasLive })
 	if len(kept) >= maxManifests {
-		// The new files stay in a manifest of their own, so Since finds them.
 		var live []entry
 		for _, m := range kept {
 			old, err := tx.t.entries(tx.ctx, m)
@@ -363,13 +398,12 @@ func (w *FileWriter) Finish() (DataFile, error) {
 func (w *FileWriter) Abort() { w.upload.Abort() }
 
 // Import describes a Parquet file written by someone else inside the table's
-// folder. Its columns must carry the field ids of the table.
-func (t *Table) Import(ctx context.Context, uri string, partition []any) (DataFile, error) {
+// folder. Its columns must carry the field ids of the schema.
+func (t *Table) Import(ctx context.Context, schema Schema, uri string, partition []any) (DataFile, error) {
 	f, err := t.Open(ctx, uri)
 	if err != nil {
 		return DataFile{}, err
 	}
-	schema := t.Metadata().Schema()
 	for _, c := range f.Columns {
 		i := slices.IndexFunc(schema.Fields, func(x Field) bool { return x.ID == c.ID })
 		if i < 0 || schema.Fields[i].Type != c.Type {

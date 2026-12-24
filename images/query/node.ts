@@ -1,0 +1,65 @@
+// The query pod on Linux, with ordinary sockets.
+//
+//   node images/query/node.ts <folder with duckdb.wasm and the extensions>
+//
+// PORT is the port to listen on, default 8080. config.ts lists the rest.
+
+import './as-browser.ts';
+import { createServer, type IncomingMessage, type ServerResponse } from 'node:http';
+import { readFile } from 'node:fs/promises';
+import { join } from 'node:path';
+import { Readable } from 'node:stream';
+import { json } from 'node:stream/consumers';
+import { pipeline } from 'node:stream/promises';
+import { api, type ApiRequest } from './api.ts';
+import { configure } from './config.ts';
+import { Engine } from './engine.ts';
+import type { Outgoing } from './objects.ts';
+
+const [folder] = process.argv.slice(2);
+if (!folder) throw new Error('usage: node node.ts <folder with the files of the image>');
+
+let engine: Engine | null = null;
+const handle = api(() => engine);
+const log = (line: string): void => void process.stderr.write(line + '\n');
+
+async function answer(req: IncomingMessage, res: ServerResponse): Promise<void> {
+  const gone = new AbortController();
+  res.once('close', () => gone.abort(new Error('client went away')));
+  const headers = new Headers();
+  for (const [name, value] of Object.entries(req.headers)) if (value !== undefined) headers.set(name, String(value));
+  const request: ApiRequest = {
+    method: req.method ?? 'GET',
+    url: new URL(req.url ?? '/', 'http://query'),
+    headers,
+    json: () => json(req),
+    signal: gone.signal,
+  };
+  const out = await handle(request);
+  res.writeHead(out.status, Object.fromEntries(out.headers));
+  if (out.body && req.method !== 'HEAD') await pipeline(Readable.fromWeb(out.body as Parameters<typeof Readable.fromWeb>[0]), res);
+  else res.end();
+}
+
+const server = createServer((req, res) => {
+  // The client went away, or sent something that is not HTTP.
+  answer(req, res).catch(() => res.destroy());
+});
+await new Promise<void>((resolve) => server.listen(Number(process.env['PORT'] ?? 8080), resolve));
+const address = server.address();
+log(`listening on ${typeof address === 'object' ? address?.port : address}`);
+
+const asset = async (path: string): Promise<Response> => {
+  const type = path.endsWith('.wasm') ? 'application/wasm' : 'application/octet-stream';
+  return new Response(await readFile(join(folder, path)), { headers: { 'content-type': type } });
+};
+const connect = (endpoint: URL) => (path: string, options: Outgoing) => fetch(new URL(path, endpoint), options);
+engine = await Engine.start(configure(process.env, connect, asset, log));
+log('ready');
+
+for (const signal of ['SIGTERM', 'SIGINT'] as const) {
+  process.once(signal, () => {
+    server.close(() => process.exit());
+    server.closeIdleConnections();
+  });
+}
