@@ -290,9 +290,11 @@ export class Engine {
         const source = q.sources?.[name];
         if (source?.files) return [name, null];
         const table = await this.lake.open(name, signal, q.trace);
-        if (table) return [name, version(table, { asOf, id: source?.snapshot })];
-        if (!source?.columns) throw new NoSuchTable(`table ${name} does not exist`);
-        return [name, null];
+        const v = table && version(table, { asOf, id: source?.snapshot });
+        // Without a snapshot it was created a moment ago, or its first build
+        // failed. Answering with no rows would say that there is no data.
+        if (!v?.snapshot && !source?.columns) throw new NoSuchTable(`table ${name} does not exist`, name);
+        return [name, v];
       }),
     );
     for (const [name, v] of versions) await this.#attach(name, v, q.sources?.[name] ?? {}, signal);

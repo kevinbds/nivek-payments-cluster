@@ -26,7 +26,7 @@ interface Answer {
   truncated: boolean;
   tables: Record<string, { snapshot_id: string | null; at: string | null }>;
   stats: { passes: number; requests: number; bytes_read: number; elapsed_ms: number; queued_ms: number };
-  error?: { code: string; message: string; position?: number };
+  error?: { code: string; message: string; position?: number; table?: string };
 }
 
 /** Prepares the files of the image and the command that serves sample tables. */
@@ -237,7 +237,13 @@ describe('query', () => {
     }
     await refused('select 1; select 2', /one statement/);
     assert.equal((await refused(`select 1 from from x`, /syntax error/)).error?.position, 14);
-    await refused('select * from bronze.nope', /bronze\.nope does not exist/, 'not_found');
+    assert.equal((await refused('select * from bronze.nope', /bronze\.nope does not exist/, 'not_found')).error?.table, 'bronze.nope');
+    // Created, but nothing was committed yet: not the same as a table without rows.
+    const created = 'bronze.payments_created';
+    assert.equal((await refused(`select * from ${created}`, /does not exist/, 'not_found')).error?.table, created);
+    assert.equal((await pod.get(`/v1/tables/${created}`)).body['error'].table, created);
+    assert.deepEqual((await pod.get('/v1/tables')).body['tables'].map((t: { name: string }) => t.name), [TABLE]);
+    assert.deepEqual(await pod.rows(`select id from ${created}`, { sources: { [created]: { columns: { id: 'VARCHAR' } } } }), []);
     await refused(`select nope from ${TABLE}`, /nope/);
     await refused("select * from read_csv('/etc/passwd')", /./);
     await refused("select * from read_csv('https://example.com/x.csv')", /./);

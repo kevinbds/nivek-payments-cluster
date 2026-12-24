@@ -73,15 +73,14 @@ export function api(engine: () => Engine | null): (req: ApiRequest) => Promise<R
         allow('GET', 'HEAD');
         const names = await e.lake.names(req.signal, trace);
         const tables = await Promise.all(names.map((n) => e.lake.open(n, req.signal, trace)));
-        // A folder without a pointer is a table that is being created.
-        return Response.json({ tables: tables.filter((t) => t !== null).map(describe) });
+        return Response.json({ tables: tables.filter(exists).map(describe) });
       }
       const one = /^\/v1\/tables\/([^/]+)$/.exec(path);
       if (one) {
         allow('GET', 'HEAD');
         const name = decodeURIComponent(one[1] ?? '');
         const table = /^\w+\.\w+$/.test(name) ? await e.lake.open(name, req.signal, trace) : null;
-        if (!table) return problem(404, 'not_found', `table ${name} does not exist`);
+        if (!exists(table)) throw new NoSuchTable(`table ${name} does not exist`, name);
         return Response.json({ ...describe(table), snapshots: snapshots(table) });
       }
       return problem(404, 'not_found', `no route ${path}`);
@@ -89,6 +88,11 @@ export function api(engine: () => Engine | null): (req: ApiRequest) => Promise<R
       return failure(err);
     }
   };
+}
+
+/** Without a pointer, or without a first version, a table is still being created. */
+function exists(table: Table | null): table is Table {
+  return table !== null && version(table, {}).snapshot !== null;
 }
 
 class MethodNotAllowed extends Error {}
@@ -103,7 +107,7 @@ function failure(err: unknown): Response {
   if (err instanceof BadRequest) return problem(400, 'bad_request', message);
   if (err instanceof BadStatement) return problem(400, 'sql', message, {}, err.position === undefined ? {} : { position: err.position });
   if (err instanceof UnsupportedType) return problem(400, 'sql', message);
-  if (err instanceof NoSuchTable) return problem(404, 'not_found', message);
+  if (err instanceof NoSuchTable) return problem(404, 'not_found', message, {}, err.table === undefined ? {} : { table: err.table });
   if (err instanceof Cancelled) return problem(409, 'cancelled', message);
   if (err instanceof TooMuchData) return problem(413, 'too_much_data', message);
   if (err instanceof Busy) return problem(429, 'busy', message, { 'retry-after': '1' });

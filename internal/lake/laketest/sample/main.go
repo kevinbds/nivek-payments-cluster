@@ -6,7 +6,8 @@
 // The table bronze.payments_payments gets one commit per file. Row i has
 // id p<i>, amount i, status captured when i is even and declined when it is
 // odd, a merchant m<i%7>, and a _ts that spreads the rows over the days. The
-// column note appears in the last commit, equal to "late".
+// column note appears in the last commit, equal to "late". The table
+// bronze.payments_created has no version yet.
 package main
 
 import (
@@ -75,6 +76,9 @@ func run(dir string, rows, files, days int64, signed bool) error {
 		{Name: "id", Type: parquet.String}, {Name: "merchant_id", Type: parquet.String}, {Name: "amount", Type: parquet.Long}, {Name: "status", Type: parquet.String},
 	}, []iceberg.PartitionField{{SourceID: 0, Name: "_ts_day", Transform: iceberg.Day}}, nil)
 	if err != nil {
+		return err
+	}
+	if _, err := c.Create(ctx, "bronze.payments_created", []iceberg.Field{{Name: "id", Type: parquet.String}}, nil, nil); err != nil {
 		return err
 	}
 	const firstDay, dayMicros = 20_000, int64(24 * time.Hour / time.Microsecond)

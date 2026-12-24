@@ -62,9 +62,13 @@ export interface Version {
 }
 
 export class NoSuchTable extends Error {
-  constructor(message: string) {
+  /** The table, when it is missing as a whole and not only one of its snapshots. */
+  readonly table: string | undefined;
+
+  constructor(message: string, table?: string) {
     super(message);
     this.name = 'NoSuchTable';
+    this.table = table;
   }
 }
 

@@ -256,8 +256,9 @@ The browser has a single Postgres session. Transactions must be short, never wai
   (`cluster.nats.sequence`) and its id (`cluster.nats.message`). When every table with rows in the batch is committed, the writer purges the stream
   up to that message and keeps the message itself. Nobody else purges `CDC`.
 - A writer that starts reads from the first message in the stream: the purge is the ack, so nothing older can be missing. In each table it skips
-  up to the position, but only if the stream still has a message with that sequence and that id. Otherwise the position counts as 0. The sequence
-  alone proves nothing: a stream that was created again, or lost its end in a crash, gives the same numbers to other messages.
+  up to the position, but only if the stream still has a message with that sequence and that id, or was purged past it. Otherwise the position
+  counts as 0. The sequence alone proves nothing: a stream that was created again, or lost its end in a crash, gives the same numbers to other
+  messages.
 - Two writers may overlap for a moment. A commit requires the position that its writer started from; the one that loses drops its batch and reads
   the positions again.
 - A message that is not a `Change` goes to `DLQ` and the batch goes on. Any other error stops the batch, which is read again.
@@ -314,7 +315,7 @@ The browser has a single Postgres session. Transactions must be short, never wai
 | Status | `code` |
 | --- | --- |
 | 400 | `sql` (the statement is wrong or is not a `SELECT`), `bad_request` (the rest of the request is wrong) |
-| 404 | `not_found`: table, snapshot or running query |
+| 404 | `not_found`: table, snapshot or running query. `table` has the name when the table itself does not exist |
 | 409 | `cancelled` |
 | 413 | `too_much_data`: more of the lake than fits in the cache (64 MiB) in one query; `out_of_memory` |
 | 429 | `busy`: 8 queries are waiting |
@@ -322,7 +323,40 @@ The browser has a single Postgres session. Transactions must be short, never wai
 | 503 | `starting`: scale to zero or a new pod; try again after `Retry-After` |
 | 504 | `timeout` |
 
-`lake-writer:8080` has `GET /v1/status`: `committed_rows` since the pod started and `position`, the last sequence of `CDC` in the lake.
+- `sources` in a request changes how the statement sees a table, by name: `{"snapshot": "42"}`, or `{"files": [{"path": "s3://...", "bytes": 9}]}`
+  for some Parquet files instead of the table, and `"columns": {"score": "DOUBLE"}` for columns that must be there with this type. One that the
+  table lacks is null. With `columns`, a table that does not exist is empty.
+- `POST /v1/build` is for `lake-writer`. It writes the result of `sql` as Parquet to `folder` (`s3://lake/<namespace>/<table>/data`), with the
+  columns and Iceberg ids of `field_ids` and one file per value of the expression `partition_by`. It answers `files` with `path`, `bytes`, `rows`
+  and `partition`. No table has them until somebody commits them.
+- `POST /v1/lineage` takes `sql` and the `columns` of every source. `columns` in the answer says for each column of the result what its value
+  depends on, with the filters and keys that choose the row, and `rows` what decides which rows there are.
+
+### Lake writer API
+
+`lake-writer:8080`. It builds `silver` and `gold` while a `query` pod runs, up to 10 s after a change (`LAKE_MODELS_EVERY`), and catches up when
+`query` wakes.
+
+**Not built yet, or no such table?** `query` answers 404 in both cases, with the name in `error.table`. `GET /v1/models` lists every silver and gold
+table that will exist, built or not, so a page decides like this:
+
+- The name is in the list: it is not built yet, and `last` says why. Null or `waiting`: try again, because the first build comes up to 10 s after
+  `query` is up. `failed`: no version has passed yet, and `last.error` says what is wrong. `blocked`: `last.error` names the table that it waits for,
+  and the state of that one decides.
+- The name starts with `bronze.`: such a table appears with the first change of its source, `bronze.<schema>_<table>`. Before that, nothing tells it from
+  a wrong name.
+- Any other name: there is no such table.
+
+A table counts from its first version, so 200 with no rows means that there is no data: the first build also runs when there are no payments.
+
+
+- `GET /v1/status`: `committed_rows` since the pod started and `position`, the last sequence of `CDC` in the lake.
+- `GET /v1/models`: `{"models": [...]}` in the order in which they are built, each with `name`, `description`, `materialized` (`merge` or `table`),
+  `sources`, `sql`, `tests`, `lineage` (as above, null until `query` ran once) and `last`, the last run that had something to do.
+- A run has `outcome`, `full`, `at`, `took_ms`, `rows_read`, `rows_written`, `snapshot_id`, `tests` (rows that break each one) and `error`. The outcomes:
+  `built`, `current` (nothing changed), `failed` (the last good version stays), `blocked` (a table it needs has a problem), `waiting` (`query` sleeps).
+- `POST /v1/models/run` builds now and answers `{"runs": {"<name>": {...}}}`. `?full=true` starts from scratch, `?only=a,b` limits it. 503
+  `query_asleep` when there is no `query` pod.
 
 ## Telemetry
 
