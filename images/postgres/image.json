@@ -1,0 +1,7 @@
+{
+  "assets": [
+    { "from": "node_modules/@electric-sql/pglite/dist/pglite.wasm", "to": "pglite.wasm" },
+    { "from": "node_modules/@electric-sql/pglite/dist/pglite.data", "to": "pglite.data" }
+  ],
+  "external": ["node:*", "module"]
+}

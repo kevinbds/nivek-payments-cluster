@@ -26,10 +26,10 @@ spec:
           envFrom:
             - configMapRef:
                 name: platform
-          # Not measured yet. Python in the browser is WebAssembly too, and slow to start.
+          # Dies with 32Mi under load. The highest use seen was 43Mi.
           resources:
             limits:
-              memory: 256Mi
+              memory: 64Mi
           startupProbe:
             httpGet:
               path: /healthz

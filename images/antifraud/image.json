@@ -1,0 +1,10 @@
+{
+  "assets": [
+    { "from": "node_modules/pyodide/pyodide.asm.mjs", "to": "pyodide-314.0.8/pyodide.asm.mjs" },
+    { "from": "node_modules/pyodide/pyodide.asm.wasm", "to": "pyodide-314.0.8/pyodide.asm.wasm" },
+    { "from": "node_modules/pyodide/python_stdlib.zip", "to": "pyodide-314.0.8/python_stdlib.zip" },
+    { "from": "node_modules/pyodide/pyodide-lock.json", "to": "pyodide-314.0.8/pyodide-lock.json" }
+  ],
+  "external": ["node:*"],
+  "inputs": ["services/antifraud/requirements.txt", "services/antifraud/antifraud"]
+}

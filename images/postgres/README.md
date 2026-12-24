@@ -1,0 +1,85 @@
+# postgres
+
+PostgreSQL 19 for the browser: [PGlite](https://pglite.dev) 0.6.3 on port 5432 of the pod network. Any client that speaks the
+protocol works; the services use pgx. On Linux the same manifests run the official image, and nothing here is used.
+
+PGlite is one Postgres process in single user mode. That gives this image one session, no background processes and no way to
+interrupt a query. The rest of the folder deals with those three facts.
+
+| File | |
+|---|---|
+| `pooler.ts` | connections, the queue for the session, timeouts, group commit |
+| `sql.ts` | finds the statements that cannot work behind the pooler |
+| `protocol.ts` | messages of the frontend/backend protocol |
+| `engine.ts` | starts Postgres and notices when it dies |
+| `pgdata.ts`, `ordered.ts` | the data directory on a volume, with a real fsync |
+| `maintenance.ts` | checkpoints and vacuum |
+| `build.ts` | runs initdb once and ships the result (2.4 MB compressed) |
+
+## What a client can expect
+
+The pooler works per transaction, like PgBouncer with `pool_mode = transaction`. A client gets the session with its first message and
+keeps it until no transaction is open. Then the session is reset with `DISCARD ALL` and goes to the next client in order of arrival.
+
+**Transactions run one at a time.** They never wait for a lock, never deadlock and are serializable at any isolation level. This is
+stricter than a normal server, so code that works here may still need its locks and retries there. Between two transactions everything
+can happen: reading in one and writing in another loses updates, which `test/browser.test.ts` shows.
+
+Kept for each client: the startup parameters, including `application_name` and `options`. Everything else ends with the transaction.
+
+Refused with `0A000` before anything runs, because it would only look like it works:
+
+- `LISTEN`, `PREPARE`, prepared statements with a name (pgx: `QueryExecModeExec`)
+- `COPY ... FROM STDIN`: PGlite cannot wait for the network in the middle of a statement. Use `insert ... select from unnest($1, $2)`
+- outside a transaction, as the last statement: `SET`, `CREATE TEMP`, `DECLARE ... WITH HOLD`, `pg_advisory_lock`
+
+Inside a transaction the last group works. A statement built at run time (`EXECUTE` in a function) is not inspected; it fails or loses its
+effect at the reset, without harm to other clients.
+
+| Situation | Answer |
+|---|---|
+| too many connections (`MAX_CLIENTS`, 200) | `53300`, connection closed |
+| too many clients in the queue (`MAX_WAITING`, 100) | `53300`, the connection stays |
+| idle in a transaction (`IDLE_IN_TRANSACTION_MS`, 5000) | rollback, `25P03`, connection closed |
+| long transaction (`TRANSACTION_MS`, 30000), checked between statements | rollback, `25P04`, connection closed |
+| client gone in a transaction | rollback |
+| message or batch too big (`MAX_MESSAGE_BYTES`, 32 MiB) | `08P01` or `54000`, connection closed |
+| cancel request for a client in the queue | `57014` |
+| cancel request for a query that runs | nothing: it cannot be interrupted, and `statement_timeout` does not fire either |
+| Postgres died | `57P02` to everybody, the pod ends and starts again |
+
+There is no authentication: the network of the cluster exists only inside one page. The only user and database is `postgres`.
+
+## Durability
+
+With a volume, an answer to a commit leaves only after an fsync of the log that ended on the device, through `flush()` of an OPFS access
+handle. Clients that commit while others wait share one fsync. The tests stop the disk at many points of a workload, start Postgres
+from what a kill or a power cut would have left, and look for every acknowledged transaction.
+
+The power cuts are tested with `ordered.ts`, which stores the data before the journal that describes it. The image opens its volume
+without it in this version. So for the image a killed pod or a closed page is covered, and a power cut of the machine is not: Postgres
+could find a damaged page and refuse to use the table.
+
+The `opfs-ahp` filesystem of PGlite is not used. It rewrites its own state file in place about once per minute, and a kill between the
+truncate and the write loses the whole database without an error.
+
+Without a volume everything is in memory and ends with the pod. The log says so at the start.
+
+## Maintenance
+
+A single user Postgres never checkpoints by itself, and its log would grow until the disk is full. The pod asks for a checkpoint after
+16 MiB of log (`CHECKPOINT_WAL_BYTES`), and every 30 s (`VACUUM_INTERVAL_MS`) vacuums and analyzes the tables that pass the thresholds
+of autovacuum. Both wait in the queue like any client.
+
+## HTTP on 8080
+
+`/healthz`, `/readyz` (503 while starting) and `/metrics.json`: connections, queue, who has the session, transactions, forced rollbacks,
+refusals, time waiting and working, flushes, checkpoints and memory. A long query delays these answers too, because it blocks the only thread.
+
+## Tests
+
+```sh
+node --test images/postgres/test/pooler.test.ts images/postgres/test/maintenance.test.ts   # real PGlite, raw protocol
+CRASH_POINTS=60 CRASH_SEED=7 node --test images/postgres/test/crash.test.ts                # kills and power cuts
+node --test images/postgres/test/browser.test.ts                                           # Chromium, pgx compiled to wasm
+```

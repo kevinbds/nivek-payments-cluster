@@ -1,0 +1,2 @@
+# The only dependency at run time. images/antifraud/build.ts ships this same wheel in the browser image.
+nats-py @ https://files.pythonhosted.org/packages/b4/5a/dbc821dce27cf8f322f36fc99ad2b5c61d37f0b6a96604077aae892ccffb/nats_py-2.17.0-py3-none-any.whl#sha256=fc7d01f68957462220d6bdce310cad1707eeb5fbd369903d84217b18ea341c0e
