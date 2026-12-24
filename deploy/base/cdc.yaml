@@ -1,0 +1,61 @@
+apiVersion: v1
+kind: Service
+metadata:
+  name: cdc
+spec:
+  selector:
+    app: cdc
+  ports:
+    - port: 8080
+---
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: cdc
+spec:
+  # One replica reads at a time, by a lease in the database.
+  replicas: 1
+  # The rollout never removes a ready pod before its replacement is ready.
+  strategy:
+    type: RollingUpdate
+    rollingUpdate:
+      maxSurge: 1
+      maxUnavailable: 0
+  selector:
+    matchLabels:
+      app: cdc
+  template:
+    metadata:
+      labels:
+        app: cdc
+    spec:
+      containers:
+        - name: cdc
+          image: payments-cluster:dev
+          args: [cdc]
+          ports:
+            - containerPort: 8080
+          envFrom:
+            - configMapRef:
+                name: platform
+          resources:
+            limits:
+              memory: 64Mi
+          startupProbe:
+            httpGet:
+              path: /healthz
+              port: 8080
+            periodSeconds: 1
+            failureThreshold: 120
+          readinessProbe:
+            httpGet:
+              path: /readyz
+              port: 8080
+            periodSeconds: 2
+            timeoutSeconds: 3
+          livenessProbe:
+            httpGet:
+              path: /healthz
+              port: 8080
+            periodSeconds: 10
+            timeoutSeconds: 5

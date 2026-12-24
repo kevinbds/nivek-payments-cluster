@@ -1,0 +1,79 @@
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: antifraud
+spec:
+  # No replicas: the autoscaler owns the number.
+  # The rollout never removes a ready pod before its replacement is ready.
+  strategy:
+    type: RollingUpdate
+    rollingUpdate:
+      maxSurge: 1
+      maxUnavailable: 0
+  selector:
+    matchLabels:
+      app: antifraud
+  template:
+    metadata:
+      labels:
+        app: antifraud
+    spec:
+      containers:
+        - name: antifraud
+          image: antifraud:dev
+          ports:
+            - containerPort: 8080
+          envFrom:
+            - configMapRef:
+                name: platform
+          # Not measured yet. Python in the browser is WebAssembly too, and slow to start.
+          resources:
+            limits:
+              memory: 256Mi
+          startupProbe:
+            httpGet:
+              path: /healthz
+              port: 8080
+            periodSeconds: 1
+            failureThreshold: 120
+          readinessProbe:
+            httpGet:
+              path: /readyz
+              port: 8080
+            periodSeconds: 2
+            timeoutSeconds: 3
+          livenessProbe:
+            httpGet:
+              path: /healthz
+              port: 8080
+            periodSeconds: 10
+            timeoutSeconds: 5
+---
+# On another cluster this metric needs an external metrics adapter. The target is
+# a first guess, to be replaced by what one pod handles in a few seconds.
+apiVersion: autoscaling/v2
+kind: HorizontalPodAutoscaler
+metadata:
+  name: antifraud
+spec:
+  scaleTargetRef:
+    apiVersion: apps/v1
+    kind: Deployment
+    name: antifraud
+  minReplicas: 1
+  maxReplicas: 2
+  metrics:
+    - type: External
+      external:
+        metric:
+          name: nats_consumer_pending
+          selector:
+            matchLabels:
+              stream: PAYMENTS
+              consumer: antifraud
+        target:
+          type: AverageValue
+          averageValue: "200"
+  behavior:
+    scaleDown:
+      stabilizationWindowSeconds: 60

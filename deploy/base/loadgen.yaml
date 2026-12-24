@@ -1,0 +1,59 @@
+# Sends payments through the API. It starts at rate zero: PUT /v1/load changes it.
+apiVersion: v1
+kind: Service
+metadata:
+  name: loadgen
+spec:
+  selector:
+    app: loadgen
+  ports:
+    - port: 8080
+---
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: loadgen
+spec:
+  replicas: 1
+  selector:
+    matchLabels:
+      app: loadgen
+  template:
+    metadata:
+      labels:
+        app: loadgen
+    spec:
+      containers:
+        - name: loadgen
+          image: payments-cluster:dev
+          args: [loadgen]
+          ports:
+            - containerPort: 8080
+          envFrom:
+            - configMapRef:
+                name: platform
+          env:
+            - name: PAYMENTS_URL
+              value: http://payments-api:8080
+            - name: LOAD_RATE
+              value: "0"
+          resources:
+            limits:
+              memory: 64Mi
+          startupProbe:
+            httpGet:
+              path: /healthz
+              port: 8080
+            periodSeconds: 1
+            failureThreshold: 30
+          readinessProbe:
+            httpGet:
+              path: /readyz
+              port: 8080
+            periodSeconds: 2
+          livenessProbe:
+            httpGet:
+              path: /healthz
+              port: 8080
+            periodSeconds: 10
+            timeoutSeconds: 5

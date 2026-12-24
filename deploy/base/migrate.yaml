@@ -1,0 +1,46 @@
+# Applies the migrations, is ready after the last one and then only answers the
+# probes. The other services wait for the schema, so the order in which the pods
+# start does not matter.
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: migrate
+spec:
+  replicas: 1
+  selector:
+    matchLabels:
+      app: migrate
+  template:
+    metadata:
+      labels:
+        app: migrate
+    spec:
+      containers:
+        - name: migrate
+          image: payments-cluster:dev
+          args: [migrate]
+          ports:
+            - containerPort: 8080
+          envFrom:
+            - configMapRef:
+                name: platform
+          resources:
+            limits:
+              memory: 64Mi
+          startupProbe:
+            httpGet:
+              path: /healthz
+              port: 8080
+            periodSeconds: 1
+            failureThreshold: 120
+          readinessProbe:
+            httpGet:
+              path: /readyz
+              port: 8080
+            periodSeconds: 2
+          livenessProbe:
+            httpGet:
+              path: /healthz
+              port: 8080
+            periodSeconds: 10
+            timeoutSeconds: 5

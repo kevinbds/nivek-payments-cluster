@@ -1,0 +1,78 @@
+# In the browser the image `postgres` is PGlite behind a pooler.
+apiVersion: v1
+kind: PersistentVolumeClaim
+metadata:
+  name: postgres-data
+spec:
+  accessModes: [ReadWriteOnce]
+  resources:
+    requests:
+      storage: 1Gi
+---
+apiVersion: v1
+kind: Service
+metadata:
+  name: postgres
+spec:
+  selector:
+    app: postgres
+  ports:
+    - port: 5432
+---
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: postgres
+spec:
+  replicas: 1
+  # Two servers must never open one data directory.
+  strategy:
+    type: Recreate
+  selector:
+    matchLabels:
+      app: postgres
+  template:
+    metadata:
+      labels:
+        app: postgres
+      annotations:
+        cluster.browser/image: postgres
+    spec:
+      containers:
+        - name: postgres
+          image: postgres:18-alpine
+          ports:
+            - containerPort: 5432
+          env:
+            # The database is only reachable inside the cluster and holds
+            # generated payments. Real data needs a password in a Secret.
+            - name: POSTGRES_HOST_AUTH_METHOD
+              value: trust
+            - name: PGDATA
+              value: /data/pgdata
+          # The memory of PGlite starts at 128 MiB and stayed there under light
+          # load. How far it grows with heavy queries is not measured yet.
+          resources:
+            limits:
+              memory: 384Mi
+          startupProbe:
+            tcpSocket:
+              port: 5432
+            periodSeconds: 1
+            failureThreshold: 120
+          readinessProbe:
+            tcpSocket:
+              port: 5432
+            periodSeconds: 2
+          livenessProbe:
+            tcpSocket:
+              port: 5432
+            periodSeconds: 10
+            timeoutSeconds: 5
+          volumeMounts:
+            - name: data
+              mountPath: /data
+      volumes:
+        - name: data
+          persistentVolumeClaim:
+            claimName: postgres-data

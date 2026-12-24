@@ -1,0 +1,63 @@
+apiVersion: v1
+kind: Service
+metadata:
+  name: telemetry
+spec:
+  selector:
+    app: telemetry
+  ports:
+    - name: otlp
+      port: 4318
+    - name: http
+      port: 8080
+---
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: telemetry
+spec:
+  replicas: 1
+  # It keeps everything in memory: a second pod would only split the traces.
+  strategy:
+    type: Recreate
+  selector:
+    matchLabels:
+      app: telemetry
+  template:
+    metadata:
+      labels:
+        app: telemetry
+    spec:
+      containers:
+        - name: telemetry
+          image: telemetry:dev
+          ports:
+            - name: otlp
+              containerPort: 4318
+            - name: http
+              containerPort: 8080
+          env:
+            # Data only. Queries and garbage come on top of it, so the limit
+            # needs a measurement under load.
+            - name: TELEMETRY_MEMORY_MIB
+              value: "48"
+          resources:
+            limits:
+              memory: 128Mi
+          startupProbe:
+            httpGet:
+              path: /healthz
+              port: http
+            periodSeconds: 1
+            failureThreshold: 60
+          readinessProbe:
+            httpGet:
+              path: /readyz
+              port: http
+            periodSeconds: 5
+          livenessProbe:
+            httpGet:
+              path: /healthz
+              port: http
+            periodSeconds: 10
+            timeoutSeconds: 5

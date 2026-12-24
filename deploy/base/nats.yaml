@@ -1,0 +1,102 @@
+# The official NATS server. In the browser the image `broker` embeds the same
+# server with its own settings and ignores these arguments.
+apiVersion: v1
+kind: PersistentVolumeClaim
+metadata:
+  name: nats-data
+spec:
+  accessModes: [ReadWriteOnce]
+  resources:
+    requests:
+      storage: 512Mi
+---
+apiVersion: v1
+kind: Service
+metadata:
+  name: nats
+spec:
+  selector:
+    app: nats
+  ports:
+    - name: client
+      port: 4222
+    - name: monitor
+      port: 8080
+---
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: nats
+spec:
+  replicas: 1
+  # Two servers must never share one JetStream directory.
+  strategy:
+    type: Recreate
+  selector:
+    matchLabels:
+      app: nats
+  template:
+    metadata:
+      labels:
+        app: nats
+      annotations:
+        cluster.browser/image: broker
+    spec:
+      containers:
+        - name: nats
+          image: nats:2.15.4-alpine
+          # sync_interval has no flag, so the server needs a file. By default the
+          # server acks before the message is synced to the disk, and the outbox
+          # deletes an event when it gets the ack.
+          args:
+            - sh
+            - -c
+            - |
+              cat > /tmp/nats.conf <<EOF
+              http: 8080
+              jetstream {
+                store_dir: /data
+                sync_interval: always
+                max_memory_store: 16MB
+                max_file_store: 256MB
+              }
+              EOF
+              exec nats-server -c /tmp/nats.conf
+          ports:
+            - name: client
+              containerPort: 4222
+            - name: monitor
+              containerPort: 8080
+          env:
+            - name: NATS_STORE_DIR
+              value: /data
+          # It used 24 MiB in the browser under light load, and 66 MiB on Linux
+          # with 28,000 messages waiting. Measure full streams in the browser.
+          resources:
+            limits:
+              memory: 96Mi
+          # The stock image has no /readyz.
+          startupProbe:
+            httpGet:
+              path: /healthz
+              port: monitor
+            periodSeconds: 1
+            failureThreshold: 60
+          readinessProbe:
+            httpGet:
+              path: /healthz?js-server-only=true
+              port: monitor
+            periodSeconds: 2
+          livenessProbe:
+            httpGet:
+              path: /healthz?js-enabled-only=true
+              port: monitor
+            periodSeconds: 10
+            timeoutSeconds: 5
+          volumeMounts:
+            - name: data
+              mountPath: /data
+      volumes:
+        - name: data
+          persistentVolumeClaim:
+            claimName: nats-data

@@ -1,0 +1,33 @@
+# The same files on a real Kubernetes: kubectl apply -k deploy
+#
+# Only what a browser does not need is here. It still takes images named like in
+# the files, and an adapter that serves nats_consumer_pending (num_pending +
+# num_ack_pending of a consumer) as an external metric to the autoscalers.
+apiVersion: kustomize.config.k8s.io/v1beta1
+kind: Kustomization
+resources:
+  - base/antifraud.yaml
+  - base/cdc.yaml
+  - base/lake-writer.yaml
+  - base/ledger.yaml
+  - base/loadgen.yaml
+  - base/migrate.yaml
+  - base/nats.yaml
+  - base/object-store.yaml
+  - base/outbox-relay.yaml
+  - base/payments-api.yaml
+  - base/platform.yaml
+  - base/postgres.yaml
+  - base/processor.yaml
+  - base/query.yaml
+  - base/telemetry.yaml
+patches:
+  # Kubernetes changes the endpoints and stops the pod at the same time, so new
+  # requests still arrive for a moment. In the browser the endpoints go first.
+  - target:
+      kind: ConfigMap
+      name: platform
+    patch: |
+      - op: add
+        path: /data/SHUTDOWN_DELAY
+        value: 3s

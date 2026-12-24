@@ -1,0 +1,216 @@
+package manifest
+
+import (
+	"encoding/json"
+	"errors"
+	"strings"
+	"testing"
+)
+
+const valid = `
+# A comment alone is not an object.
+---
+apiVersion: v1
+kind: ConfigMap
+metadata: {name: shared}
+data:
+  NATS_URL: nats://nats:4222
+---
+apiVersion: v1
+kind: PersistentVolumeClaim
+metadata: {name: data}
+spec:
+  accessModes: [ReadWriteOnce]
+  resources: {requests: {storage: 1Gi}}
+---
+apiVersion: v1
+kind: Service
+metadata: {name: api}
+spec:
+  selector: {app: api}
+  ports:
+    - {port: 8080, targetPort: http}
+---
+apiVersion: apps/v1
+kind: Deployment
+metadata: {name: api}
+spec:
+  selector: {matchLabels: {app: api}}
+  template:
+    metadata: {labels: {app: api}}
+    spec:
+      containers:
+        - name: api
+          image: registry.example/team/payments-cluster:dev
+          args: [payments-api]
+          env: [{name: LEVEL, value: "1"}]
+          envFrom: [{configMapRef: {name: shared}}]
+          ports: [{name: http, containerPort: 8080}]
+          resources: {limits: {memory: 64Mi}}
+          readinessProbe: {httpGet: {path: /readyz, port: http}}
+---
+apiVersion: autoscaling/v2
+kind: HorizontalPodAutoscaler
+metadata: {name: api}
+spec:
+  scaleTargetRef: {apiVersion: apps/v1, kind: Deployment, name: api}
+  maxReplicas: 3
+  metrics:
+    - type: External
+      external:
+        metric: {name: nats_consumer_pending, selector: {matchLabels: {stream: PAYMENTS, consumer: api}}}
+        target: {type: AverageValue, averageValue: "50"}
+---
+apiVersion: apps/v1
+kind: Deployment
+metadata: {name: store}
+spec:
+  replicas: 1
+  strategy: {type: Recreate}
+  selector: {matchLabels: {app: store}}
+  template:
+    metadata: {labels: {app: store}}
+    spec:
+      containers:
+        - name: store
+          image: store:dev
+          resources: {limits: {memory: 128Mi}}
+          volumeMounts: [{name: data, mountPath: /data}]
+      volumes: [{name: data, persistentVolumeClaim: {claimName: data}}]
+`
+
+func TestDefaultsAreTheOnesOfKubernetes(t *testing.T) {
+	objects, err := Parse([]byte(valid))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(objects) != 6 {
+		t.Fatalf("got %d objects", len(objects))
+	}
+	d := objects[3].Value.(*Deployment)
+	if d.Spec.Replicas != nil {
+		t.Error("replicas must stay unset: an autoscaler may own it")
+	}
+	if *d.Spec.ProgressDeadlineSeconds != 600 || *d.Spec.RevisionHistoryLimit != 10 || *d.Spec.Template.Spec.TerminationGracePeriodSeconds != 30 {
+		t.Errorf("deployment defaults: %+v", d.Spec)
+	}
+	r := d.Spec.Strategy.RollingUpdate
+	if r.MaxSurge.Of(3, true) != 1 || r.MaxUnavailable.Of(3, false) != 0 {
+		t.Errorf("25%% of 3 must be one more and none less, got %v and %v", r.MaxSurge.Of(3, true), r.MaxUnavailable.Of(3, false))
+	}
+	c := d.Spec.Template.Container()
+	if p := c.ReadinessProbe; p.PeriodSeconds != 10 || p.TimeoutSeconds != 1 || p.FailureThreshold != 3 || p.SuccessThreshold != 1 {
+		t.Errorf("probe defaults: %+v", p)
+	}
+	if c.Resources.Requests.Memory.Value() != 64<<20 {
+		t.Error("the request must default to the limit")
+	}
+	if got := d.Spec.Template.Image(); got != "payments-cluster" {
+		t.Errorf("image %q", got)
+	}
+	h := objects[4].Value.(*Autoscaler)
+	if *h.Spec.Behavior.ScaleDown.StabilizationWindowSeconds != 300 || *h.Spec.Behavior.ScaleUp.StabilizationWindowSeconds != 0 || len(h.Spec.Behavior.ScaleUp.Policies) != 2 {
+		t.Errorf("behavior defaults: %+v", h.Spec.Behavior)
+	}
+}
+
+func TestJSONRoundTrip(t *testing.T) {
+	objects, err := Parse([]byte(valid))
+	if err != nil {
+		t.Fatal(err)
+	}
+	first, err := json.Marshal(objects[3].Value)
+	if err != nil {
+		t.Fatal(err)
+	}
+	var back Deployment
+	if err := json.Unmarshal(first, &back); err != nil {
+		t.Fatal(err)
+	}
+	second, _ := json.Marshal(back)
+	if string(first) != string(second) {
+		t.Errorf("state on disk would change the revision:\n%s\n%s", first, second)
+	}
+}
+
+// Each case edits the valid file and must fail in the right place.
+func TestProblems(t *testing.T) {
+	cases := map[string]struct{ old, new, object, path, message string }{
+		"unsupported field":        {"      containers:\n        - name: api\n", "      initContainers: []\n      containers:\n        - name: api\n", "Deployment/api", "spec.template.spec.initContainers", "unknown or unsupported"},
+		"typo":                     {"readinessProbe:", "readynessProbe:", "Deployment/api", "spec.template.spec.containers[0].readynessProbe", "unknown or unsupported"},
+		"cpu limit":                {"limits: {memory: 64Mi}", "limits: {memory: 64Mi, cpu: 100m}", "Deployment/api", "spec.template.spec.containers[0].resources.limits.cpu", "unknown or unsupported"},
+		"no memory limit":          {"resources: {limits: {memory: 64Mi}}", "resources: {}", "Deployment/api", "spec.template.spec.containers[0].resources.limits.memory", "is required"},
+		"number in env":            {`value: "1"`, `value: 1`, "Deployment/api", "spec.template.spec.containers[0].env[0].value", "with quotes"},
+		"YAML 1.1 boolean":         {`value: "1"`, `value: yes`, "Deployment/api", "spec.template.spec.containers[0].env[0].value", "with quotes"},
+		"text in a number":         {"maxReplicas: 3", "maxReplicas: many", "HorizontalPodAutoscaler/api", "spec.maxReplicas", "whole number"},
+		"selector mismatch":        {"selector: {matchLabels: {app: api}}", "selector: {matchLabels: {app: other}}", "Deployment/api", "spec.selector.matchLabels", "labels of the template"},
+		"port translation":         {"targetPort: http", "targetPort: 9090", "Service/api", "spec.ports[0].targetPort", "equal to port"},
+		"unknown metric":           {"name: nats_consumer_pending", "name: cpu", "HorizontalPodAutoscaler/api", "spec.metrics[0].external.metric.name", "only nats_consumer_pending"},
+		"unknown probe port":       {"port: http}}", "port: web}}", "Deployment/api", "spec.template.spec.containers[0].readinessProbe.httpGet.port", "not the name of a port"},
+		"browser annotation typo":  {"metadata: {name: api}\nspec:\n  selector: {matchLabels", "metadata: {name: api, annotations: {cluster.browser/scale-zero: \"true\"}}\nspec:\n  selector: {matchLabels", "Deployment/api", `metadata.annotations["cluster.browser/scale-zero"]`, "unknown annotation"},
+		"repeated field":           {"  maxReplicas: 3", "  maxReplicas: 3\n  maxReplicas: 4", "HorizontalPodAutoscaler/api", "spec.maxReplicas", "repeated"},
+		"kind outside the subset":  {"kind: ConfigMap", "kind: Secret", "", "kind", "not supported"},
+		"wrong version":            {"apiVersion: apps/v1\nkind: Deployment\nmetadata: {name: api}", "apiVersion: extensions/v1beta1\nkind: Deployment\nmetadata: {name: api}", "Deployment/api", "apiVersion", "must be apps/v1"},
+		"name too long for a pod":  {"metadata: {name: api}\nspec:\n  selector: {matchLabels", "metadata: {name: " + strings.Repeat("a", 47) + "}\nspec:\n  selector: {matchLabels", "Deployment/" + strings.Repeat("a", 47), "metadata.name", "at most 46"},
+		"two writers":              {"  replicas: 1", "  replicas: 2", "Deployment/store", "spec.replicas", "must be 1 with a persistentVolumeClaim: a volume has one writer"},
+		"no pod for a volume":      {"  replicas: 1", "  replicas: 0", "Deployment/store", "spec.replicas", "must be 1 with a persistentVolumeClaim"},
+		"two writers in a rollout": {"  strategy: {type: Recreate}", "  strategy: {type: RollingUpdate, rollingUpdate: {maxSurge: 0, maxUnavailable: 1}}", "Deployment/store", "spec.strategy.type", "must be Recreate with a persistentVolumeClaim"},
+		"reserved name":            {"kind: Service\nmetadata: {name: api}", "kind: Service\nmetadata: {name: control-plane}", "Service/control-plane", "metadata.name", "reserved"},
+		"volume mounted elsewhere": {"volumeMounts: [{name: data", "volumeMounts: [{name: cache", "Deployment/store", "spec.template.spec.containers[0].volumeMounts[0].name", "name of a volume"},
+	}
+	for name, c := range cases {
+		t.Run(name, func(t *testing.T) {
+			if strings.Count(valid, c.old) != 1 {
+				t.Fatalf("%q must appear once in the base file", c.old)
+			}
+			file := strings.Replace(valid, c.old, c.new, 1)
+			_, err := Parse([]byte(file))
+			var problems Problems
+			if !errors.As(err, &problems) {
+				t.Fatalf("want problems, got %v", err)
+			}
+			p := problems[len(problems)-1]
+			if p.Object != c.object || p.Path != c.path || !strings.Contains(p.Message, c.message) {
+				t.Fatalf("got %v", err)
+			}
+			// The line must be the one a person would look at.
+			field := strings.Trim(p.Path[strings.LastIndexAny(p.Path, ".[")+1:], `"]0`)
+			if line := strings.Split(file, "\n")[p.Line-1]; !strings.Contains(line, field) && !strings.Contains(line, "resources") {
+				t.Errorf("line %d is %q, path %s", p.Line, line, p.Path)
+			}
+		})
+	}
+}
+
+func TestEveryProblemIsReportedAtOnce(t *testing.T) {
+	file := strings.NewReplacer("targetPort: http", "targetPort: 1", "maxReplicas: 3", "maxReplicas: 0").Replace(valid)
+	_, err := Parse([]byte(file))
+	var problems Problems
+	if !errors.As(err, &problems) || len(problems) != 2 {
+		t.Fatalf("want two problems, got %v", err)
+	}
+	if problems[0].Document != 3 || problems[1].Document != 5 {
+		t.Errorf("documents %d and %d", problems[0].Document, problems[1].Document)
+	}
+}
+
+func TestDuplicateObject(t *testing.T) {
+	_, err := Parse([]byte("apiVersion: v1\nkind: ConfigMap\nmetadata: {name: a}\n---\napiVersion: v1\nkind: ConfigMap\nmetadata: {name: a}\n"))
+	if err == nil || !strings.Contains(err.Error(), "document 2 (ConfigMap/a), line 7: metadata.name: already declared in document 1") {
+		t.Fatalf("got %v", err)
+	}
+}
+
+func TestQuantity(t *testing.T) {
+	for in, want := range map[string]int64{"64Mi": 64 << 20, "1.5Gi": 3 << 29, "128M": 128e6, "1000": 1000, "500m": 1, "0.1": 1} {
+		q, err := ParseQuantity(in)
+		if err != nil || q.Value() != want {
+			t.Errorf("%s: got %d, %v", in, q.Value(), err)
+		}
+	}
+	for _, in := range []string{"", "Mi", "64MB", "-1", "1e3x", "1.2.3", "99999999999Ti"} {
+		if _, err := ParseQuantity(in); err == nil {
+			t.Errorf("%q must not parse", in)
+		}
+	}
+}

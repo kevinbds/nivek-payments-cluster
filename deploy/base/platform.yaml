@@ -1,0 +1,10 @@
+# Where the shared services are. Every pod reads it, whatever its language.
+apiVersion: v1
+kind: ConfigMap
+metadata:
+  name: platform
+data:
+  NATS_URL: nats://nats:4222
+  DATABASE_URL: postgres://postgres@postgres:5432/postgres?sslmode=disable
+  OTLP_ENDPOINT: http://telemetry:4318
+  S3_ENDPOINT: http://object-store:8080

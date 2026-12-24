@@ -2,6 +2,7 @@
 package main
 
 import (
+	_ "github.com/kevinbds/nivek-payments-cluster/internal/controlplane"
 	_ "github.com/kevinbds/nivek-payments-cluster/internal/ledger"
 	_ "github.com/kevinbds/nivek-payments-cluster/internal/loadgen"
 	_ "github.com/kevinbds/nivek-payments-cluster/internal/migrate"

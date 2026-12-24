@@ -140,18 +140,28 @@ of the old one. `nats`, `postgres` and `object-store` refer to each other's data
 
 | Route | |
 |---|---|
+| `GET /api/cluster` | memory (budget, reserved, used) and how many pods are ready or waiting |
 | `GET /api/deployments`, `GET /api/deployments/{name}` | desired and observed state |
-| `PUT /api/manifests` | body is YAML with many documents; applies all or nothing |
+| `PUT /api/manifests` | body is YAML with many documents; applies all or nothing. `?prune=true` removes what is not in it |
 | `PUT /api/deployments/{name}/scale` | `{"replicas": 3}` |
-| `GET /api/pods`, `DELETE /api/pods/{name}`, `GET /api/pods/{name}/logs` | |
+| `POST /api/deployments/{name}/start` | wakes a deployment that sleeps when idle; repeat while it is in use |
+| `GET /api/services` | |
+| `GET /api/pods`, `DELETE /api/pods/{name}` | `memory.usedBytes` is missing when unknown |
+| `GET /api/pods/{name}/logs?follow=&tailLines=&timestamps=` | |
 | `GET /api/events?follow=1` | newline-delimited JSON |
+
+Lists are `{"items": []}`. Errors are `{"error", "problems": [{"document", "object", "line", "path", "message"}]}`.
 
 Manifests are a subset of Kubernetes: `apps/v1 Deployment`, `v1 Service`, `v1 ConfigMap`, `v1 PersistentVolumeClaim`,
 `autoscaling/v2 HorizontalPodAutoscaler` with one external metric (`nats_consumer_pending`). An unsupported field is an error, never ignored.
-The same files must apply to a real k3s, so browser-only choices go in annotations `cluster.browser/*`. The image name is the same on
-both sides; on Linux it is a container with the same code. Images in Python and JavaScript keep their logic apart from the transport,
-because there they use ordinary sockets.
+A pod has one container and at most one volume, a Service has `targetPort` equal to `port`, and there are no CPU limits, because a page cannot
+enforce them. The same files must apply to a real k3s, so browser-only choices go in annotations: `cluster.browser/image`,
+`cluster.browser/scale-to-zero` and `cluster.browser/idle-seconds`. What only Linux needs is in `deploy/kustomization.yaml`; the page sends
+`deploy/base/*.yaml` alone. The image name is the same on both sides; on Linux it is a container with the same code. Images in Python and
+JavaScript keep their logic apart from the transport, because there they use ordinary sockets.
 
+- A rollout past its progress deadline goes back to the last revision that worked. Kubernetes only reports it.
+- The limits of all pods together must fit `CLUSTER_MEMORY_MIB` (2560). A pod that does not fit waits.
 - A Deployment with a volume has one replica, the strategy `Recreate` and no autoscaler. Anything else is refused.
 - `nats_consumer_pending` is what is waiting plus what was delivered and not acked (`num_pending + num_ack_pending`). Without the
   second part the autoscaler would scale down in the middle of a failure, when messages are between attempts.
@@ -260,6 +270,59 @@ The browser has a single Postgres session. Transactions must be short, never wai
 - `Authorization` in the object store: with `AWS_ACCESS_KEY_ID` and `AWS_SECRET_ACCESS_KEY` set, every request needs an AWS signature version 4 made
   with them, or it gets 403. Without them the header is ignored and every client may do everything. The browser runs without: only pods of the
   same tab can connect. On Linux set them, and also in `lake-writer` and `query`.
+
+### Query API
+
+`query:8080`. One query runs at a time and the others wait in order. `traceparent` goes on to the object store.
+
+`POST /v1/query` runs one `SELECT` (also `WITH`, `FROM`, `VALUES`, `DESCRIBE`, `SUMMARIZE`) in the dialect of DuckDB. Tables are `<namespace>.<name>`.
+
+```jsonc
+{
+  "sql": "select status, count(*) n from bronze.payments_payments group by 1",
+  "id": "tab-1",                    // optional, 1 to 100 of [A-Za-z0-9_.-]; the name to cancel it by
+  "max_rows": 1000,                 // optional, up to 100000
+  "timeout_ms": 30000,              // optional, up to 120000, includes the wait
+  "as_of": "2026-01-31T10:00:00Z",  // optional: every table as it was at this time
+  "snapshots": { "gold.daily": "4209544515885745466" }  // optional: some tables at a snapshot; wins over as_of
+}
+```
+
+```jsonc
+{
+  "id": "tab-1",
+  "columns": [{ "name": "status", "type": "VARCHAR" }, { "name": "n", "type": "BIGINT" }],
+  "rows": [["captured", 500], ["declined", 500]],   // arrays, in the order of columns
+  "row_count": 2,
+  "truncated": false,                                // true when max_rows, or 32 MiB, cut the result
+  "tables": { "bronze.payments_payments": { "snapshot_id": "4209544515885745466", "at": "2026-01-31T10:00:00.000Z" } },
+  "stats": { "elapsed_ms": 64, "queued_ms": 0, "passes": 1, "requests": 0, "bytes_read": 0 }
+}
+```
+
+- Values in `rows` are never rounded. Integers are numbers up to 2^53 - 1 and text beyond that (a `sum` has the type `DECIMAL(38,0)`, with the same
+  rule). A decimal with a fraction is text. `DATE` is `2026-01-31`, `TIMESTAMP` is `2026-01-31T10:00:00.123456`, with a `Z` when it has a time zone
+  (always UTC), `TIME` is `10:00:00`, `INTERVAL` is ISO 8601, `BLOB` is base64. Lists are arrays, structs and maps are objects. `NaN` and
+  infinities are text.
+- With `Accept: application/vnd.apache.arrow.stream` the body is the Arrow IPC stream, and the header `X-Query` has the rest as JSON.
+- `DELETE /v1/query/{id}` cancels, 204, or 404 when it is not there. A client that disconnects cancels too.
+- `GET /v1/tables` gives `{"tables": [...]}`, each with `name`, `columns` (`name`, `type`, `doc`), `partitioning` (`["day(_ts)"]`), `rows`, `files`,
+  `bytes`, `snapshot_id`, `updated_at`. `GET /v1/tables/{namespace}.{name}` gives one, plus `snapshots` from the newest: `id`, `at`, `operation`,
+  `rows`, `files`, `bytes`. Ids of snapshots are text.
+- An error is `{"error": {"code": "sql", "message": "...", "position": 7}}`. `position` is an offset in the text and only comes with a syntax error.
+
+| Status | `code` |
+| --- | --- |
+| 400 | `sql` (the statement is wrong or is not a `SELECT`), `bad_request` (the rest of the request is wrong) |
+| 404 | `not_found`: table, snapshot or running query |
+| 409 | `cancelled` |
+| 413 | `too_much_data`: more of the lake than fits in the cache (64 MiB) in one query; `out_of_memory` |
+| 429 | `busy`: 8 queries are waiting |
+| 502 | `object_store` |
+| 503 | `starting`: scale to zero or a new pod; try again after `Retry-After` |
+| 504 | `timeout` |
+
+`lake-writer:8080` has `GET /v1/status`: `committed_rows` since the pod started and `position`, the last sequence of `CDC` in the lake.
 
 ## Telemetry
 
