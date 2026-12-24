@@ -91,6 +91,21 @@ describe('postgres image', () => {
     }
   });
 
+  test('a pod that is asked to stop finishes, writes a checkpoint and ends with 0', async () => {
+    const pod = await postgres('stop');
+    await writer();
+    await b.line('writer', 'wrote 50');
+    await b.stopPod(pod, '10s');
+    const end = await b.exit(pod);
+    assert.deepEqual([end.code, /stopped after a checkpoint/.test(end.log)], [0, true], end.log);
+    const wrote = Number([...(await b.exit('writer')).log.matchAll(/^wrote (\d+)$/gm)].at(-1)?.[1]);
+    const next = await postgres('stop');
+    const found = await writer();
+    assert.ok(found === wrote || found === wrote + 1, `${wrote} acknowledged, ${found} found`);
+    await b.kill('writer');
+    await b.kill(next);
+  });
+
   test('a page reload keeps the data', async () => {
     await postgres('reload');
     await writer();

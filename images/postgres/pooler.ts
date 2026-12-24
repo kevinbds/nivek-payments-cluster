@@ -1,10 +1,16 @@
 // Many connections, one Postgres session: a pooler in transaction mode.
 //
 // A client gets the session with its first message and keeps it until
-// Postgres reports that no transaction is open. Then the session is reset with
-// DISCARD ALL, so nothing leaks: settings, temporary tables, prepared
-// statements, advisory locks. Clients that wait are served in order of
-// arrival, one transaction each.
+// Postgres reports that no transaction is open. Then the session is reset, so
+// nothing leaks: settings, temporary tables, advisory locks, sequence values.
+// Clients that wait are served in order of arrival, one transaction each.
+//
+// The time a client holds the session is what limits the whole server, so:
+//
+//   - a plain BEGIN is answered at once and reaches Postgres together with the
+//     first statement. The session is not held for a round trip in which
+//     nothing happens. Only now() can tell the difference: it is a bit later;
+//   - statements stay planned between transactions, see plans.ts.
 //
 // Transactions therefore run one at a time. They never wait for a lock, never
 // deadlock and are serializable whatever isolation level they ask for. An
@@ -18,6 +24,7 @@
 import { Stream } from '../../runtime/src/stream.ts';
 import type { PodConn } from '../../runtime/src/types.ts';
 import { EngineCrash } from './engine.ts';
+import { Plans } from './plans.ts';
 import * as pg from './protocol.ts';
 import { inspect } from './sql.ts';
 
@@ -73,8 +80,12 @@ interface Client {
   readonly stream: Stream;
   readonly reader: Reader;
   application: string;
-  /** Applies the startup parameters, which DISCARD ALL undoes. */
+  /** Applies the startup parameters, which the reset undoes. */
   settings: string | null;
+  /** The startup parameters that may change what a statement means. */
+  dialect: string;
+  /** A BEGIN that was answered and that Postgres did not see yet. */
+  begin: Uint8Array | null;
   /** Values this client was told. */
   readonly parameters: Map<string, string>;
   /** Parameters that changed during the current transaction. */
@@ -100,6 +111,10 @@ export class Pooler {
   readonly #disk: Flushable;
   readonly #options: PoolerOptions;
   readonly #clients = new Set<Client>();
+  readonly #plans = new Plans();
+  readonly #turns = new Turns();
+  /** Postgres has the statements of RESET. */
+  #resetPrepared = false;
   readonly #queue: Work[] = [];
   /** Work of the client that has the session. */
   #next: Work | null = null;
@@ -134,6 +149,8 @@ export class Pooler {
       reader: new Reader(stream, this.#options.maxMessageBytes),
       application: '',
       settings: null,
+      dialect: '',
+      begin: null,
       parameters: new Map(),
       changed: new Set(),
       skipping: false,
@@ -166,6 +183,20 @@ export class Pooler {
     });
   }
 
+  /** Lets who is already in line finish, then disconnects everybody. Nothing uses Postgres after it. */
+  async close(): Promise<void> {
+    if (this.#dead) return;
+    await this.exclusive(async () => {
+      await this.#session.run(DISCARD_ALL);
+      this.#acknowledge();
+      this.#disk.deferred = false;
+      // A turn, so that the last answers leave before the farewell.
+      await this.#turns.next();
+      this.#end({ code: '57P01', message: 'terminating connection due to administrator command' });
+    });
+    this.#turns.close();
+  }
+
   metrics(): Record<string, unknown> {
     const owner = this.#owner;
     return {
@@ -173,6 +204,7 @@ export class Pooler {
       waiting: this.#queue.length,
       active: owner && { pid: owner.pid, pod: owner.from, application: owner.application, status: this.#status, ms: Math.round(performance.now() - this.#ownerSince) },
       ...this.#count,
+      plans: this.#plans.stats,
       limits: this.#options,
     };
   }
@@ -226,11 +258,15 @@ export class Pooler {
     if (settings.size) {
       const sql = `select ${Array.from(settings, ([k, v]) => `set_config(${literal(k)}, ${literal(v)}, false)`).join(', ')}`;
       // Running them now proves that they are valid, and shows the values as Postgres writes them.
-      for (const m of pg.messages(await this.#submit(client, pg.query(sql)))) {
+      for (const m of pg.messages(await this.#submit(client, [...pg.messages(pg.query(sql))]))) {
         if (m.type === 'S') told.push(m.bytes);
         if (m.type === 'E') throw new Refusal({ code: m.fields()['C'] ?? 'XX000', message: m.fields()['M'] ?? 'invalid startup parameter' });
       }
-      client.settings = sql;
+      const others = [...settings].filter(([k]) => k !== 'application_name');
+      const set = others.map(([k, v]) => `set_config(${literal(k)}, ${literal(v)}, false)`).join(', ');
+      // SET costs a quarter of a SELECT, but it reads a list as one name.
+      client.settings = [client.application && `set application_name = ${literal(client.application)}`, set && `select ${set}`].filter(Boolean).join('; ');
+      client.dialect = set;
     }
     for (const bytes of told) for (const m of pg.messages(bytes)) client.parameters.set(...pair(m));
     client.parameters.set('session_authorization', user);
@@ -272,9 +308,19 @@ export class Pooler {
     }
     try {
       this.#examine(client, batch);
-      return await this.#submit(client, pg.concat(batch.map((m) => m.bytes)));
+      const [only] = batch;
+      if (only?.type === 'Q' && batch.length === 1 && this.#owner !== client && !client.begin) {
+        const begun = begins(only.strings(1)[0] ?? '');
+        if (begun) {
+          client.begin = only.bytes;
+          return begun;
+        }
+      }
+      return await this.#submit(client, batch);
     } catch (err) {
       if (!(err instanceof Refusal)) throw err;
+      // The client believes it is in a transaction, and there is no session to say that it failed.
+      if (err.error === FULL && client.begin) throw err;
       this.#count.refused++;
       const error = pg.errorResponse(err.error);
       if (last === 'H') {
@@ -287,7 +333,7 @@ export class Pooler {
 
   /** Refuses what only pretends to work behind a pooler, before any of it runs. */
   #examine(client: Client, batch: pg.Message[]): void {
-    const inTransaction = this.#owner === client;
+    const inTransaction = this.#owner === client || client.begin !== null;
     const lastParse = batch.findLast((m) => m.type === 'P');
     for (const m of batch) {
       if (m.type !== 'Q' && m.type !== 'P') continue;
@@ -303,7 +349,7 @@ export class Pooler {
 
   /** ReadyForQuery after an error that Postgres did not see. An open transaction fails, as with any other error. */
   async #afterError(client: Client): Promise<Uint8Array> {
-    if (this.#owner !== client) return pg.readyForQuery('I');
+    if (this.#owner !== client && !client.begin) return pg.readyForQuery('I');
     const out = await this.#submit(client, ABORT);
     return out.slice(-READY);
   }
@@ -320,23 +366,35 @@ export class Pooler {
   #cancel(pid: number, secret: number): void {
     // What is running cannot be interrupted, but what waits can.
     const at = this.#queue.findIndex((w) => w.client?.pid === pid && w.client.secret === secret);
-    if (at < 0) return;
+    const work = this.#queue[at];
+    if (!work?.client) return;
     this.#count.cancelled++;
-    this.#queue.splice(at, 1)[0]?.answer(pg.concat([pg.errorResponse({ code: '57014', message: 'canceling statement due to user request' }), pg.readyForQuery('I')]));
+    const { client } = work;
+    const error = pg.errorResponse({ code: '57014', message: 'canceling statement due to user request' });
+    if (client.begin) {
+      // The transaction has to exist to be the failed one the client now expects.
+      work.run = async () => {
+        await this.#run(client, ABORT);
+        return pg.concat([error, pg.readyForQuery('E')]);
+      };
+      return;
+    }
+    this.#queue.splice(at, 1);
+    work.answer(pg.concat([error, pg.readyForQuery('I')]));
   }
 
   // Session
 
   /** A client has one piece of work at a time, so the queue is fair. */
-  #submit(client: Client, input: Uint8Array): Promise<Uint8Array> {
+  #submit(client: Client, batch: pg.Message[]): Promise<Uint8Array> {
     if (this.#dead) return Promise.reject(new Refusal(CRASHED));
     return new Promise((resolve, reject) => {
-      const work: Work = { client, run: () => this.#run(client, input), answer: resolve, since: performance.now() };
+      const work: Work = { client, run: () => this.#run(client, batch), answer: resolve, since: performance.now() };
       if (this.#owner === client) {
         clearTimeout(this.#timer);
         this.#next = work;
       } else if (this.#queue.length >= this.#options.maxWaiting) {
-        reject(new Refusal({ code: '53300', message: 'too many clients are waiting for the database session', hint: 'Try again later, with a delay that grows.' }));
+        reject(new Refusal(FULL));
         return;
       } else {
         this.#queue.push(work);
@@ -349,7 +407,7 @@ export class Pooler {
     if (this.#pumping) return;
     this.#pumping = true;
     try {
-      while (!this.#dead) {
+      while (!this.#dead || this.#held.length > 0) {
         if (this.#owner?.gone) await this.#rollback(this.#owner);
         const work = this.#take();
         if (!work && this.#held.length === 0) return;
@@ -360,19 +418,24 @@ export class Pooler {
           this.#held.push(() => work.answer(out));
           // Lets messages in, and with them the transactions that can share this flush.
           if (this.#disk.owesFlush && this.#held.length < MAX_GROUP) {
-            await turn();
+            await this.#turns.next();
             continue;
           }
         }
-        this.#disk.settle();
-        for (const answer of this.#held.splice(0)) answer();
-        await turn();
+        this.#acknowledge();
+        await this.#turns.next();
       }
     } catch (err) {
       this.#die(err);
     } finally {
       this.#pumping = false;
     }
+  }
+
+  /** Sends the answers that wait for the disk. */
+  #acknowledge(): void {
+    this.#disk.settle();
+    for (const answer of this.#held.splice(0)) answer();
   }
 
   #take(): Work | null {
@@ -390,19 +453,25 @@ export class Pooler {
     return work;
   }
 
-  async #run(client: Client, input: Uint8Array): Promise<Uint8Array> {
+  async #run(client: Client, batch: pg.Message[]): Promise<Uint8Array> {
     if (this.#owner !== client) {
       this.#owner = client;
       this.#ownerSince = performance.now();
       if (client.settings) await this.#session.run(pg.query(client.settings));
     }
-    const out = await this.#session.run(input);
+    if (client.begin) {
+      const { begin } = client;
+      client.begin = null;
+      await this.#session.run(begin);
+    }
+    const { input, restore } = this.#plans.rewrite(batch, client.dialect);
+    const out = restore(await this.#session.run(input));
     let status: pg.TransactionStatus | null = null;
     for (const m of pg.messages(out)) {
       if (m.type === 'Z') status = String.fromCharCode(m.bytes[5] ?? 0) as pg.TransactionStatus;
       if (m.type === 'S' && this.#clients.has(client)) client.changed.add(pair(m)[0]);
     }
-    if (status === null && input.at(-5) !== FLUSH) throw new EngineCrash('no answer to a query');
+    if (status === null && batch.at(-1)?.type !== 'H') throw new EngineCrash('no answer to a query');
     this.#status = status ?? 'T';
     if (status !== 'I') {
       this.#watch(client);
@@ -419,8 +488,11 @@ export class Pooler {
     this.#owner = null;
     this.#next = null;
     this.#status = 'I';
-    for (const m of pg.messages(await this.#session.run(DISCARD))) {
-      if (m.type === 'E') throw new EngineCrash(m.fields()['M'] ?? 'DISCARD ALL failed');
+    const forget = this.#plans.end();
+    const reset = forget ? DISCARD_ALL : this.#resetPrepared ? RESET : pg.concat([PREPARE_RESET, RESET]);
+    this.#resetPrepared = !forget;
+    for (const m of pg.messages(await this.#session.run(reset))) {
+      if (m.type === 'E') throw new EngineCrash(m.fields()['M'] ?? 'the reset of the session failed');
     }
     // A setting changed in the transaction is back to what the client asked for at the start.
     const restored = Array.from(client.changed, (name) => pg.parameterStatus(name, client.parameters.get(name) ?? ''));
@@ -431,7 +503,7 @@ export class Pooler {
   async #rollback(client: Client): Promise<void> {
     this.#count.rollbacksForced++;
     // The failed statement ends a pipeline that has no Sync yet. A plain Sync would commit it.
-    await this.#session.run(pg.concat([ABORT, pg.query('rollback')]));
+    await this.#session.run(pg.concat([...ABORT.map((m) => m.bytes), pg.query('rollback')]));
     await this.#release(client);
   }
 
@@ -455,37 +527,72 @@ export class Pooler {
 
   #die(cause: unknown): void {
     if (this.#dead) return;
-    this.#dead = true;
-    clearTimeout(this.#timer);
     // What is held was never acknowledged and must not be: it may not be on the disk.
     this.#held = [];
+    this.#end(CRASHED);
+    this.#turns.close();
+    this.#crash(cause instanceof Error ? cause : new Error(String(cause)));
+  }
+
+  #end(reason: pg.PgError): void {
+    this.#dead = true;
+    clearTimeout(this.#timer);
     for (const client of [...this.#clients]) {
       client.gone = true;
-      const bye = client.stream.write(pg.errorResponse({ ...CRASHED, severity: 'FATAL' }));
+      const bye = client.stream.write(pg.errorResponse({ ...reason, severity: 'FATAL' }));
       void bye.catch(() => {}).finally(() => client.stream.close());
     }
-    this.#crash(cause instanceof Error ? cause : new Error(String(cause)));
+    this.#clients.clear();
+    for (const w of this.#queue.splice(0)) if (w.client) w.answer(new Uint8Array(0));
   }
 }
 
 const CRASHED: pg.PgError = { code: '57P02', message: 'terminating connection because the server crashed', hint: 'Connect again in a moment.' };
-const DISCARD = pg.query('discard all');
+const FULL: pg.PgError = { code: '53300', message: 'too many clients are waiting for the database session', hint: 'Try again later, with a delay that grows.' };
+const DISCARD_ALL = pg.query('discard all');
+/** The manual defines DISCARD ALL as these and two more, which would throw the kept statements away. */
+const RESETS = ['close all', 'set session authorization default', 'reset all', 'unlisten *', 'select pg_advisory_unlock_all()', 'discard temp', 'discard sequences'];
+const PREPARE_RESET = pg.concat(RESETS.map((sql, i) => pg.parse(sql, `reset ${i}`)));
+/** The unnamed statement of the client goes too. */
+const RESET = pg.concat([...RESETS.flatMap((_, i) => [pg.bind(`reset ${i}`), pg.execute]), pg.closeStatement(''), pg.sync]);
 /** A statement that always fails, which aborts any transaction, and the end of its pipeline. */
-const ABORT = pg.concat([pg.parse('aborted by the pooler'), pg.sync]);
-const FLUSH = 'H'.charCodeAt(0);
+const ABORT = [...pg.messages(pg.concat([pg.parse('aborted by the pooler'), pg.sync]))];
 /** Length of ReadyForQuery, which ends every answer. */
 const READY = 6;
 
-/** A task, not a microtask: lets the messages of other connections arrive. */
-function turn(): Promise<void> {
-  return new Promise((resolve) => {
-    const { port1, port2 } = new MessageChannel();
-    port1.onmessage = () => {
-      port1.close();
-      resolve();
-    };
-    port2.postMessage(null);
-  });
+const LEVEL = '(isolation\\s+level\\s+(serializable|repeatable\\s+read|read\\s+committed|read\\s+uncommitted)|read\\s+(only|write)|(not\\s+)?deferrable)';
+/** Only what cannot fail: BEGIN, and after it SET LOCAL for a name that belongs to the application. */
+const BEGIN = new RegExp(`^\\s*begin(\\s+${LEVEL}(\\s*,?\\s*${LEVEL})*)?\\s*(;\\s*(set\\s+local\\s+(?!plpgsql\\.|pg_)[a-z_]+\\.[a-z_]+\\s*=\\s*'[^'\\\\]*'\\s*;?\\s*)?)?$`, 'i');
+
+/** What Postgres will answer to a plain BEGIN, or null for anything else. */
+function begins(sql: string): Uint8Array | null {
+  const match = BEGIN.exec(sql);
+  if (!match) return null;
+  const set = /;\s*set\b/i.test(sql) ? [pg.commandComplete('SET')] : [];
+  return pg.concat([pg.commandComplete('BEGIN'), ...set, pg.readyForQuery('T')]);
+}
+
+/** Waits for a task, not a microtask: lets the messages of other connections arrive. */
+class Turns {
+  readonly #channel = new MessageChannel();
+  readonly #waiting: (() => void)[] = [];
+
+  constructor() {
+    this.#channel.port1.onmessage = () => this.#waiting.shift()?.();
+  }
+
+  next(): Promise<void> {
+    return new Promise((resolve) => {
+      this.#waiting.push(resolve);
+      this.#channel.port2.postMessage(null);
+    });
+  }
+
+  /** An open channel keeps a Node process alive. */
+  close(): void {
+    this.#channel.port1.close();
+    for (const resolve of this.#waiting.splice(0)) resolve();
+  }
 }
 
 function pair(m: pg.Message): [string, string] {

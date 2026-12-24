@@ -3,16 +3,17 @@
 
 import { MemoryDevice } from '../../runtime/src/memory.ts';
 import { serve } from '../../runtime/src/http.ts';
-import { openVolume } from '../../runtime/src/opfs.ts';
+import { openFiles } from '../../runtime/src/opfs.ts';
 import type { JsPodContext, JsPodMain } from '../../runtime/src/types.ts';
 import { Volume } from '../../runtime/src/volume.ts';
 import { Engine } from './engine.ts';
 import { DEFAULTS as MAINTENANCE, Maintenance } from './maintenance.ts';
+import { ordered } from './ordered.ts';
 import { PgData, type Seed } from './pgdata.ts';
 import { Pooler, DEFAULTS as POOL } from './pooler.ts';
 
 export const run: JsPodMain = async (ctx) => {
-  const { pod, net, log } = ctx;
+  const { pod, net, log, stopping } = ctx;
   const number = (name: string, standard: number): number => {
     const text = pod.env[name];
     if (text === undefined) return standard;
@@ -38,6 +39,7 @@ export const run: JsPodMain = async (ctx) => {
       case '/healthz':
         return new Response('ok\n');
       case '/readyz':
+        if (stopping.aborted) return new Response('stopping\n', { status: 503 });
         return metrics ? new Response('ok\n') : new Response('starting\n', { status: 503 });
       case '/metrics.json':
         return metrics ? Response.json(metrics()) : new Response('starting\n', { status: 503 });
@@ -50,7 +52,7 @@ export const run: JsPodMain = async (ctx) => {
   const image = load(ctx);
   // If the volume fails first, nobody waits for the image.
   image.catch(() => {});
-  const volume = pod.volume ? await openVolume(pod.volume.name, log) : Volume.memory(new MemoryDevice());
+  const volume = pod.volume ? Volume.mount(ordered(await openFiles(pod.volume.name, log))) : Volume.memory(new MemoryDevice());
   const data = new PgData(volume);
   const { wasm, bundle, seed } = await image;
   const fresh = !data.exists;
@@ -71,8 +73,15 @@ export const run: JsPodMain = async (ctx) => {
   const problem = net.listen(5432, (conn, from) => void pooler.accept(conn, from));
   if (problem !== undefined) throw new Error(problem);
   log(`ready in ${bootMs} ms, ${fresh ? 'new' : 'existing'} data directory ${pod.volume ? `on volume ${pod.volume.name}` : 'in memory, lost when the pod ends'}`);
-  // Ends only when Postgres dies, which ends the pod. The next one recovers from the log.
-  await pooler.crashed;
+  // When Postgres dies the pod ends too. The next one recovers from the log.
+  await Promise.race([pooler.crashed, new Promise<void>((resolve) => (stopping.aborted ? resolve() : stopping.addEventListener('abort', () => resolve(), { once: true })))]);
+  net.unlisten(5432);
+  keeper.stop();
+  await pooler.close();
+  // Not needed for safety: it spares the next start the recovery.
+  await engine.command('checkpoint');
+  await engine.close();
+  log('stopped after a checkpoint');
 };
 
 async function load({ fetchAsset }: JsPodContext) {

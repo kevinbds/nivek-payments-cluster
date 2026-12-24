@@ -33,6 +33,7 @@ export class Maintenance {
   #checkpointAt = 0;
   #vacuumAt = performance.now();
   #busy = false;
+  #timer: ReturnType<typeof setInterval> | undefined;
 
   constructor(engine: Engine, data: PgData, pooler: Pooler, options: Partial<MaintenanceOptions> = {}) {
     this.#engine = engine;
@@ -42,13 +43,17 @@ export class Maintenance {
   }
 
   start(log: (line: string) => void): void {
-    setInterval(() => {
+    this.#timer = setInterval(() => {
       if (this.#busy) return;
       this.#busy = true;
       this.run()
         .catch((err: unknown) => log(`maintenance: ${String(err)}`))
         .finally(() => (this.#busy = false));
     }, CHECK_MS);
+  }
+
+  stop(): void {
+    clearInterval(this.#timer);
   }
 
   /** Does what is due. Each step waits in line with the clients. */

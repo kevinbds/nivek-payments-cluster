@@ -26,6 +26,7 @@ async function churn(maintained: boolean, mebibytes: number): Promise<number> {
   }
   if (maintained) assert.ok(maintenance.stats.checkpoints > 2 && maintenance.stats.vacuums > 2, JSON.stringify(maintenance.stats));
   assert.deepEqual((await client.query('select count(*) from hot')).rows, [['200']]);
+  await pooler.close();
   await engine.close();
   return data.usedBytes();
 }

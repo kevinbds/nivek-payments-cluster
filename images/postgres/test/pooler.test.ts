@@ -2,7 +2,7 @@
 // protocol. The disk is in memory; crash.test.ts covers the durability.
 
 import assert from 'node:assert/strict';
-import { after, before, test } from 'node:test';
+import { after, afterEach, before, test } from 'node:test';
 import { MemoryDevice } from '../../../runtime/src/memory.ts';
 import { Volume } from '../../../runtime/src/volume.ts';
 import { initdb } from '../build.ts';
@@ -10,6 +10,7 @@ import { Engine, EngineCrash } from '../engine.ts';
 import { PgData } from '../pgdata.ts';
 import { type Flushable, Pooler, type PoolerOptions, type Session } from '../pooler.ts';
 import * as pg from '../protocol.ts';
+import { inspect } from '../sql.ts';
 import { Client, frame } from './client.ts';
 
 let data: PgData;
@@ -37,7 +38,22 @@ after(() => engine.close());
 
 /** The engine is shared, one pooler at a time: every test ends with nothing open. */
 function pooler(options: Partial<PoolerOptions> = {}): Pooler {
-  return new Pooler(session, data, options);
+  return closed(new Pooler(session, data, options));
+}
+
+const open: Pooler[] = [];
+function closed(p: Pooler): Pooler {
+  open.push(p);
+  return p;
+}
+afterEach(async () => {
+  for (const p of open.splice(0)) await p.close();
+});
+
+/** Opens a transaction that has the session. BEGIN alone does not take it. */
+async function take(c: Client): Promise<void> {
+  await c.query('begin');
+  await c.query('select 1');
 }
 
 async function until(condition: () => boolean, what: string): Promise<void> {
@@ -183,7 +199,7 @@ test('a transaction opened together with its settings, as pgxx.InTx does', async
 test('waiting clients are served in order of arrival, one transaction each', async () => {
   const p = pooler();
   const holder = await Client.connect(p);
-  await holder.query('begin');
+  await take(holder);
   const clients = await Promise.all([1, 2, 3].map(() => Client.connect(p)));
   const order: number[] = [];
   const work = clients.map(async (c, i) => {
@@ -351,7 +367,7 @@ test('too many waiting clients and too many connections get 53300', async () => 
   const extra = new Client(p);
   extra.send(pg.startup({ user: 'postgres', database: 'postgres' }));
   assert.deepEqual((await extra.answer()).log, ['E FATAL 53300 sorry, too many clients already', 'closed']);
-  await a.query('begin');
+  await take(a);
   const waiting = b.query('select 1');
   await until(() => metrics(p).waiting === 1, 'b waits');
   const refused = await c.query('select 1');
@@ -366,7 +382,7 @@ test('too many waiting clients and too many connections get 53300', async () => 
 test('CancelRequest stops a client that waits, and only with its secret', async () => {
   const p = pooler();
   const [a, b] = [await Client.connect(p), await Client.connect(p)];
-  await a.query('begin');
+  await take(a);
   const waiting = b.query('insert into t values (600, 1)');
   await until(() => metrics(p).waiting === 1, 'b waits');
   const wrong = new Client(p);
@@ -443,7 +459,7 @@ test('commits share flushes, and no answer leaves before its flush', async () =>
       return out;
     },
   };
-  const p = new Pooler(watched, disk);
+  const p = closed(new Pooler(watched, disk));
   const clients = await Promise.all(Array.from({ length: 10 }, () => Client.connect(p)));
   const before = data.stats.flushes;
   await Promise.all(
@@ -497,7 +513,7 @@ test('read, decide, write: naive loses debits, a row lock does not', async () =>
 test('exclusive work waits for transactions and blocks them', async () => {
   const p = pooler();
   const c = await Client.connect(p);
-  await c.query('begin');
+  await take(c);
   const steps: string[] = [];
   const job = p.exclusive(async () => {
     steps.push('job');
@@ -512,6 +528,192 @@ test('exclusive work waits for transactions and blocks them', async () => {
   assert.deepEqual((await c.query('select 1')).rows, [['1']]);
 });
 
+test('a plain BEGIN does not take the session, the first statement does', async () => {
+  const p = pooler({ maxWaiting: 1 });
+  const [a, b, c] = [await Client.connect(p), await Client.connect(p), await Client.connect(p)];
+  for (const [sql, log] of [
+    ['begin', ['C BEGIN', 'Z T']],
+    ['BEGIN ISOLATION LEVEL REPEATABLE READ, READ ONLY;', ['C BEGIN', 'Z T']],
+  ] as const) {
+    assert.deepEqual((await a.query(sql)).log, log);
+    assert.equal(metrics(p).active, null);
+    assert.equal((await b.query('select 1')).status, 'I');
+    assert.deepEqual((await a.query('commit')).log, ['C COMMIT', 'Z I']);
+  }
+  // What is not plain goes to Postgres, which knows better.
+  assert.equal((await a.query('begin; set local work_mem = 1')).code, '22023');
+  await a.query('rollback');
+
+  await a.query('begin isolation level serializable read only');
+  assert.deepEqual((await a.query('show transaction_isolation')).rows, [['serializable']]);
+  assert.equal(metrics(p).active?.pid, a.pid);
+  assert.equal((await a.query('delete from t')).code, '25006');
+  assert.equal((await a.query('select 1')).code, '25P02');
+  await a.query('rollback');
+
+  // A refusal by the pooler fails the transaction, although Postgres never saw it.
+  await a.query('begin');
+  assert.deepEqual([(await a.query('listen x')).status, (await a.query('select 1')).code], ['E', '25P02']);
+  await a.query('rollback');
+
+  // So does a cancel while it waits for its first statement.
+  await take(b);
+  await a.query('begin');
+  const waiting = a.query('insert into t values (650, 1)');
+  await until(() => metrics(p).waiting === 1, 'a waits');
+  await c.query('begin');
+  assert.deepEqual((await c.query('select 1')).log, ['E FATAL 53300 too many clients are waiting for the database session', 'closed']);
+  const cancel = new Client(p);
+  cancel.send(special(pg.CANCEL_REQUEST, a.pid, a.secret));
+  await cancel.served;
+  await b.query('commit');
+  assert.deepEqual((await waiting).log, ['E ERROR 57014 canceling statement due to user request', 'Z E']);
+  assert.equal((await a.query('select 1')).code, '25P02');
+  assert.deepEqual((await a.query('commit')).log, ['C ROLLBACK', 'Z I']);
+  assert.deepEqual((await a.query('select count(*) from t where id = 650')).rows, [['0']]);
+});
+
+test('what a statement changes, and when in doubt everything', () => {
+  const cases: Record<string, string[]> = {
+    nothing: [
+      '',
+      '-- create table x()',
+      'with a as (insert into t values (1, 2) returning id) select * from a',
+      'merge into t using u on true when matched then delete',
+      "select 'create table x', \"into\" from t",
+      "begin; set local cluster.traceparent = 'x'",
+      "select set_config('cluster.traceparent', $1, true)",
+      "set application_name = 'x'; set local statement_timeout = 5",
+      'commit',
+    ],
+    settings: ["set local search_path = 'x'", 'select 1; reset all', "select set_config('datestyle', 'dmy', true)", "select set_config('a.b', '', true), set_config($1, $2, true)", 'set role x'],
+    schema: ['create table x()', 'select 1; drop table x', 'select * into x from t', 'with a as (select 1) select * into x from a', 'explain analyze create table x as select 1', '(select 1)', 'call x()', 'do $$ begin end $$', 'set search_path = x; alter table x add y int'],
+  };
+  for (const [expected, all] of Object.entries(cases)) for (const sql of all) assert.equal(inspect(sql).changes ?? 'nothing', expected, sql);
+});
+
+const plans = (p: Pooler): { kept: number; reused: number; forgotten: number } => (p.metrics() as { plans: ReturnType<typeof plans> }).plans;
+
+test('a statement is planned once for all clients, who see no difference', async () => {
+  const p = pooler();
+  const [a, b] = [await Client.connect(p, { application_name: 'a' }), await Client.connect(p, { application_name: 'b' })];
+  const sql = 'select $1::int + 1 as n';
+  const first = await a.exec(sql, '1');
+  assert.equal(plans(p).reused, 0);
+  const second = await b.exec(sql, '1');
+  assert.equal(plans(p).reused, 1);
+  assert.deepEqual(second.log, first.log);
+  // Several in one pipeline, old and new.
+  b.send(Client.extended(sql, '5'), Client.extended('select 8'), Client.extended(sql, '6'), pg.sync);
+  assert.deepEqual((await b.answer()).rows, [['6'], ['8'], ['7']]);
+  assert.equal(plans(p).reused, 3);
+  // An error in the middle: what came after it was never parsed, and must not count as kept.
+  for (let i = 0; i < 2; i++) {
+    b.send(Client.extended('select 1 / 0'), Client.extended('select 9'), pg.sync);
+    assert.equal((await b.answer()).code, '22012');
+  }
+  assert.deepEqual((await a.exec('select 9')).rows, [['9']]);
+  for (let i = 0; i < 2; i++) assert.equal((await a.exec('select * from nothing')).code, '42P01');
+  // The unnamed statement ends with the transaction, as before.
+  a.send(Client.extended('select 1').subarray(pg.parse('select 1').length), pg.sync);
+  assert.equal((await a.answer()).code, '26000');
+});
+
+test('kept statements notice every change of the schema', async () => {
+  const p = pooler();
+  const [a, b] = [await Client.connect(p), await Client.connect(p)];
+  const all = 'select * from changing';
+  await a.query('create table changing(x int); insert into changing values (1)');
+  for (const c of [a, b]) assert.deepEqual((await c.exec(all)).rows, [['1']]);
+  await b.query('alter table changing add y int default 2');
+  assert.deepEqual((await a.exec(all)).rows, [['1', '2']]);
+
+  // In the middle of a transaction, which then goes away.
+  await a.query('begin');
+  await a.exec(all);
+  await a.exec('alter table changing drop x');
+  assert.deepEqual((await a.exec(all)).rows, [['2']]);
+  await a.query('rollback');
+  for (const c of [a, b]) assert.deepEqual((await c.exec(all)).rows, [['1', '2']]);
+
+  // A temporary table hides the real one from its transaction only.
+  await a.query('begin');
+  await a.exec('create temp table changing(z text)');
+  assert.deepEqual((await a.exec(all)).rows, []);
+  await a.query('commit');
+  assert.deepEqual((await b.exec(all)).rows, [['1', '2']]);
+
+  // Hidden in a function: one error, as with prepared statements of a normal connection, and it works again.
+  await a.query("create function hidden_change() returns int language plpgsql as $$ begin alter table changing add w int; return 1; end $$");
+  await a.exec(all);
+  await a.exec('select hidden_change()');
+  assert.equal((await b.exec(all)).code, '0A000');
+  assert.deepEqual((await b.exec(all)).rows, [['1', '2', '']]);
+  await a.query('drop table changing; drop function hidden_change');
+});
+
+test('kept statements respect the settings of each client', async () => {
+  const p = pooler();
+  const root = await Client.connect(p);
+  await root.query("create schema one; create schema two; create table one.place as select 'one' as p; create table two.place as select 'two' as p, 2 as n");
+  const [one, two] = [await Client.connect(p, { search_path: 'one' }), await Client.connect(p, { search_path: 'two', DateStyle: 'ISO, DMY' })];
+  const where = 'select * from place';
+  const date = "select '01/02/2020'::date::text";
+  for (let i = 0; i < 2; i++) {
+    assert.deepEqual((await one.exec(where)).rows, [['one']]);
+    assert.deepEqual((await two.exec(where)).rows, [['two', '2']]);
+    assert.deepEqual((await one.exec(date)).rows, [['2020-01-02']]);
+    assert.deepEqual((await two.exec(date)).rows, [['2020-02-01']]);
+  }
+  for (const change of ['set local search_path = two; set local datestyle = dmy', "select set_config('search_path', 'two', true), set_config('DateStyle', 'dmy', true)"]) {
+    await one.query('begin');
+    await one.query(change);
+    assert.deepEqual((await one.exec(where)).rows, [['two', '2']]);
+    assert.deepEqual((await one.exec(date)).rows, [['2020-02-01']]);
+    await one.query('commit');
+    assert.deepEqual((await one.exec(where)).rows, [['one']]);
+    assert.deepEqual((await one.exec(date)).rows, [['2020-01-02']]);
+  }
+  // The setting of the application that every transaction starts with changes nothing.
+  const before = plans(p).reused;
+  await one.query("begin; set local cluster.traceparent = 'x'");
+  await one.exec(date);
+  await one.query('commit');
+  assert.equal(plans(p).reused, before + 1);
+  await root.query('drop schema one, two cascade');
+});
+
+test('kept statements have a limit and survive a client that drops them', async () => {
+  const p = pooler();
+  const c = await Client.connect(p);
+  const kept = 'select count(*) from pg_prepared_statements';
+  for (let i = 0; i < 400; i++) assert.deepEqual((await c.exec(`select ${i}`)).rows, [[`${i}`]]);
+  const count = Number((await c.exec(kept)).rows[0]?.[0]);
+  assert.ok(count > 100 && count < 170, `${count} statements`);
+  assert.equal(plans(p).kept, 150);
+  await c.query('deallocate all');
+  assert.deepEqual((await c.exec('select 399')).rows, [['399']]);
+  assert.deepEqual((await c.exec('select 399')).rows, [['399']]);
+});
+
+test('closing lets the transactions in line finish and says goodbye', async () => {
+  const p = pooler();
+  const [a, b, c] = [await Client.connect(p), await Client.connect(p), await Client.connect(p)];
+  await take(a);
+  const waiting = b.query('insert into t values (900, 1)');
+  await until(() => metrics(p).waiting === 1, 'b waits');
+  const closed = p.close();
+  await a.query('insert into t values (901, 1)');
+  assert.equal((await a.query('commit')).status, 'I');
+  assert.equal((await waiting).code, undefined);
+  await closed;
+  assert.equal(data.owesFlush, false);
+  assert.match((await c.answer()).log.join(), /^E FATAL 57P01 .*closed$/);
+  assert.deepEqual((await new Client(p).answer()).log, ['closed']);
+  assert.deepEqual(await engine.command('select count(*) from t where id in (900, 901)'), [['2']]);
+});
+
+// Last, because it leaves the shared session as it is.
 test('when Postgres dies every client hears it and nothing unflushed is acknowledged', async () => {
   let alive = 3;
   const dying: Session = {
@@ -521,7 +723,7 @@ test('when Postgres dies every client hears it and nothing unflushed is acknowle
       return engine.run(input);
     },
   };
-  const p = new Pooler(dying, data);
+  const p = closed(new Pooler(dying, data));
   const crashed = assert.rejects(p.crashed, EngineCrash);
   const clients = await Promise.all([1, 2, 3, 4].map(() => Client.connect(p)));
   const answers = await Promise.all(clients.map((c, i) => c.query(`insert into t values (${700 + i}, 0)`)));

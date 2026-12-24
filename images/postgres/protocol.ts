@@ -3,6 +3,7 @@
 
 const encoder = new TextEncoder();
 const decoder = new TextDecoder();
+const latin = new TextDecoder('latin1');
 
 const PROTOCOL_3_0 = 3 << 16;
 export const SSL_REQUEST = 80877103;
@@ -73,6 +74,9 @@ export function cstrings(bytes: Uint8Array, count: number): string[] {
   return out;
 }
 
+/** One character per byte: a key for a Map, not a text. */
+export const latin1 = (bytes: Uint8Array): string => latin.decode(bytes);
+
 export function concat(parts: Uint8Array[]): Uint8Array {
   if (parts.length === 1 && parts[0]) return parts[0];
   const out = new Uint8Array(parts.reduce((n, p) => n + p.length, 0));
@@ -84,7 +88,7 @@ export function concat(parts: Uint8Array[]): Uint8Array {
   return out;
 }
 
-function message(type: string, ...parts: (string | Uint8Array)[]): Uint8Array {
+export function message(type: string, ...parts: (string | Uint8Array)[]): Uint8Array {
   const body = concat(parts.map((p) => (typeof p === 'string' ? encoder.encode(p + '\0') : p)));
   const out = new Uint8Array(body.length + 5);
   out[0] = type.charCodeAt(0);
@@ -102,7 +106,11 @@ function int32(...values: number[]): Uint8Array {
 // From the frontend
 
 export const query = (sql: string): Uint8Array => message('Q', sql);
-export const parse = (sql: string): Uint8Array => message('P', '', sql, new Uint8Array(2));
+export const parse = (sql: string, name = ''): Uint8Array => message('P', name, sql, new Uint8Array(2));
+/** Without parameters. */
+export const bind = (statement: string): Uint8Array => message('B', '', statement, new Uint8Array(6));
+export const execute = message('E', '', new Uint8Array(4));
+export const closeStatement = (name: string): Uint8Array => message('C', `S${name}`);
 export const sync = message('S');
 
 export function startup(parameters: Record<string, string>): Uint8Array {
@@ -115,6 +123,7 @@ export function startup(parameters: Record<string, string>): Uint8Array {
 export const authenticationOk = message('R', int32(0));
 export const backendKeyData = (pid: number, secret: number): Uint8Array => message('K', int32(pid, secret));
 export const readyForQuery = (status: TransactionStatus): Uint8Array => message('Z', Uint8Array.of(status.charCodeAt(0)));
+export const commandComplete = (tag: string): Uint8Array => message('C', tag);
 export const parameterStatus = (name: string, value: string): Uint8Array => message('S', name, value);
 /** We speak 3.0; the rest is what we did not understand. The manual says "minor version", but Postgres and libpq use the whole number. */
 export const negotiateProtocolVersion = (unknown: string[]): Uint8Array => message('v', int32(PROTOCOL_3_0, unknown.length), ...unknown);

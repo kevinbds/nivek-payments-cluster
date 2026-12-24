@@ -1,4 +1,5 @@
-// Finds the few statements that cannot keep their promise behind the pooler.
+// What the pooler must know about a statement: whether it can keep its promise
+// here, and whether statements that were planned before it are still good.
 
 import type { PgError } from './protocol.ts';
 
@@ -7,6 +8,8 @@ export interface Verdict {
   refused?: PgError;
   /** The last statement only changes the session, which is reset right after it. Harmless inside a transaction. */
   futile?: PgError;
+  /** What may be different for the statements after it. Whatever is not known counts as `schema`. */
+  changes?: 'settings' | 'schema';
 }
 
 const unsupported = (message: string, hint: string): PgError => ({ code: '0A000', message, hint });
@@ -25,20 +28,33 @@ const FUTILE: [RegExp, PgError][] = [
   [/\bpg_(try_)?advisory_lock(_shared)?\s*\(/i, unsupported('a session advisory lock outside a transaction protects nothing behind a pooler', 'Use pg_advisory_xact_lock in a transaction.')],
 ];
 
-/** Texts repeat, and most are not interesting. */
+const HARMLESS = /^(select|insert|update|delete|merge|with|values|table|begin|start|commit|end|rollback|abort|savepoint|release|declare|fetch|move|close|explain|show|lock|notify|analyze|vacuum|checkpoint|copy)\b/i;
+/** A name with a dot belongs to the application: Postgres gives it no meaning. */
+const HARMLESS_SET = /^set\s+((local|session)\s+)?(\w+\.[\w.]+|application_name|synchronous_commit|\w+_timeout|transaction|constraints)\b/i;
+const SETTING = /^(set|reset)\b/i;
+/** SELECT INTO and EXPLAIN ANALYZE CREATE TABLE AS make a table too. */
+const HIDDEN_TABLE = /(?<!\b(insert|merge)\s+)\binto\b|^explain\b.*\b(create|refresh|execute)\b/is;
+
+/** Long texts repeat, short ones cost nothing to read again. */
 const cache = new Map<string, Verdict>();
 const CACHED = 500;
-const NONE: Verdict = {};
 
 export function inspect(sql: string): Verdict {
-  if (!/\b(listen|prepare|stdin|set|temp|temporary|hold)\b|advisory_lock/i.test(sql)) return NONE;
   let verdict = cache.get(sql);
   if (!verdict) {
-    verdict = judge(statements(sql));
+    const all = statements(sql);
+    verdict = { ...judge(all), ...effect(sql, all) };
     if (cache.size >= CACHED) cache.clear();
-    if (sql.length < 4096) cache.set(sql, verdict);
+    if (sql.length > 100 && sql.length < 8192) cache.set(sql, verdict);
   }
   return verdict;
+}
+
+function effect(sql: string, all: string[]): Pick<Verdict, 'changes'> {
+  if (all.some((s) => !SETTING.test(s) && (!HARMLESS.test(s) || HIDDEN_TABLE.test(s)))) return { changes: 'schema' };
+  if (all.some((s) => SETTING.test(s) && !HARMLESS_SET.test(s))) return { changes: 'settings' };
+  for (const [, name] of sql.matchAll(/\bset_config\s*\(\s*('\w+\.[\w.]+'\s*,)?/gi)) if (!name) return { changes: 'settings' };
+  return {};
 }
 
 function judge(all: string[]): Verdict {
@@ -50,7 +66,7 @@ function judge(all: string[]): Verdict {
     if (/^(commit|end|rollback|abort)\b/i.test(s)) open = false;
   }
   const futile = open ? undefined : FUTILE.find(([pattern]) => pattern.test(all.at(-1) ?? ''))?.[1];
-  return futile ? { futile } : NONE;
+  return futile ? { futile } : {};
 }
 
 /** Splits a query string, with comments removed and the contents of literals and quoted names blanked. */
