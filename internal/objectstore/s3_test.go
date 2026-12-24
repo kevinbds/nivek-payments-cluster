@@ -1,0 +1,295 @@
+//go:build !js
+
+package objectstore
+
+import (
+	"bytes"
+	"crypto/rand"
+	"errors"
+	"fmt"
+	"io"
+	"net"
+	"net/http"
+	"net/http/httptest"
+	"slices"
+	"strconv"
+	"strings"
+	"sync"
+	"sync/atomic"
+	"testing"
+
+	"github.com/aws/aws-sdk-go-v2/aws"
+	"github.com/aws/aws-sdk-go-v2/credentials"
+	awss3 "github.com/aws/aws-sdk-go-v2/service/s3"
+	"github.com/aws/aws-sdk-go-v2/service/s3/types"
+	"github.com/aws/smithy-go"
+	"github.com/kevinbds/nivek-payments-cluster/internal/objectstore/s3"
+)
+
+// serve returns the URL of a store that requires signed requests.
+func serve(t *testing.T, wrap func(http.Handler) http.Handler) (string, s3.Credentials) {
+	t.Helper()
+	cred := s3.Credentials{AccessKey: "test", SecretKey: "secret", Region: "us-east-1"}
+	var h http.Handler = Handler{Store: open(t, t.TempDir()), Credentials: cred}
+	if wrap != nil {
+		h = wrap(h)
+	}
+	srv := httptest.NewServer(h)
+	t.Cleanup(srv.Close)
+	return srv.URL, cred
+}
+
+func sdk(url, secret string) *awss3.Client {
+	return awss3.New(awss3.Options{Region: "us-east-1", BaseEndpoint: aws.String(url), UsePathStyle: true, RetryMaxAttempts: 1,
+		Credentials: credentials.NewStaticCredentialsProvider("test", secret, "")})
+}
+
+func code(err error) string {
+	var api smithy.APIError
+	if errors.As(err, &api) {
+		return api.ErrorCode()
+	}
+	return fmt.Sprint(err)
+}
+
+func TestAWSClient(t *testing.T) {
+	url, _ := serve(t, nil)
+	ctx, c, b := t.Context(), sdk(url, "secret"), aws.String("lake")
+	key := aws.String("bronze/payments/data/day=2026-01-02/ü +%&.parquet")
+
+	put, err := c.PutObject(ctx, &awss3.PutObjectInput{Bucket: b, Key: key, Body: strings.NewReader("0123456789"), IfNoneMatch: aws.String("*"), ContentType: aws.String("text/plain")})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := c.PutObject(ctx, &awss3.PutObjectInput{Bucket: b, Key: key, Body: strings.NewReader("x"), IfNoneMatch: aws.String("*")}); code(err) != "PreconditionFailed" {
+		t.Fatalf("second create: %v", err)
+	}
+	if _, err := c.PutObject(ctx, &awss3.PutObjectInput{Bucket: b, Key: key, Body: strings.NewReader("x"), IfMatch: aws.String(`"stale"`)}); code(err) != "PreconditionFailed" {
+		t.Fatalf("stale If-Match: %v", err)
+	}
+	head, err := c.HeadObject(ctx, &awss3.HeadObjectInput{Bucket: b, Key: key})
+	if err != nil || *head.ETag != *put.ETag || *head.ContentLength != 10 || *head.ContentType != "text/plain" {
+		t.Fatalf("head: %+v %v", head, err)
+	}
+	for spec, want := range map[string]string{"bytes=2-4": "234", "bytes=7-": "789", "bytes=-2": "89", "bytes=8-100": "89"} {
+		got, err := c.GetObject(ctx, &awss3.GetObjectInput{Bucket: b, Key: key, Range: aws.String(spec)})
+		if err != nil {
+			t.Fatal(spec, err)
+		}
+		if body, _ := io.ReadAll(got.Body); string(body) != want {
+			t.Fatalf("%s = %q, want %q", spec, body, want)
+		}
+	}
+	var api interface{ HTTPStatusCode() int }
+	if _, err := c.GetObject(ctx, &awss3.GetObjectInput{Bucket: b, Key: key, Range: aws.String("bytes=10-")}); !errors.As(err, &api) || api.HTTPStatusCode() != 416 {
+		t.Fatalf("range past the end: %v", err)
+	}
+	if _, err := c.PutObject(ctx, &awss3.PutObjectInput{Bucket: b, Key: key, Body: strings.NewReader("new"), IfMatch: put.ETag}); err != nil {
+		t.Fatalf("If-Match with the current version: %v", err)
+	}
+	if _, err := c.DeleteObject(ctx, &awss3.DeleteObjectInput{Bucket: b, Key: key}); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := c.GetObject(ctx, &awss3.GetObjectInput{Bucket: b, Key: key}); code(err) != "NoSuchKey" {
+		t.Fatalf("get after delete: %v", err)
+	}
+	if _, err := c.GetObjectTagging(ctx, &awss3.GetObjectTaggingInput{Bucket: b, Key: key}); code(err) != "NotImplemented" {
+		t.Fatalf("an unknown operation must say so: %v", err)
+	}
+	if _, err := sdk(url, "wrong").HeadBucket(ctx, &awss3.HeadBucketInput{Bucket: b}); err == nil {
+		t.Fatal("a wrong secret was accepted")
+	}
+}
+
+func TestAWSListPages(t *testing.T) {
+	url, _ := serve(t, nil)
+	ctx, c, b := t.Context(), sdk(url, "secret"), aws.String("lake")
+	for i := range 23 {
+		k := fmt.Sprintf("t/data/%02d", i)
+		if i%4 == 0 {
+			k = fmt.Sprintf("t/data/%02d/x/%d", i, i)
+		}
+		for _, key := range []string{k, k + "0/more"}[:1+i%2] {
+			if _, err := c.PutObject(ctx, &awss3.PutObjectInput{Bucket: b, Key: &key, Body: strings.NewReader(key)}); err != nil {
+				t.Fatal(err)
+			}
+		}
+	}
+	for size := int32(1); size < 9; size++ {
+		var keys, groups []string
+		pages := awss3.NewListObjectsV2Paginator(c, &awss3.ListObjectsV2Input{Bucket: b, Prefix: aws.String("t/data/"), Delimiter: aws.String("/"), MaxKeys: &size})
+		for pages.HasMorePages() {
+			p, err := pages.NextPage(ctx)
+			if err != nil {
+				t.Fatal(err)
+			}
+			if len(p.Contents)+len(p.CommonPrefixes) > int(size) {
+				t.Fatalf("page of %d has %d entries", size, len(p.Contents)+len(p.CommonPrefixes))
+			}
+			for _, o := range p.Contents {
+				keys = append(keys, *o.Key)
+			}
+			for _, g := range p.CommonPrefixes {
+				groups = append(groups, *g.Prefix)
+			}
+		}
+		if len(keys) != 17 || len(groups) != 6+11 || !slices.IsSorted(keys) || !slices.IsSorted(groups) {
+			t.Fatalf("page size %d: %d keys %d groups\n%v\n%v", size, len(keys), len(groups), keys, groups)
+		}
+	}
+}
+
+func TestAWSMultipart(t *testing.T) {
+	url, _ := serve(t, nil)
+	ctx, c, b, key := t.Context(), sdk(url, "secret"), aws.String("lake"), aws.String("big")
+	data := make([]byte, 3<<20)
+	_, _ = rand.Read(data)
+	up, err := c.CreateMultipartUpload(ctx, &awss3.CreateMultipartUploadInput{Bucket: b, Key: key})
+	if err != nil {
+		t.Fatal(err)
+	}
+	var done types.CompletedMultipartUpload
+	for i, chunk := range slices.Collect(slices.Chunk(data, 1<<20)) {
+		n := aws.Int32(int32(i + 1))
+		p, err := c.UploadPart(ctx, &awss3.UploadPartInput{Bucket: b, Key: key, UploadId: up.UploadId, PartNumber: n, Body: bytes.NewReader(chunk)})
+		if err != nil {
+			t.Fatal(err)
+		}
+		done.Parts = append(done.Parts, types.CompletedPart{ETag: p.ETag, PartNumber: n})
+	}
+	if _, err := c.HeadObject(ctx, &awss3.HeadObjectInput{Bucket: b, Key: key}); err == nil {
+		t.Fatal("the object is visible before the upload is complete")
+	}
+	res, err := c.CompleteMultipartUpload(ctx, &awss3.CompleteMultipartUploadInput{Bucket: b, Key: key, UploadId: up.UploadId, MultipartUpload: &done})
+	if err != nil || !strings.HasSuffix(*res.ETag, `-3"`) {
+		t.Fatalf("%+v %v", res, err)
+	}
+	got, err := c.GetObject(ctx, &awss3.GetObjectInput{Bucket: b, Key: key})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if body, _ := io.ReadAll(got.Body); !bytes.Equal(body, data) {
+		t.Fatal("content differs")
+	}
+}
+
+// A body that does not match its checksum must not become an object.
+func TestDamagedUpload(t *testing.T) {
+	url, _ := serve(t, func(h http.Handler) http.Handler {
+		return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			if r.Method == http.MethodPut {
+				b, _ := io.ReadAll(r.Body)
+				b[len(b)/2] ^= 1
+				r.Body = io.NopCloser(bytes.NewReader(b))
+			}
+			h.ServeHTTP(w, r)
+		})
+	})
+	c := sdk(url, "secret")
+	if _, err := c.PutObject(t.Context(), &awss3.PutObjectInput{Bucket: aws.String("lake"), Key: aws.String("k"), Body: strings.NewReader("payload")}); code(err) != "BadDigest" {
+		t.Fatalf("damaged upload: %v", err)
+	}
+	if _, err := c.HeadObject(t.Context(), &awss3.HeadObjectInput{Bucket: aws.String("lake"), Key: aws.String("k")}); err == nil {
+		t.Fatal("damaged object is visible")
+	}
+}
+
+func client(t *testing.T, wrap func(http.Handler) http.Handler) *s3.Client {
+	url, cred := serve(t, wrap)
+	return &s3.Client{Endpoint: url, HTTP: &http.Client{Transport: &http.Transport{MaxIdleConnsPerHost: 16}}, Credentials: cred}
+}
+
+// Many clients increment one object with compare and swap. A lost update
+// would make the counter smaller than the number of successful writes.
+func TestCompareAndSwap(t *testing.T) {
+	c, ctx := client(t, nil), t.Context()
+	if _, err := c.Put(ctx, "lake", "counter", []byte("0"), s3.Condition{Absent: true}); err != nil {
+		t.Fatal(err)
+	}
+	const writers, each = 8, 20
+	var conflicts atomic.Int64
+	var wg sync.WaitGroup
+	for range writers {
+		wg.Go(func() {
+			for done := 0; done < each; {
+				b, info, err := c.Get(ctx, "lake", "counter")
+				if err != nil {
+					t.Error(err)
+					return
+				}
+				n, _ := strconv.Atoi(string(b))
+				switch _, err = c.Put(ctx, "lake", "counter", []byte(strconv.Itoa(n+1)), s3.Condition{ETag: info.ETag}); {
+				case err == nil:
+					done++
+				case errors.Is(err, s3.ErrPrecondition):
+					conflicts.Add(1)
+				default:
+					t.Error(err)
+					return
+				}
+			}
+		})
+	}
+	wg.Wait()
+	b, _, _ := c.Get(ctx, "lake", "counter")
+	if string(b) != strconv.Itoa(writers*each) {
+		t.Fatalf("counter = %s, want %d", b, writers*each)
+	}
+	if conflicts.Load() == 0 {
+		t.Fatal("no conflict happened, the test proves nothing")
+	}
+}
+
+// The network fails on every third request, sometimes after the server already
+// did the work. The client must still deliver the right bytes.
+func TestClientRetries(t *testing.T) {
+	var n atomic.Int64
+	c := client(t, func(h http.Handler) http.Handler {
+		return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			switch n.Add(1) % 6 {
+			case 0:
+				w.WriteHeader(http.StatusServiceUnavailable)
+			case 3:
+				h.ServeHTTP(httptest.NewRecorder(), r)
+				conn, _, _ := w.(http.Hijacker).Hijack()
+				_ = conn.(*net.TCPConn).SetLinger(0)
+				_ = conn.Close()
+			default:
+				h.ServeHTTP(w, r)
+			}
+		})
+	})
+	ctx := t.Context()
+	data := make([]byte, 20<<20+123)
+	_, _ = rand.Read(data)
+	for i := range 6 {
+		key := fmt.Sprint("dir/", i)
+		up := c.Create(ctx, "lake", key)
+		if _, err := io.Copy(up, bytes.NewReader(data)); err != nil {
+			t.Fatal(err)
+		}
+		if err := up.Close(); err != nil {
+			t.Fatal(err)
+		}
+		got, _, err := c.Get(ctx, "lake", key)
+		if err != nil || !bytes.Equal(got, data) {
+			t.Fatalf("round %d: %v", i, err)
+		}
+		if b, err := c.GetRange(ctx, "lake", key, 8<<20-3, 9); err != nil || !bytes.Equal(b, data[8<<20-3:8<<20+6]) {
+			t.Fatalf("range across parts: %v", err)
+		}
+	}
+	var keys []string
+	for o, err := range c.List(ctx, "lake", "dir/", "") {
+		if err != nil {
+			t.Fatal(err)
+		}
+		keys = append(keys, o.Key)
+	}
+	if len(keys) != 6 {
+		t.Fatal(keys)
+	}
+	if err := c.Delete(ctx, "lake", "missing"); err != nil {
+		t.Fatal(err)
+	}
+}
