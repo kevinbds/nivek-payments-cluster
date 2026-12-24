@@ -338,10 +338,13 @@ func TestFullPath(t *testing.T) {
 	if err := p.pool.QueryRow(t.Context(), "select distinct trace_id from payments.transitions where payment_id = $1", ids[0]).Scan(&trace); err != nil {
 		t.Fatal("the history does not have one single trace:", err)
 	}
-	for table, want := range map[string]int64{"payments": 4, "entries": 3} { // statuses, legs
-		if n := p.count("select count(*) from cdc.change_log where table_name = $1 and split_part(traceparent, '-', 2) = $2", table, trace); n != want {
-			t.Errorf("the change log has %d changes of %s in the trace, want %d", n, table, want)
-		}
+	const logged = "select count(*) from cdc.change_log where split_part(traceparent, '-', 2) = $1 and table_name = "
+	if n := p.count(logged+"'payments'", trace); n != 4 {
+		t.Errorf("the change log has %d statuses of the payment in the trace, want 4", n)
+	}
+	// The payment that opens the wallet has the legs of the opening in its trace too.
+	if n := p.count(logged+"'entries' and after->>'transfer_id' in (select id::text from ledger.transfers where payment_id = $2)", trace, ids[0]); n != 3 {
+		t.Errorf("the change log has %d legs of the payment in the trace, want 3", n)
 	}
 	if n := p.count("select count(*) from cdc.change_log where traceparent is null"); n != 0 {
 		t.Errorf("%d changes without a trace", n)
