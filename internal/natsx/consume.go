@@ -203,7 +203,7 @@ func (w worker) handle(ctx context.Context, m jetstream.Msg) bool {
 
 	var fatal permanent
 	if errors.As(err, &fatal) || attempt >= w.spec.MaxDeliver {
-		if dlq := w.bury(ctx, w.spec, m, meta, err); dlq != nil {
+		if dlq := w.Bury(ctx, w.spec.Name, m, err); dlq != nil {
 			slog.ErrorContext(ctx, "dead letter not written, retrying the message", "err", dlq)
 			outcome = "retry"
 			_ = m.NakWithDelay(30 * time.Second)

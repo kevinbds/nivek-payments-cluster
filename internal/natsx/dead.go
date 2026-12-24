@@ -32,17 +32,24 @@ func messageID(h nats.Header) string {
 	return h.Get(jetstream.MsgIDHeader)
 }
 
-// bury copies a message to dlq.<consumer>.<subject>, with the reason.
-func (c *Client) bury(ctx context.Context, spec Consumer, m jetstream.Msg, meta *jetstream.MsgMetadata, cause error) error {
-	msg := &nats.Msg{Subject: "dlq." + spec.Name + "." + m.Subject(), Data: m.Data(), Header: original(m.Headers())}
+// Bury copies a message to dlq.<consumer>.<subject>, with the reason, and
+// returns after the broker confirmed it. The original stays where it is: only
+// then may the caller TERM it, or move past it when it reads without acks.
+// Consume does all of this by itself.
+func (c *Client) Bury(ctx context.Context, consumer string, m jetstream.Msg, cause error) error {
+	meta, err := m.Metadata()
+	if err != nil {
+		return err
+	}
+	msg := &nats.Msg{Subject: "dlq." + consumer + "." + m.Subject(), Data: m.Data(), Header: original(m.Headers())}
 	// The sequence is unique, while the same message may die again after a replay.
-	msg.Header.Set(jetstream.MsgIDHeader, fmt.Sprintf("%s:%s:%d", spec.Name, meta.Stream, meta.Sequence.Stream))
+	msg.Header.Set(jetstream.MsgIDHeader, fmt.Sprintf("%s:%s:%d", consumer, meta.Stream, meta.Sequence.Stream))
 	msg.Header.Set(HeaderDeadID, messageID(m.Headers()))
 	msg.Header.Set(HeaderDeadSubject, m.Subject())
-	msg.Header.Set(HeaderDeadConsumer, spec.Name)
+	msg.Header.Set(HeaderDeadConsumer, consumer)
 	msg.Header.Set(HeaderDeadReason, short(cause.Error()))
 	msg.Header.Set(HeaderDeadAttempts, strconv.FormatUint(meta.NumDelivered, 10))
-	_, err := c.JS.PublishMsg(ctx, msg)
+	_, err = c.JS.PublishMsg(ctx, msg)
 	return err
 }
 

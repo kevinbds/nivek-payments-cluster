@@ -153,7 +153,7 @@ Streams are declared in `internal/natsx`:
 | `SCORES` | `payments.scored` | acked | refuses, antifraud waits |
 | `LEDGER` | `ledger.>` | acked | refuses, the outbox waits |
 | `OUTCOMES` | `payments.declined`, `payments.settled`, `payments.failed` | the space ends | drops the oldest |
-| `CDC` | `cdc.>` | the lake writer purges what it committed | refuses, the change log waits |
+| `CDC` | `cdc.>` | the lake writer purges what it committed, except the last message | refuses, the change log waits |
 | `DLQ` | `dlq.>` | replayed or deleted | refuses, the message stays where it was |
 
 The first three are work queues: one durable consumer per subject. A new reader of the same subject needs a stream of its own.
@@ -175,7 +175,8 @@ type PaymentScored    = { payment_id: string; score: number /* 0..1 */; decision
 type PaymentDecided   = { payment_id: string; merchant_id: string; customer_id: string; amount: number; currency: string; status: string; reason?: string };
 type LedgerResult     = { payment_id: string; transfer_id?: string; status: 'posted' | 'rejected'; reason?: string };
 type Change = { op: 'c' | 'u' | 'd' | 'r'; before: object | null; after: object | null;       // Debezium names
-                source: { schema: string; table: string; txid: string; lsn: number /* change_log.pos */ }; ts_ms: number };
+                source: { schema: string; table: string; txid: string; lsn: number /* change_log.pos */;
+                         fractional?: string[] /* float and numeric columns: JSON writes 1.0 as 1 */ }; ts_ms: number };
 ```
 
 Message ids: `<event id from outbox>`; for `payments.scored` it is `scored:<payment_id>`; for CDC it is `cdc:<pos>`. The broker drops a
@@ -195,7 +196,8 @@ by what is in the payload.
 
 To bury: publish the payload to `dlq.<consumer>.<subject>` with the id `<consumer>:<stream>:<stream sequence>`, wait for the confirmation, then
 TERM the original. Copy the headers except `Nats-*` and `X-Dead-*`, and add `X-Dead-Id` (the original id), `X-Dead-Subject`, `X-Dead-Consumer`,
-`X-Dead-Reason` (one line, at most 1 KiB) and `X-Dead-Attempts`. If the publish fails, NAK with 30 s.
+`X-Dead-Reason` (one line, at most 1 KiB) and `X-Dead-Attempts`. If the publish fails, NAK with 30 s. `natsx.Bury` does the publishing part for
+readers without acks.
 
 `natsx.Replay` publishes a dead letter on its subject with the id `replay:<dlq sequence>`, keeps `X-Dead-Id`, and deletes it from `DLQ`. A handler
 that needs the id reads `X-Dead-Id` first.

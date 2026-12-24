@@ -249,6 +249,40 @@ func TestMessageThatKillsPods(t *testing.T) {
 	eventually(t, "a dead letter", func() bool { return stored(t, c, "DLQ") == 1 })
 }
 
+// The lake writer reads in order and without acks, and buries by itself. When
+// it dies before moving on, it buries the same message again.
+func TestBuryWithoutAcks(t *testing.T) {
+	testkit.NATS(t)
+	ctx, c := connect(t)
+	if err := c.Publish(ctx, "cdc.payments.payments", "cdc:7", []byte("not json")); err != nil {
+		t.Fatal(err)
+	}
+	for range 2 {
+		cons, err := c.JS.OrderedConsumer(ctx, "CDC", jetstream.OrderedConsumerConfig{})
+		if err != nil {
+			t.Fatal(err)
+		}
+		m, err := cons.Next()
+		if err != nil {
+			t.Fatal(err)
+		}
+		if err := c.Bury(ctx, "lake-bronze", m, errors.New("bad payload")); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if kept, dead := stored(t, c, "CDC"), stored(t, c, "DLQ"); kept != 1 || dead != 1 {
+		t.Fatalf("CDC holds %d messages, DLQ %d; want 1 and 1", kept, dead)
+	}
+	s, err := c.JS.Stream(ctx, "DLQ")
+	if err != nil {
+		t.Fatal(err)
+	}
+	m, err := s.GetMsg(ctx, 1)
+	if err != nil || m.Subject != "dlq.lake-bronze.cdc.payments.payments" || m.Header.Get(natsx.HeaderDeadID) != "cdc:7" {
+		t.Fatal(m, err)
+	}
+}
+
 func TestPanicIsAFailure(t *testing.T) {
 	testkit.NATS(t)
 	ctx, c := connect(t)

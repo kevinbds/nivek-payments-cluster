@@ -46,7 +46,8 @@ var Streams = []jetstream.StreamConfig{
 	// Nobody has to handle these. The oldest leave when the space ends.
 	{Name: "OUTCOMES", Subjects: []string{"payments.declined", "payments.settled", "payments.failed"}, Storage: jetstream.FileStorage,
 		MaxBytes: 8 << 20, Discard: jetstream.DiscardOld, Duplicates: 2 * time.Minute},
-	// The lake writer purges what it has committed.
+	// Read in order, without acks. Only the lake writer purges it, and it keeps
+	// the last message it committed.
 	{Name: "CDC", Subjects: []string{"cdc.>"}, Storage: jetstream.FileStorage, MaxBytes: 64 << 20, Discard: jetstream.DiscardNew, Duplicates: 2 * time.Minute},
 	// A dead letter is the only copy of its message, so a full stream refuses
 	// new ones and they stay where they were.
