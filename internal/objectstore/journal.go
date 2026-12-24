@@ -16,6 +16,10 @@ import (
 
 // record is one line of the journal. Exactly one group of fields is set.
 type record struct {
+	// From is for records that share a write: the byte where it began. This
+	// version writes them one by one and has no use for it.
+	From int64 `json:"from,omitempty"`
+
 	Bucket string `json:"b,omitempty"`
 
 	Put    *Object `json:"put,omitempty"`
@@ -42,9 +46,13 @@ type journal struct {
 	broken error
 }
 
-var errCorrupt = errors.New("journal is corrupt")
+var (
+	errCorrupt = errors.New("journal is corrupt")
+	errUnknown = errors.New("journal has a line that this version does not understand, a newer one may have written it")
+)
 
-// openJournal replays every record and drops a line cut short by a crash.
+// openJournal replays every record. A line cut short by a crash stays in the
+// file until trim, so that nothing changes if the store refuses to open.
 func openJournal(path string, apply func(record) error) (*journal, error) {
 	f, err := os.OpenFile(path, os.O_RDWR|os.O_CREATE, 0o644)
 	if err != nil {
@@ -61,8 +69,12 @@ func openJournal(path string, apply func(record) error) (*journal, error) {
 		if len(line) == 0 {
 			break
 		}
-		rec, ok := decodeLine(line)
-		if !ok {
+		rec, whole, err := decodeLine(line)
+		if err != nil {
+			_ = f.Close()
+			return nil, fmt.Errorf("%w (byte %d: %w)", errUnknown, j.size, err)
+		}
+		if !whole {
 			// Only the last write can be torn. Damage before that is not a
 			// crash, and guessing would lose objects silently.
 			if _, more := r.Peek(1); more == nil {
@@ -77,11 +89,11 @@ func openJournal(path string, apply func(record) error) (*journal, error) {
 		}
 		j.size += int64(len(line))
 	}
-	if err := errors.Join(f.Truncate(j.size), f.Sync(), syncDir(filepath.Dir(path))); err != nil {
-		_ = f.Close()
-		return nil, err
-	}
 	return j, nil
+}
+
+func (j *journal) trim() error {
+	return errors.Join(j.f.Truncate(j.size), j.f.Sync(), syncDir(filepath.Dir(j.path)))
 }
 
 func encodeLine(rec record) ([]byte, error) {
@@ -92,17 +104,27 @@ func encodeLine(rec record) ([]byte, error) {
 	return fmt.Appendf(nil, "%08x %s\n", crc32.ChecksumIEEE(b), b), nil
 }
 
-func decodeLine(line []byte) (rec record, ok bool) {
+// decodeLine tells a line that a crash cut short, which is not whole, from one
+// that was written as it is and means something else.
+func decodeLine(line []byte) (rec record, whole bool, err error) {
 	line, ended := bytes.CutSuffix(line, []byte("\n"))
 	sum, body, found := bytes.Cut(line, []byte(" "))
 	if !ended || !found {
-		return rec, false
+		return rec, false, nil
 	}
 	want, err := strconv.ParseUint(string(sum), 16, 32)
 	if err != nil || uint32(want) != crc32.ChecksumIEEE(body) {
-		return rec, false
+		return rec, false, nil
 	}
-	return rec, json.Unmarshal(body, &rec) == nil
+	d := json.NewDecoder(bytes.NewReader(body))
+	d.DisallowUnknownFields()
+	if err := d.Decode(&rec); err != nil {
+		return rec, true, err
+	}
+	if rec.Put == nil && rec.Delete == "" && !rec.MakeBucket && !rec.DropBucket && rec.Upload == nil && rec.Part == nil && rec.End == "" {
+		return rec, true, errors.New("no operation")
+	}
+	return rec, true, nil
 }
 
 // append returns after the record is on disk.

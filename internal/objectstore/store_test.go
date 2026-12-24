@@ -10,6 +10,7 @@ import (
 	"encoding/hex"
 	"errors"
 	"fmt"
+	"hash/crc32"
 	"io"
 	"os"
 	"os/exec"
@@ -125,6 +126,60 @@ func TestTornJournal(t *testing.T) {
 	_ = os.WriteFile(path, bad, 0o644)
 	if _, err := Open(dir); !errors.Is(err, errCorrupt) {
 		t.Fatalf("want a corruption error, got %v", err)
+	}
+}
+
+// What the store cannot read may be all that is left of somebody's data, so it
+// refuses to start and changes nothing.
+func TestRefusesToForget(t *testing.T) {
+	line := func(body string) string { return fmt.Sprintf("%08x %s\n", crc32.ChecksumIEEE([]byte(body)), body) }
+	dir := t.TempDir()
+	s := open(t, dir)
+	put(t, s, "a", "one")
+	put(t, s, "b", "two")
+	_ = s.Close()
+	path := filepath.Join(dir, "index.log")
+	good, err := os.ReadFile(path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	object := strings.SplitAfter(string(good), "\n")[1][9:]
+	for name, c := range map[string]struct {
+		index string
+		want  error
+	}{
+		"an operation of the future":              {string(good) + line(`{"b":"lake","link":{"k":"c"}}`), errUnknown},
+		"the same, with more after it":            {string(good) + line(`{"link":{"k":"c"}}`) + line(object[:len(object)-1]), errUnknown},
+		"an object with a new field":              {string(good) + line(strings.Replace(object[:len(object)-1], `"k":`, `"zstd":true,"k":`, 1)), errUnknown},
+		"a field with another type":               {string(good) + line(`{"b":"lake","del":["a","b"]}`), errUnknown},
+		"nothing to do":                           {string(good) + line(`{"b":"lake"}`), errUnknown},
+		"an empty journal":                        {"", errCorrupt},
+		"a journal of another kind":               {"SQLite format 3\x00", errCorrupt},
+		"records that share a write are the same": {string(good) + line(`{"from":9,"b":"lake","del":"a"}`), nil},
+	} {
+		dir := t.TempDir()
+		if err := errors.Join(os.CopyFS(filepath.Join(dir, "blobs"), os.DirFS(filepath.Join(filepath.Dir(path), "blobs"))), os.WriteFile(filepath.Join(dir, "index.log"), []byte(c.index), 0o644)); err != nil {
+			t.Fatal(err)
+		}
+		s, err := Open(dir)
+		if err == nil {
+			_ = s.Close()
+		}
+		if !errors.Is(err, c.want) {
+			t.Errorf("%s: %v", name, err)
+		}
+		if c.want == nil {
+			continue
+		}
+		if index, _ := os.ReadFile(filepath.Join(dir, "index.log")); string(index) != c.index || blobs(t, dir) != 2 {
+			t.Errorf("%s: it refused (%v) after changing the files", name, err)
+		}
+	}
+	if err := os.Remove(path); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := Open(dir); !errors.Is(err, errCorrupt) || blobs(t, dir) != 2 {
+		t.Errorf("no journal: %v, %d blobs", err, blobs(t, dir))
 	}
 }
 

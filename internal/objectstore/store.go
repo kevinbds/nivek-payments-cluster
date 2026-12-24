@@ -112,6 +112,14 @@ func Open(dir string) (*Store, error) {
 		return nil, err
 	}
 	s.journal = j
+	// From here on, files that no record names are removed.
+	if err = s.checkForgotten(records); err == nil {
+		err = j.trim()
+	}
+	if err != nil {
+		_ = j.close()
+		return nil, err
+	}
 	for range s.live() {
 		records--
 	}
@@ -126,6 +134,18 @@ func Open(dir string) (*Store, error) {
 		return nil, err
 	}
 	return s, nil
+}
+
+// checkForgotten refuses blobs without any record. The record of the bucket is
+// durable before its first blob, so no crash leaves that: the journal is gone,
+// and removing the blobs would finish the damage.
+func (s *Store) checkForgotten(records int) error {
+	files, err := os.ReadDir(filepath.Join(s.dir, "blobs"))
+	if err != nil || records > 0 || len(files) == 0 {
+		return err
+	}
+	return fmt.Errorf("%w: index.log has no records, but blobs has %d files. Nothing was changed: restore index.log, or empty %s to start again",
+		errCorrupt, len(files), s.dir)
 }
 
 // Close stops accepting writes.
