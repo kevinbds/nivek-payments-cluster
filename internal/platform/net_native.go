@@ -11,12 +11,16 @@ import (
 )
 
 // Dial connects to a service. SERVICE_ADDR_<NAME> overrides the DNS name,
-// which helps when everything runs on localhost.
+// which helps when everything runs on localhost. A value without a port keeps
+// the port of the call, for services with more than one.
 func Dial(ctx context.Context, service string, port int) (net.Conn, error) {
 	addr := net.JoinHostPort(service, strconv.Itoa(port))
 	key := "SERVICE_ADDR_" + strings.ToUpper(strings.ReplaceAll(service, "-", "_"))
 	if v := os.Getenv(key); v != "" {
 		addr = v
+		if _, _, err := net.SplitHostPort(v); err != nil {
+			addr = net.JoinHostPort(v, strconv.Itoa(port))
+		}
 	}
 	var d net.Dialer
 	return d.DialContext(ctx, "tcp", addr)

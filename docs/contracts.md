@@ -224,17 +224,36 @@ The browser has a single Postgres session. Transactions must be short, never wai
 - Iceberg v2 tables in `s3://lake/<namespace>/<table>`, namespaces `bronze`, `silver`, `gold`, on the object store.
 - Changes arrive at least once and out of order. `source.lsn` (`change_log.pos`) identifies a change and orders the versions of a row: `bronze`
   may hold a change twice, `silver` keeps one, and the current version of a row is the one with the highest `source.lsn`, never the last to arrive.
-- One writer. It reads `CDC` in order from the position stored in the tables, which each commit updates in the same snapshot
-  (`cluster.nats.sequence`), and purges the stream up to what every table has committed. The position only says where to read from; when the
-  stream was created again and is behind it, the writer starts from the first message.
-- The current metadata of a table is named by a pointer object, created with `If-None-Match: *` and replaced only with `If-Match`. Whoever loses
-  the race reads the table again. Readers use the same pointer.
-- Object store API: `PUT` (with `If-None-Match: *` and `If-Match`), `GET` with `Range`, `HEAD`, `DELETE`, `ListObjectsV2`. Path style.
-  There is no multipart upload: a file goes in one `PUT`, which limits its size.
+- One writer reads `CDC` in order and without acks. Each commit stores in the snapshot summary the last message of the batch: its sequence
+  (`cluster.nats.sequence`) and its id (`cluster.nats.message`). When every table with rows in the batch is committed, the writer purges the stream
+  up to that message and keeps the message itself. Nobody else purges `CDC`.
+- A writer that starts reads from the first message in the stream: the purge is the ack, so nothing older can be missing. In each table it skips
+  up to the position, but only if the stream still has a message with that sequence and that id. Otherwise the position counts as 0. The sequence
+  alone proves nothing: a stream that was created again, or lost its end in a crash, gives the same numbers to other messages.
+- Two writers may overlap for a moment. A commit requires the position that its writer started from; the one that loses drops its batch and reads
+  the positions again.
+- A message that is not a `Change` goes to `DLQ` and the batch goes on. Any other error stops the batch, which is read again.
+- The current metadata of a table is named by a pointer object, `metadata/version-hint.text`, created with `If-None-Match: *` and replaced only
+  with `If-Match`. Whoever loses the race reads the table again. Readers use the same pointer.
+- `lake-writer` builds `silver` and `gold`: it decides what to run, sends the SQL of the models in `lake/models/` to `query`, tests the result and
+  commits it. `query` only computes: it never moves a pointer.
+- Object store API, path style: `PUT` (with `If-None-Match: *` and `If-Match`), `GET` with `Range`, `HEAD`, `DELETE`, `ListObjectsV2`, multipart
+  upload. Anything else gets `501 NotImplemented`. Keys arrive untouched, also with `//` or `..`.
+- `Authorization` in the object store: with `AWS_ACCESS_KEY_ID` and `AWS_SECRET_ACCESS_KEY` set, every request needs an AWS signature version 4 made
+  with them, or it gets 403. Without them the header is ignored and every client may do everything. The browser runs without: only pods of the
+  same tab can connect. On Linux set them, and also in `lake-writer` and `query`.
 
 ## Telemetry
 
 - OTLP/HTTP protobuf to `telemetry:4318`. Semantic conventions of OpenTelemetry for names.
-- Query API: `/api/v1/query`, `/api/v1/query_range`, `/api/v1/series`, `/api/v1/labels` compatible with Prometheus;
-  `/api/traces/{trace_id}` and `/api/traces?service=&min_duration_ms=&error=&limit=`; `/api/logs?trace_id=&service=&limit=`.
+- Compatible with Prometheus: `/api/v1/query`, `query_range`, `query_exemplars`, `series`, `labels`, `label/{name}/values`, `metadata`, `alerts`, `rules`.
+- `/api/traces?service=&min_duration_ms=&error=&limit=` and `/api/traces/{trace_id}`, whose `linked_from` lists the traces that point to it: this is
+  how a payment leads to the lake commit that stored it.
+- `/api/logs?trace_id=&service=&severity=&limit=`, `/api/graph?window=` (calls between services, queues included) and
+  `/api/stream?service=&trace_id=` (spans and logs as they arrive).
+- Every consumer counts `messaging.client.consumed.messages` with `outcome` (`ack`, `retry`, `dead`) and records `messaging.process.duration` in seconds,
+  in any language: the alert rules and the panels read these names.
+- Telemetry reads the queue from `NATS_MONITOR_URL`: `nats_consumer_pending`, `nats_stream_messages`, `nats_stream_bytes`, `nats_stream_limit_bytes`
+  and `nats_stream_last_sequence`. The lag of the lake is `nats_stream_messages{stream="CDC"}`, because the writer purges what it committed.
+- A full store drops the oldest ordinary data first. Errors, slow traces and linked traces stay longer.
 - `code.function.name`, `code.file.path` and `code.line.number` on the spans written by hand, so a span opens its source.

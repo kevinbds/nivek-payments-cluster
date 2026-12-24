@@ -1,0 +1,133 @@
+# Alerts of the platform. The format is the one of Prometheus. The names come
+# from OpenTelemetry: http.server.request.duration in seconds is
+# http_server_request_duration_seconds here.
+groups:
+  # Objective: 99% of the payments reach a final status within 5 seconds, from
+  # the request to the ledger and back, over a day.
+  #
+  # The burn rate says how fast the 1% that may be slow is being spent: at 1 it
+  # lasts exactly one day. A long window proves that the problem is real and a
+  # short one, a twelfth of it or less, that it is still going on. The usual
+  # windows (1h, 6h, 3d) belong to an objective over 30 days and need more
+  # history than a store in memory keeps, so these are shorter:
+  #
+  #   window   burn rate   spends in one window
+  #   5m       14.4        5% of the day's budget
+  #   1h       3           12.5% of the day's budget
+  - name: payment-latency-slo
+    interval: 10s
+    rules:
+      - record: payment:slow:ratio_rate30s
+        expr: |
+          1 - sum(rate(payments_settlement_duration_seconds_bucket{le="5"}[30s]))
+            / (sum(rate(payments_settlement_duration_seconds_count[30s])) > 0)
+      - record: payment:slow:ratio_rate5m
+        expr: |
+          1 - sum(rate(payments_settlement_duration_seconds_bucket{le="5"}[5m]))
+            / (sum(rate(payments_settlement_duration_seconds_count[5m])) > 0)
+      - record: payment:slow:ratio_rate1h
+        expr: |
+          1 - sum(rate(payments_settlement_duration_seconds_bucket{le="5"}[1h]))
+            / (sum(rate(payments_settlement_duration_seconds_count[1h])) > 0)
+      # With only a few payments one slow one looks like a disaster, so both
+      # alerts need at least ten in the long window.
+      - alert: PaymentLatencyBudgetBurningFast
+        expr: |
+          payment:slow:ratio_rate5m > 14.4 * 0.01
+          and payment:slow:ratio_rate30s > 14.4 * 0.01
+          and sum(increase(payments_settlement_duration_seconds_count[5m])) >= 10
+        labels:
+          severity: page
+        annotations:
+          summary: "{{ $value | humanizePercentage }} of the payments of the last 5 minutes took more than 5 s"
+          description: "At this rate the budget of the whole day is gone in less than two hours."
+      - alert: PaymentLatencyBudgetBurning
+        expr: |
+          payment:slow:ratio_rate1h > 3 * 0.01
+          and payment:slow:ratio_rate5m > 3 * 0.01
+          and sum(increase(payments_settlement_duration_seconds_count[1h])) >= 10
+        for: 1m
+        labels:
+          severity: ticket
+        annotations:
+          summary: "{{ $value | humanizePercentage }} of the payments of the last hour took more than 5 s"
+          description: "At this rate the budget of the day is gone in eight hours."
+
+  - name: queue
+    interval: 10s
+    rules:
+      - alert: DeadLetters
+        expr: |
+          sum by (messaging_consumer_group_name, messaging_destination_name) (
+            increase(messaging_client_consumed_messages_total{outcome="dead"}[5m])
+          ) > 0
+        labels:
+          severity: page
+        annotations:
+          summary: "{{ $labels.messaging_consumer_group_name }} gave up on messages from {{ $labels.messaging_destination_name }}"
+          description: "They wait in the DLQ stream and can be replayed after the cause is fixed."
+      # Two views of the same problem. The first one needs a consumer that still
+      # works, the second one also sees a consumer that stopped.
+      - alert: QueueWaitTooLong
+        expr: |
+          histogram_quantile(0.95, sum by (le, server, messaging_destination_name) (
+            rate(traces_service_graph_request_messaging_system_seconds_bucket[1m])
+          )) > 5
+        for: 30s
+        labels:
+          severity: ticket
+        annotations:
+          summary: "Messages of {{ $labels.messaging_destination_name }} wait {{ $value | humanizeDuration }} for {{ $labels.server }}"
+      - alert: ConsumerLagging
+        expr: max by (stream, consumer) (nats_consumer_pending) > 100
+        for: 30s
+        labels:
+          severity: ticket
+        annotations:
+          summary: "{{ $labels.consumer }} is {{ $value }} messages behind on {{ $labels.stream }}"
+      # The lake writer deletes from this stream what every table has committed,
+      # so what is left is the last sequence minus the committed one.
+      - alert: LakeLagging
+        expr: nats_stream_messages{stream="CDC"} > 2000
+        for: 1m
+        labels:
+          severity: ticket
+        annotations:
+          summary: "The lake is {{ $value }} changes behind the database"
+      # A full stream that refuses new messages stops whoever writes to it. When
+      # that is DLQ, dead messages start going around in circles.
+      - alert: StreamFillingUp
+        expr: nats_stream_bytes / on (stream) nats_stream_limit_bytes{discard="new"} > 0.7
+        labels:
+          severity: page
+        annotations:
+          summary: "{{ $labels.stream }} is {{ $value | humanizePercentage }} full and will refuse messages"
+      - alert: QueueUnreachable
+        expr: up{job="nats"} == 0
+        for: 20s
+        labels:
+          severity: page
+        annotations:
+          summary: "The queue does not answer"
+
+  - name: pods
+    interval: 10s
+    rules:
+      # The uptime falls when a container starts again under the same pod name.
+      - alert: PodRestarting
+        expr: resets(process_uptime_seconds[10m]) >= 2
+        labels:
+          severity: ticket
+        annotations:
+          summary: "{{ $labels.instance }} restarted {{ $value }} times in 10 minutes"
+
+  - name: telemetry
+    interval: 10s
+    rules:
+      - alert: TelemetryRefusingSeries
+        expr: sum by (metric) (delta(telemetry_series_refused[5m])) > 0
+        keep_firing_for: 1m
+        labels:
+          severity: ticket
+        annotations:
+          summary: "{{ $labels.metric }} has more label values than the metric store accepts"
