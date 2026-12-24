@@ -1,0 +1,59 @@
+name: CI
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ci-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  go:
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@v7
+      - uses: actions/setup-go@v7
+        with:
+          go-version-file: go.mod
+      - uses: actions/setup-node@v7
+        with:
+          node-version: 22
+          cache: npm
+      - uses: actions/setup-python@v7
+        with:
+          python-version: '3.13'
+      - run: npm ci
+      # The lake is read back by the reference implementation of Iceberg.
+      - run: python -m pip install --quiet 'pyiceberg[pyarrow]==0.12.*' && echo "LAKE_PYTHON=$(which python)" >> "$GITHUB_ENV"
+      - run: go mod tidy -diff
+      - run: go vet ./...
+      - name: go vet, as the browser compiles it
+        run: go vet -tests=false $(go list -e -f '{{if .GoFiles}}{{.ImportPath}}{{end}}' ./... | grep -v -e /testkit -e /laketest)
+        env: { GOOS: js, GOARCH: wasm }
+      - run: go test -race -timeout 20m ./...
+
+  browser:
+    runs-on: ubuntu-latest
+    timeout-minutes: 40
+    steps:
+      - uses: actions/checkout@v7
+      - uses: actions/setup-go@v7
+        with:
+          go-version-file: go.mod
+      - uses: actions/setup-node@v7
+        with:
+          node-version: 22
+          cache: npm
+      - run: npm ci
+      - run: npx playwright install --with-deps chromium
+      - run: npm run typecheck
+      - run: npm run test:runtime
+      - run: npm run test:wasm
+      - run: npm run build
+      - run: npm run test:browser
