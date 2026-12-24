@@ -206,7 +206,7 @@ func recoverLog() (int, error) {
 	}
 	b, err := os.ReadFile("checkpoint")
 	switch {
-	case errors.Is(err, os.ErrNotExist) && next <= 7:
+	case errors.Is(err, os.ErrNotExist) && next <= 8: // record 7 comes before the first checkpoint
 	case err != nil:
 		return 0, err
 	default:
