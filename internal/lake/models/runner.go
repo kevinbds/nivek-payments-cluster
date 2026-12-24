@@ -136,10 +136,11 @@ func (r *Runner) Run(ctx context.Context, full bool, only []string) (map[string]
 	if err != nil {
 		return nil, err
 	}
+	awake := r.Query.awake(ctx)
 	for _, m := range r.Models {
 		// The lineage is worth knowing even if nothing changed. An error here
 		// comes back when the model has something to do.
-		if r.learn(ctx, m) != nil {
+		if !awake || r.learn(ctx, m) != nil {
 			break
 		}
 	}
@@ -148,7 +149,7 @@ func (r *Runner) Run(ctx context.Context, full bool, only []string) (map[string]
 		if only != nil && !slices.Contains(only, m.Name) {
 			continue
 		}
-		run := r.run(ctx, m, runs, full)
+		run := r.run(ctx, m, runs, full, awake)
 		if ctx.Err() != nil {
 			return runs, ctx.Err()
 		}
@@ -194,7 +195,7 @@ func (r *Runner) refresh(ctx context.Context) error {
 	return nil
 }
 
-func (r *Runner) run(ctx context.Context, m *Model, before map[string]Run, full bool) (run Run) {
+func (r *Runner) run(ctx context.Context, m *Model, before map[string]Run, full, awake bool) (run Run) {
 	run = Run{Outcome: Current, At: time.Now().UTC()}
 	for _, name := range slices.Concat(m.Sources, m.refers) {
 		if o := before[name].Outcome; o == Failed || o == Blocked || o == Waiting {
@@ -214,6 +215,10 @@ func (r *Runner) run(ctx context.Context, m *Model, before map[string]Run, full 
 		_ = json.Unmarshal([]byte(target.Metadata().Current().Summary[summaryKey]), &was) // without it, everything is new
 	}
 	if !full && was.Hash == now.Hash && maps.Equal(was.Sources, now.Sources) {
+		return run
+	}
+	if !awake {
+		run.Outcome, run.Error = Waiting, ErrAsleep.Error()
 		return run
 	}
 	ctx, span := otel.Tracer(scope).Start(ctx, "build "+m.Name, trace.WithAttributes(attribute.String("lake.table", m.Name),

@@ -1,10 +1,12 @@
 package s3
 
 import (
+	"context"
 	"errors"
 	"net/http"
 	"net/http/httptest"
 	"testing"
+	"time"
 
 	"go.opentelemetry.io/otel"
 	"go.opentelemetry.io/otel/codes"
@@ -60,5 +62,24 @@ func TestExpectedAnswersAreNotErrors(t *testing.T) {
 				t.Errorf("%s: the span is %v, want %v", name, s.Status().Code, x.span)
 			}
 		}
+	}
+}
+
+func TestWait(t *testing.T) {
+	answers := []int{503, 502, 403} // a store that is not ours may refuse the route
+	var asked int
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+		w.WriteHeader(answers[min(asked, len(answers)-1)])
+		asked++
+	}))
+	c := &Client{Endpoint: srv.URL}
+	if err := c.Wait(t.Context()); err != nil || asked != len(answers) {
+		t.Errorf("%v after %d requests", err, asked)
+	}
+	srv.Close()
+	ctx, cancel := context.WithTimeout(t.Context(), 500*time.Millisecond)
+	defer cancel()
+	if err := c.Wait(ctx); !errors.Is(err, context.DeadlineExceeded) {
+		t.Errorf("nobody is there: %v", err)
 	}
 }

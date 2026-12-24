@@ -83,6 +83,10 @@ func Run(ctx context.Context, _ []string) error {
 	connected, ended := make(chan struct{}), make(chan error, 1)
 	go func() {
 		// The port opens before this, so the probes see a pod that waits.
+		if err := catalog.S3.Wait(ctx); err != nil {
+			ended <- err
+			return
+		}
 		mq, err := natsx.Connect(ctx, "lake-writer")
 		if err != nil {
 			ended <- err
@@ -96,13 +100,20 @@ func Run(ctx context.Context, _ []string) error {
 		ended <- nil
 	}()
 	building := make(chan struct{})
-	go func() { defer close(building); runner.Loop(ctx, every) }()
+	go func() {
+		defer close(building)
+		select {
+		case <-connected:
+			runner.Loop(ctx, every)
+		case <-ctx.Done():
+		}
+	}()
 	err = service.ServeHTTP(ctx, platform.PortHTTP, mux, func(ctx context.Context) error {
 		select {
 		case <-connected:
 			return nil
 		default:
-			return errors.New("waiting for the queue")
+			return errors.New("waiting for the object store or the queue")
 		}
 	})
 	stop()

@@ -452,7 +452,13 @@ func TestAsleep(t *testing.T) {
 	url := laketest.Store(t, nil)
 	r := runner(t, url, "http://127.0.0.1:1")
 	add(t, r.Catalog, payments, payment("a", 1, "settled", 100, noon, noon))
+	client := r.Query.HTTP
+	r.Query.HTTP = &http.Client{Transport: hook(func(req *http.Request) (*http.Response, error) {
+		t.Errorf("%s was called while the pod sleeps", req.URL.Path)
+		return nil, errors.New("asleep")
+	})}
 	runs, err := r.Run(t.Context(), false, nil)
+	r.Query.HTTP = client
 	if err != nil || runs["silver.payments"].Outcome != Waiting || runs["gold.daily_volume"].Outcome != Blocked {
 		t.Fatalf("%+v %v", runs, err)
 	}

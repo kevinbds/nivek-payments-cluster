@@ -72,6 +72,31 @@ func (e expected) RoundTrip(r *http.Request) (*http.Response, error) {
 	return res, nil
 }
 
+// Wait returns when the store is there. Any answer below 500 will do, because
+// /readyz is only a route of ours. The requests leave no trace: nothing has
+// failed when a pod starts before the store does.
+func (c *Client) Wait(ctx context.Context) error {
+	probe := platform.HTTPClient(5 * time.Second)
+	defer probe.CloseIdleConnections()
+	for {
+		req, err := http.NewRequestWithContext(ctx, http.MethodGet, c.Endpoint+"/readyz", nil)
+		if err != nil {
+			return err
+		}
+		if res, err := probe.Do(req); err == nil {
+			_ = res.Body.Close()
+			if res.StatusCode < http.StatusInternalServerError {
+				return nil
+			}
+		}
+		select {
+		case <-ctx.Done():
+			return ctx.Err()
+		case <-time.After(200 * time.Millisecond):
+		}
+	}
+}
+
 // Error is an answer that is not a success.
 type Error struct {
 	Status  int `xml:"-"`

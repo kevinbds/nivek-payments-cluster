@@ -8,9 +8,11 @@ import (
 	"fmt"
 	"io"
 	"net/http"
+	"time"
 
 	"github.com/kevinbds/nivek-payments-cluster/internal/lake/iceberg"
 	"github.com/kevinbds/nivek-payments-cluster/internal/lake/parquet"
+	"github.com/kevinbds/nivek-payments-cluster/internal/platform"
 )
 
 // Query is a client of the query pod. docs/contracts.md describes its API.
@@ -22,6 +24,23 @@ type Query struct {
 // ErrAsleep means that no query pod answers. It sleeps while nobody looks at
 // the lake, so this is not a failure.
 var ErrAsleep = errors.New("the query pod is not running")
+
+var probe = platform.HTTPClient(5 * time.Second)
+
+// awake asks before there is work. The question leaves no trace, or a pod that
+// sleeps would look like one that fails, every few seconds.
+func (q *Query) awake(ctx context.Context) bool {
+	req, err := http.NewRequestWithContext(ctx, http.MethodGet, q.URL+"/readyz", nil)
+	if err != nil {
+		return false
+	}
+	res, err := probe.Do(req)
+	if err != nil {
+		return false
+	}
+	_ = res.Body.Close()
+	return res.StatusCode == http.StatusOK
+}
 
 // source is how a statement sees a table: as it is at a snapshot, or as some of
 // its files. Columns are there with their types even if the table lacks them.
