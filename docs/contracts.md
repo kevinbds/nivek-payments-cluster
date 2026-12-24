@@ -25,6 +25,7 @@ Everything two parts of the system must agree on. Change this file and the code 
 | `antifraud` | Python (Pyodide) | | 8080 | nats-py over the pod network |
 | `processor` | `payments-cluster.wasm` | `processor` | 8080 | payment state machine |
 | `ledger` | `payments-cluster.wasm` | `ledger` | 8080 | double entry bookkeeping |
+| `loadgen` | `payments-cluster.wasm` | `loadgen` | 8080 | sends payments over HTTP like any client, stopped until asked |
 | `cdc` | `payments-cluster.wasm` | `cdc` | 8080 | change log to queue |
 | `object-store` | `payments-cluster.wasm` | `object-store` | 8080 | S3 subset, volume `/data` |
 | `lake-writer` | `lake-writer.wasm` | | 8080 | CDC and files to Iceberg |
@@ -122,6 +123,19 @@ for it and then fails with a clear message. The same is true for the whole clust
 Volumes also outlive releases. Payloads only gain optional fields, migrations only move forward, and a new release reads the volumes
 of the old one. `nats`, `postgres` and `object-store` refer to each other's data, so a reset clears all of them together.
 
+## Payments API (`payments-api:8080`)
+
+| Route | |
+|---|---|
+| `POST /v1/payments` | needs `Idempotency-Key`; answers 202 as soon as the payment and its event are committed, also with the queue down |
+| `GET /v1/payments`, `GET /v1/payments/{id}` | the second includes the history, with the trace of each step |
+| `POST /v1/payments:import`, `GET /v1/imports/{id}`, `GET /v1/imports/{id}/errors` | CSV of any size, read as a stream; the same key resumes it |
+| `GET /v1/accounts`, `GET /v1/invariants` | balances, and whether the money adds up |
+| `GET /v1/dead-letters`, `POST /v1/dead-letters/{seq}/replay` | 404 when it is gone, 422 when it cannot be replayed |
+
+`loadgen:8080` has `GET` and `PUT /v1/load`. The switches that turn a protection off (`LEDGER_STRATEGY`, `LAB_DISABLE_IDEMPOTENCY`,
+`LAB_DISABLE_DEDUP`, `LAB_DISABLE_OUTBOX`, `LAB_SHUFFLE_LOCKS`) are explained in [concurrency.md](concurrency.md).
+
 ## Control plane API (`control-plane:8080`)
 
 | Route | |
@@ -155,6 +169,8 @@ Streams are declared in `internal/natsx`:
 | `OUTCOMES` | `payments.declined`, `payments.settled`, `payments.failed` | the space ends | drops the oldest |
 | `CDC` | `cdc.>` | the lake writer purges what it committed, except the last message | refuses, the change log waits |
 | `DLQ` | `dlq.>` | replayed or deleted | refuses, the message stays where it was |
+
+`outbox.wake` is in no stream: it tells the relay that there is something to send, and losing it only costs the time until the next poll.
 
 The first three are work queues: one durable consumer per subject. A new reader of the same subject needs a stream of its own.
 
@@ -207,7 +223,9 @@ that needs the id reads `X-Dead-Id` first.
 Schemas are owned by one service, but share one database. Migrations are in `db/migrations/NNNN_name.sql`, applied in order by
 the `migrate` service command under an advisory lock, one transaction per file.
 
-- `payments`: `payments`, `outbox`, `idempotency_keys` (owner: payments).
+- `public.schema_migrations` (owner: migrate).
+- `payments`: `payments`, `transitions` (each change of status, with its trace), `outbox`, `idempotency_keys`, `imports`, `import_errors`
+  (owner: payments).
 - `ledger`: `accounts`, `transfers`, `entries`, `outbox` (owner: ledger).
 - `cdc`: `change_log`, `offsets` (owner: cdc). Triggers record changes in the same transaction. Logical decoding is not used
   because reading a slot kills the session in PGlite 0.6.3; the reader advances only past the oldest running transaction, so changes may
