@@ -1,0 +1,7 @@
+/dist/
+/build/
+node_modules/
+*.wasm
+*.log
+__pycache__/
+.venv/
