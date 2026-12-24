@@ -4,6 +4,9 @@ package service
 
 import (
 	"context"
+	"errors"
+	"fmt"
+	"log/slog"
 	"maps"
 	"net/http"
 	"slices"
@@ -32,36 +35,68 @@ func Lookup(name string) (Run, bool) { r, ok := registry[name]; return r, ok }
 // Names lists the services in alphabetical order.
 func Names() []string { return slices.Sorted(maps.Keys(registry)) }
 
+// HTTPClient is platform.HTTPClient with a span per request and the trace in
+// its headers.
+func HTTPClient(timeout time.Duration) *http.Client {
+	return &http.Client{Timeout: timeout, Transport: otelhttp.NewTransport(platform.Transport())}
+}
+
 // ServeHTTP serves h on the port until ctx ends, adding /healthz (alive) and
 // /readyz (ready returns nil). A nil h serves only the probes.
+//
+// SHUTDOWN_DELAY (default 0s) keeps serving that long after ctx ended, with
+// /readyz failing. On Kubernetes new requests still arrive for a moment.
 func ServeHTTP(ctx context.Context, port int, h http.Handler, ready func(context.Context) error) error {
+	delay, err := time.ParseDuration(platform.Env("SHUTDOWN_DELAY", "0s"))
+	if err != nil {
+		return fmt.Errorf("SHUTDOWN_DELAY: %w", err)
+	}
 	ln, err := platform.Listen(port)
 	if err != nil {
 		return err
 	}
-	mux := http.NewServeMux()
-	mux.HandleFunc("GET /healthz", func(w http.ResponseWriter, _ *http.Request) { _, _ = w.Write([]byte("ok")) })
-	mux.HandleFunc("GET /readyz", func(w http.ResponseWriter, r *http.Request) {
-		if ready != nil {
-			if err := ready(r.Context()); err != nil {
+	if h == nil {
+		h = http.NotFoundHandler()
+	}
+	// The route names the span: a path would make one name per payment.
+	app := otelhttp.NewHandler(otelhttp.RouteMiddleware(h), "http", otelhttp.WithRouteTracking())
+	// Not a ServeMux, which redirects paths with "//" or "..".
+	root := http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		switch r.URL.Path {
+		case "/healthz":
+			_, _ = w.Write([]byte("ok"))
+		case "/readyz":
+			err := ctx.Err()
+			if err == nil && ready != nil {
+				err = ready(r.Context())
+			}
+			if err != nil {
 				http.Error(w, err.Error(), http.StatusServiceUnavailable)
 				return
 			}
+			_, _ = w.Write([]byte("ok"))
+		default:
+			app.ServeHTTP(w, r)
 		}
-		_, _ = w.Write([]byte("ok"))
 	})
-	if h != nil {
-		mux.Handle("/", otelhttp.NewHandler(h, "http", otelhttp.WithSpanNameFormatter(func(_ string, r *http.Request) string { return r.Method + " " + r.URL.Path })))
-	}
-	srv := &http.Server{Handler: mux, ReadHeaderTimeout: 5 * time.Second}
+	srv := &http.Server{Handler: root, ReadHeaderTimeout: 5 * time.Second}
 	stopped := make(chan error, 1)
 	go func() { stopped <- srv.Serve(ln) }()
 	select {
 	case err := <-stopped:
 		return err
 	case <-ctx.Done():
-		end, cancel := context.WithTimeout(context.Background(), 2*time.Second)
-		defer cancel()
-		return srv.Shutdown(end)
 	}
+	time.Sleep(delay)
+	end, cancel := context.WithTimeout(context.Background(), 2*time.Second)
+	defer cancel()
+	if err := srv.Shutdown(end); err != nil {
+		// Close cancels the requests that are left, which gives back what they
+		// hold, such as connections of a pool.
+		slog.Warn("requests cut by the shutdown", "err", err)
+		if err := srv.Close(); err != nil && !errors.Is(err, http.ErrServerClosed) {
+			return err
+		}
+	}
+	return nil
 }

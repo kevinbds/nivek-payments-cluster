@@ -3,6 +3,7 @@
 package main
 
 import (
+	"context"
 	"io"
 	"log/slog"
 	"net"
@@ -32,7 +33,7 @@ func run() error {
 		return err
 	}
 	s, err := server.NewServer(&server.Options{ServerName: platform.PodName(), DontListen: true, NoSigs: true, JetStream: true,
-		StoreDir: platform.Env("NATS_STORE_DIR", "/data"), JetStreamMaxMemory: maxMem << 20, JetStreamMaxStore: maxStore << 20})
+		StoreDir: platform.Env("NATS_STORE_DIR", "/data"), SyncInterval: 5 * time.Second, JetStreamMaxMemory: maxMem << 20, JetStreamMaxStore: maxStore << 20})
 	if err != nil {
 		return err
 	}
@@ -52,14 +53,24 @@ func run() error {
 	mux.HandleFunc("/subsz", s.HandleSubsz)
 	mux.HandleFunc("/jsz", s.HandleJsz)
 	mux.HandleFunc("/healthz", s.HandleHealthz)
+	mux.HandleFunc("/readyz", s.HandleHealthz)
 	monitor, err := platform.Listen(platform.PortHTTP)
 	if err != nil {
 		return err
 	}
 	go func() { _ = http.Serve(monitor, mux) }()
+	ctx, stop := platform.StopContext(context.Background())
+	defer stop()
+	context.AfterFunc(ctx, func() { _ = clients.Close() })
 	slog.Info("broker ready", "version", server.VERSION)
 	for {
 		c, err := clients.Accept()
+		if ctx.Err() != nil {
+			// Writes the state of the streams to the volume.
+			s.Shutdown()
+			s.WaitForShutdown()
+			return nil
+		}
 		if err != nil {
 			return err
 		}

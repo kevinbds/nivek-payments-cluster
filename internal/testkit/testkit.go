@@ -13,7 +13,6 @@ import (
 	"path/filepath"
 	"slices"
 	"strconv"
-	"strings"
 	"syscall"
 	"testing"
 	"time"
@@ -30,10 +29,10 @@ func NATS(t testing.TB) *server.Server {
 		t.Fatal(err)
 	}
 	s.Start()
+	t.Cleanup(func() { s.Shutdown(); s.WaitForShutdown() })
 	if !s.ReadyForConnections(10 * time.Second) {
 		t.Fatal("nats did not start")
 	}
-	t.Cleanup(func() { s.Shutdown(); s.WaitForShutdown() })
 	t.Setenv("NATS_URL", s.ClientURL())
 	t.Setenv("OTEL_SDK_DISABLED", "true")
 	return s
@@ -81,14 +80,19 @@ func Postgres(t testing.TB) string {
 	}
 	port := l.Addr().(*net.TCPAddr).Port
 	_ = l.Close()
-	srv := exec.Command(filepath.Join(bin, "postgres"), "-D", data, "-p", strconv.Itoa(port), "-h", "127.0.0.1", "-k", dir, "-F", "-c", "full_page_writes=off")
+	// The shell stops the server and cleans up when its input ends, which also
+	// happens when the test binary dies without running its cleanups.
+	srv := exec.Command("sh", "-c", `"$@" >"$0/log" 2>&1 & read -r _; kill -INT $!; wait $!; rm -rf "$0"`, dir,
+		filepath.Join(bin, "postgres"), "-D", data, "-p", strconv.Itoa(port), "-h", "127.0.0.1", "-k", dir, "-F", "-c", "full_page_writes=off")
 	srv.SysProcAttr, srv.Dir = attr, dir
-	var log strings.Builder
-	srv.Stdout, srv.Stderr = &log, &log
+	alive, err := srv.StdinPipe()
+	if err != nil {
+		t.Fatal(err)
+	}
 	if err := srv.Start(); err != nil {
 		t.Fatal(err)
 	}
-	t.Cleanup(func() { _ = srv.Process.Signal(syscall.SIGINT); _ = srv.Wait() })
+	t.Cleanup(func() { _ = alive.Close(); _ = srv.Wait() })
 	url := fmt.Sprintf("postgres://postgres@127.0.0.1:%d/postgres?sslmode=disable", port)
 	for end := time.Now().Add(15 * time.Second); ; time.Sleep(50 * time.Millisecond) {
 		c, err := pgx.Connect(context.Background(), url)
@@ -97,7 +101,8 @@ func Postgres(t testing.TB) string {
 			break
 		}
 		if time.Now().After(end) {
-			t.Fatalf("postgres did not start: %v", err)
+			log, _ := os.ReadFile(filepath.Join(dir, "log"))
+			t.Fatalf("postgres did not start: %v\n%s", err, log)
 		}
 	}
 	t.Setenv("DATABASE_URL", url)

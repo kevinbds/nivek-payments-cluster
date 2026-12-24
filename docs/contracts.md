@@ -16,9 +16,10 @@ Everything two parts of the system must agree on. Change this file and the code 
 | Pod | Image | Command | Port | Notes |
 |---|---|---|---|---|
 | `nats` | `broker.wasm` | | 4222, 8080 | official NATS server, JetStream, volume `/data` |
-| `postgres` | JS (PGlite) | | 5432 | one session behind a pooler in transaction mode |
+| `postgres` | JS (PGlite) | | 5432, 8080 | one session behind a pooler in transaction mode, volume `/data` |
 | `control-plane` | `payments-cluster.wasm` | `control-plane` | 8080 | started by the kernel, starts everything else |
 | `telemetry` | `telemetry.wasm` | | 4318, 8080 | OTLP in, PromQL and trace queries out |
+| `migrate` | `payments-cluster.wasm` | `migrate` | 8080 | one replica; ready after the last migration, then idle |
 | `payments-api` | `payments-cluster.wasm` | `payments-api` | 8080 | HTTP entry |
 | `outbox-relay` | `payments-cluster.wasm` | `outbox-relay` | 8080 | outbox to queue |
 | `antifraud` | Python (Pyodide) | | 8080 | nats-py over the pod network |
@@ -30,10 +31,19 @@ Everything two parts of the system must agree on. Change this file and the code 
 | `query` | JS (DuckDB) | | 8080 | SQL over the lake |
 
 Every Go service is `service.Register("<name>", run)` in its own package under `internal/`, blank-imported by
-`cmd/payments-cluster/services.go` (one import line per service). Every pod serves `/healthz` and `/readyz` on 8080.
+`cmd/payments-cluster/services.go` (one import line per service). Every pod serves `/healthz` and `/readyz` on 8080. The stock
+images of a real Kubernetes do not all have them, so manifests probe `/healthz` for `nats` and the TCP port for `postgres`.
+
+A service that uses the database is not ready, and does not consume, until the schema is at least the one it was built with
+(`migrate.Wait`). At least, not equal: an old pod keeps working during a rollout.
+
+**Stopping.** The control plane takes the pod out of the endpoints, then asks it to stop: SIGTERM on Linux, `globalThis.onpodstop`
+in the browser, both through `platform.StopContext`. From then on `/readyz` fails, consumers take no new message, and handlers and
+requests in progress finish under their own deadline. Then telemetry is flushed and the process exits with 0. After the grace
+period the pod is killed. Nothing may depend on this: a pod can always die without notice.
 
 Configuration comes from environment variables: `POD_NAME`, `NATS_URL`, `DATABASE_URL`, `OTLP_ENDPOINT`, `OTEL_SDK_DISABLED`,
-`SERVICE_VERSION`, plus what each service documents at the top of its package.
+`SERVICE_VERSION`, `SHUTDOWN_DELAY`, plus what each service documents at the top of its package.
 
 ## Browser runtime (`runtime/`)
 
@@ -51,15 +61,20 @@ interface PodConn {
   bind(ondata: (b: Uint8Array) => void, oncredit: (n: number) => void, onclose: (reset: boolean) => void): void;
   send(b: Uint8Array): void;      // takes ownership, transfers the buffer
   credit(n: number): void;        // the receiver consumed n bytes
+  closeWrite(): void;             // half close: no more data from this side, reading continues
   close(): void;                  // after this no callback fires
 }
 ```
 
 - Data that arrives before `bind` is queued by the shim.
-- Each end keeps at most 1 MiB in flight (`window` in `internal/platform/net_js.go`). JS pods follow the same rule.
+- Each end keeps at most 1 MiB in flight (`window` in `internal/platform/net_js.go`). JS pods follow the same rule. A reader gives
+  back all the credit in the end, but may do it in larger steps than it received. `send` never takes an empty array.
+- `onclose(false)` is the end of the stream: the peer called `closeWrite` or `close` and all its data was delivered.
+- `onclose(true)` is a reset: the peer died, closed without reading everything, or was already closed when this side sent more. It
+  comes after the data that had arrived, and nothing comes after it. Writes then fail; they never wait for a peer that is gone.
 - `dial("<pod-name>.pod", port)` reaches one pod even when it is not ready. Any other name is a service: round robin over its endpoints.
+  `dial` always settles, also when the target pod is busy or dies during the handshake.
 - After the handshake bytes go straight from pod to pod through a `MessageChannel`. The kernel does not see them.
-- When a pod dies, the kernel resets every connection it had: the peer gets `onclose(true)`.
 
 ### Images
 
@@ -73,9 +88,10 @@ over `PodConn` are in `runtime/src/http.ts`).
 ```ts
 interface PodHost {
   create(spec: string): Promise<void>;       // JSON PodSpec
+  stop(pod: string, graceMs: number): void;  // like SIGTERM, then kill after the grace period
   kill(pod: string): void;                   // immediate, like SIGKILL
   endpoints(service: string, pods: string): void;   // JSON string[]: ready pods of the service
-  watch(cb: (event: string) => void): void;  // JSON PodEvent
+  watch(cb: (event: string) => void): void;  // JSON PodEvent; starts with one 'started' per running pod
 }
 type PodSpec = { name: string; image: string; args: string[]; env: Record<string, string>;
                  memoryMiB: number; volume?: { name: string; path: string }; labels: Record<string, string> };
@@ -84,21 +100,27 @@ type PodEvent = { pod: string; type: 'started' | 'exited' | 'log' | 'usage'; at:
                   stream?: 'stdout' | 'stderr'; line?: string; memoryBytes?: number };
 ```
 
-`memoryMiB` is enforced by the engine: the kernel rewrites the maximum of the wasm memory section before compiling
-(one compiled module per image and limit, shared by all pods).
+`memoryMiB` is enforced by the engine. The kernel turns the memory of a Go image into an import, compiles each image once, and
+gives every pod a memory with its own maximum. In JavaScript images the limit applies to each wasm memory, not to the JavaScript
+heap, which no page can limit. PGlite answers with an SQL error when its memory ends, so `OOMKilled` may never appear there.
 
 ### Page client
 
 ```ts
 class Cluster extends EventTarget {
-  static start(opts: { baseUrl: string; manifests: string }): Promise<Cluster>;
+  static start(opts: { baseUrl: string; manifests: string;        // baseUrl on the origin of the page; empty manifests keep the saved state
+                       controlPlane?: Partial<PodSpec>; onpod?: (e: PodEvent) => void }): Promise<Cluster>;
   fetch(service: string, path: string, init?: RequestInit): Promise<Response>;  // real HTTP/1.1 over the pod network
   kill(pod: string): Promise<void>;
   stop(): Promise<void>;
 }
 ```
 
-Volumes are directories in OPFS, one per claim, and survive pod restarts and page reloads.
+Volumes live in OPFS, one directory per claim, and survive pod restarts and page reloads. A volume has one writer: a second pod waits
+for it and then fails with a clear message. The same is true for the whole cluster, which runs in one tab at a time.
+
+Volumes also outlive releases. Payloads only gain optional fields, migrations only move forward, and a new release reads the volumes
+of the old one. `nats`, `postgres` and `object-store` refer to each other's data, so a reset clears all of them together.
 
 ## Control plane API (`control-plane:8080`)
 
@@ -112,11 +134,29 @@ Volumes are directories in OPFS, one per claim, and survive pod restarts and pag
 
 Manifests are a subset of Kubernetes: `apps/v1 Deployment`, `v1 Service`, `v1 ConfigMap`, `v1 PersistentVolumeClaim`,
 `autoscaling/v2 HorizontalPodAutoscaler` with one external metric (`nats_consumer_pending`). An unsupported field is an error, never ignored.
-The same files must apply to a real k3s, so browser-only choices go in annotations `cluster.browser/*`.
+The same files must apply to a real k3s, so browser-only choices go in annotations `cluster.browser/*`. The image name is the same on
+both sides; on Linux it is a container with the same code. Images in Python and JavaScript keep their logic apart from the transport,
+because there they use ordinary sockets.
+
+- A Deployment with a volume has one replica, the strategy `Recreate` and no autoscaler. Anything else is refused.
+- `nats_consumer_pending` is what is waiting plus what was delivered and not acked (`num_pending + num_ack_pending`). Without the
+  second part the autoscaler would scale down in the middle of a failure, when messages are between attempts.
 
 ## Queue
 
-Envelope: the payload is JSON; the id is in `Nats-Msg-Id`; the trace is in `traceparent`. Streams are declared in `internal/natsx`.
+Envelope: the payload is JSON; the id is in `Nats-Msg-Id`; the trace is in `traceparent`. Header names are case-sensitive.
+Streams are declared in `internal/natsx`:
+
+| Stream | Subjects | Kept until | When full |
+|---|---|---|---|
+| `PAYMENTS` | `payments.requested`, `payments.approved` | acked | refuses, the outbox waits |
+| `SCORES` | `payments.scored` | acked | refuses, antifraud waits |
+| `LEDGER` | `ledger.>` | acked | refuses, the outbox waits |
+| `OUTCOMES` | `payments.declined`, `payments.settled`, `payments.failed` | the space ends | drops the oldest |
+| `CDC` | `cdc.>` | the lake writer purges what it committed | refuses, the change log waits |
+| `DLQ` | `dlq.>` | replayed or deleted | refuses, the message stays where it was |
+
+The first three are work queues: one durable consumer per subject. A new reader of the same subject needs a stream of its own.
 
 | Subject | Producer | Consumer (durable name) | Payload |
 |---|---|---|---|
@@ -126,7 +166,7 @@ Envelope: the payload is JSON; the id is in `Nats-Msg-Id`; the trace is in `trac
 | `ledger.posted`, `ledger.rejected` | outbox-relay | processor (`processor-ledger`) | `LedgerResult` |
 | `payments.settled`, `payments.failed` | outbox-relay | nobody yet | `PaymentDecided` |
 | `cdc.<schema>.<table>` | cdc | lake-writer (`lake-bronze`) | `Change` |
-| `dlq.<consumer>.<subject>` | natsx | replay API | original payload plus `X-Dead-*` headers |
+| `dlq.<consumer>.<subject>` | every consumer | replay API | original payload plus `X-Dead-*` headers |
 
 ```ts
 type PaymentRequested = { payment_id: string; merchant_id: string; customer_id: string; amount: number; currency: string;
@@ -138,17 +178,41 @@ type Change = { op: 'c' | 'u' | 'd' | 'r'; before: object | null; after: object 
                 source: { schema: string; table: string; txid: string; lsn: number /* change_log.pos */ }; ts_ms: number };
 ```
 
-Message ids: `<event id from outbox>`; for `payments.scored` it is `scored:<payment_id>`; for CDC it is `cdc:<pos>`.
+Message ids: `<event id from outbox>`; for `payments.scored` it is `scored:<payment_id>`; for CDC it is `cdc:<pos>`. The broker drops a
+repeated id for two minutes and may forget it when it restarts. That saves work, it does not guarantee anything: consumers are idempotent
+by what is in the payload.
+
+### Consumers
+
+`natsx.Consume` does all of this. A consumer in another language does the same:
+
+- Durable, explicit ack, no delivery limit in the broker, `AckWait` 10 s. Ask for one message at a time per handler, because `AckWait`
+  runs from the delivery. The handler gets nine tenths of it.
+- After an error, NAK with a delay of 100 ms that doubles up to 10 s. After 20 deliveries (about two minutes), or at once for an error that
+  no retry can fix, the message is dead. A message that arrives for the 21st time killed every pod that tried it: bury it without running it.
+- When everything fails, take messages more slowly. The backlog is safer in the stream than spending its attempts.
+- A retry changes the order.
+
+To bury: publish the payload to `dlq.<consumer>.<subject>` with the id `<consumer>:<stream>:<stream sequence>`, wait for the confirmation, then
+TERM the original. Copy the headers except `Nats-*` and `X-Dead-*`, and add `X-Dead-Id` (the original id), `X-Dead-Subject`, `X-Dead-Consumer`,
+`X-Dead-Reason` (one line, at most 1 KiB) and `X-Dead-Attempts`. If the publish fails, NAK with 30 s.
+
+`natsx.Replay` publishes a dead letter on its subject with the id `replay:<dlq sequence>`, keeps `X-Dead-Id`, and deletes it from `DLQ`. A handler
+that needs the id reads `X-Dead-Id` first.
 
 ## Postgres
 
 Schemas are owned by one service, but share one database. Migrations are in `db/migrations/NNNN_name.sql`, applied in order by
-the `migrate` service command under an advisory lock.
+the `migrate` service command under an advisory lock, one transaction per file.
 
 - `payments`: `payments`, `outbox`, `idempotency_keys` (owner: payments).
 - `ledger`: `accounts`, `transfers`, `entries`, `outbox` (owner: ledger).
 - `cdc`: `change_log`, `offsets` (owner: cdc). Triggers record changes in the same transaction. Logical decoding is not used
-  because reading a slot kills the session in PGlite 0.6.3; the reader advances only past the oldest running transaction.
+  because reading a slot kills the session in PGlite 0.6.3; the reader advances only past the oldest running transaction, so changes may
+  arrive out of the order of `pos`.
+
+`pgxx.InTx` leaves the current trace in `cluster.traceparent`, local to the transaction. The triggers store it with each change and `cdc`
+publishes with it, which carries the trace from the request to the lake. A commit of the lake has links to the traces in its batch.
 
 The browser has a single Postgres session. Transactions must be short, never wait on the network inside one, and never rely on
 `LISTEN`, session settings, named prepared statements or temporary tables.
@@ -156,9 +220,15 @@ The browser has a single Postgres session. Transactions must be short, never wai
 ## Lake
 
 - Iceberg v2 tables in `s3://lake/<namespace>/<table>`, namespaces `bronze`, `silver`, `gold`, on the object store.
-- The writer stores the last stream sequence of each batch in the snapshot summary (`cluster.nats.sequence`) in the same commit,
-  so replays after a crash are skipped.
+- Changes arrive at least once and out of order. `source.lsn` (`change_log.pos`) identifies a change and orders the versions of a row: `bronze`
+  may hold a change twice, `silver` keeps one, and the current version of a row is the one with the highest `source.lsn`, never the last to arrive.
+- One writer. It reads `CDC` in order from the position stored in the tables, which each commit updates in the same snapshot
+  (`cluster.nats.sequence`), and purges the stream up to what every table has committed. The position only says where to read from; when the
+  stream was created again and is behind it, the writer starts from the first message.
+- The current metadata of a table is named by a pointer object, created with `If-None-Match: *` and replaced only with `If-Match`. Whoever loses
+  the race reads the table again. Readers use the same pointer.
 - Object store API: `PUT` (with `If-None-Match: *` and `If-Match`), `GET` with `Range`, `HEAD`, `DELETE`, `ListObjectsV2`. Path style.
+  There is no multipart upload: a file goes in one `PUT`, which limits its size.
 
 ## Telemetry
 

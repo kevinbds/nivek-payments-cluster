@@ -4,7 +4,9 @@ package pgxx
 import (
 	"context"
 	"errors"
+	"math/rand/v2"
 	"net"
+	"regexp"
 	"strings"
 	"time"
 
@@ -15,14 +17,17 @@ import (
 	"go.opentelemetry.io/otel"
 	"go.opentelemetry.io/otel/attribute"
 	"go.opentelemetry.io/otel/codes"
+	"go.opentelemetry.io/otel/propagation"
 	"go.opentelemetry.io/otel/trace"
 )
 
 const scope = "github.com/kevinbds/nivek-payments-cluster/internal/pgxx"
 
-// Open connects to DATABASE_URL. Statements are never prepared by name: in the
-// browser every connection shares one Postgres session behind a pooler in
-// transaction mode, the same constraint PgBouncer imposes.
+// Open connects to DATABASE_URL and waits for the server. Statements are never
+// prepared by name: in the browser every connection shares one Postgres
+// session behind a pooler in transaction mode, the same constraint PgBouncer
+// imposes. In this mode a []byte goes as bytea, so pass JSON as a string or as
+// json.RawMessage.
 func Open(ctx context.Context, service string) (*pgxpool.Pool, error) {
 	cfg, err := pgxpool.ParseConfig(platform.Env("DATABASE_URL", "postgres://postgres@postgres:5432/postgres?sslmode=disable"))
 	if err != nil {
@@ -38,52 +43,106 @@ func Open(ctx context.Context, service string) (*pgxpool.Pool, error) {
 	if err != nil {
 		return nil, err
 	}
-	for wait := 50 * time.Millisecond; ; wait = min(wait*2, 2*time.Second) {
-		if err = pool.Ping(ctx); err == nil {
-			return pool, nil
-		}
-		select {
-		case <-ctx.Done():
-			pool.Close()
-			return nil, errors.Join(ctx.Err(), err)
-		case <-time.After(wait):
-		}
+	if err := platform.WaitFor(ctx, "postgres", refused, func() error { return pool.Ping(ctx) }); err != nil {
+		pool.Close()
+		return nil, err
 	}
+	return pool, nil
+}
+
+// refused tells a wrong password, user or database from a server that is
+// starting, stopping or out of connections.
+func refused(err error) bool {
+	pg, ok := errors.AsType[*pgconn.PgError](err)
+	return ok && (strings.HasPrefix(pg.Code, "28") || strings.HasPrefix(pg.Code, "3D"))
 }
 
 // InTx runs f in a transaction and retries when Postgres asks for it
 // (serialization failure or deadlock). f must not have effects outside tx.
-func InTx(ctx context.Context, pool *pgxpool.Pool, opts pgx.TxOptions, f func(pgx.Tx) error) error {
+//
+// The transaction knows the current trace, so the triggers of cdc can store it
+// with each change and the trace goes on into the lake.
+func InTx(ctx context.Context, pool *pgxpool.Pool, opts pgx.TxOptions, f func(pgx.Tx) error) (err error) {
+	if trace.SpanContextFromContext(ctx).IsValid() {
+		var span trace.Span
+		ctx, span = otel.Tracer(scope).Start(ctx, "transaction")
+		defer func() {
+			if err != nil {
+				span.RecordError(err)
+				span.SetStatus(codes.Error, err.Error())
+			}
+			span.End()
+		}()
+		opts.BeginQuery = begin(ctx, opts)
+	}
 	for attempt := 1; ; attempt++ {
 		err := pgx.BeginTxFunc(ctx, pool, opts, f)
-		var pg *pgconn.PgError
-		if err == nil || attempt == 5 || !errors.As(err, &pg) || (pg.Code != "40001" && pg.Code != "40P01") {
+		pg, ok := errors.AsType[*pgconn.PgError](err)
+		if err == nil || attempt == 10 || !ok || (pg.Code != "40001" && pg.Code != "40P01") {
 			return err
 		}
+		// Random, or the same transactions meet again.
+		wait := min(time.Duration(attempt*attempt)*5*time.Millisecond, 250*time.Millisecond)
 		select {
 		case <-ctx.Done():
 			return err
-		case <-time.After(time.Duration(attempt*attempt) * 5 * time.Millisecond):
+		case <-time.After(wait/2 + rand.N(wait)):
 		}
 	}
 }
 
-type queryTracer struct{ trace.Tracer }
-
-func (t queryTracer) TraceQueryStart(ctx context.Context, _ *pgx.Conn, d pgx.TraceQueryStartData) context.Context {
-	sql := strings.TrimSpace(d.SQL)
-	op, _, _ := strings.Cut(sql, " ")
-	ctx, _ = t.Start(ctx, "postgres "+strings.ToLower(strings.TrimRight(op, ";")), trace.WithSpanKind(trace.SpanKindClient),
-		trace.WithAttributes(attribute.String("db.system.name", "postgresql"), attribute.String("db.query.text", sql)))
-	return ctx
+// begin saves a round trip: it goes with the statement that opens the
+// transaction. Nothing in it comes from outside.
+func begin(ctx context.Context, opts pgx.TxOptions) string {
+	trace := propagation.MapCarrier{}
+	propagation.TraceContext{}.Inject(ctx, trace)
+	sql := "begin"
+	if opts.BeginQuery != "" {
+		sql = opts.BeginQuery
+	}
+	if opts.IsoLevel != "" {
+		sql += " isolation level " + string(opts.IsoLevel)
+	}
+	if opts.AccessMode != "" {
+		sql += " " + string(opts.AccessMode)
+	}
+	if opts.DeferrableMode != "" {
+		sql += " " + string(opts.DeferrableMode)
+	}
+	return sql + "; set local cluster.traceparent = '" + trace.Get("traceparent") + "'"
 }
 
+type queryTracer struct{ trace.Tracer }
+
+var comments = regexp.MustCompile(`(?s)^(\s+|--[^\n]*(\n|$)|/\*.*?\*/)+`)
+
+func (t queryTracer) TraceQueryStart(ctx context.Context, _ *pgx.Conn, d pgx.TraceQueryStartData) context.Context {
+	// Whoever polls has no trace, and one per poll would bury the others.
+	if !trace.SpanContextFromContext(ctx).IsValid() {
+		return ctx
+	}
+	name := "postgres query"
+	if words := strings.Fields(comments.ReplaceAllString(d.SQL, "")); len(words) > 0 {
+		name = "postgres " + strings.ToLower(strings.TrimRight(words[0], ";("))
+	}
+	ctx, _ = t.Start(ctx, name, trace.WithSpanKind(trace.SpanKindClient),
+		trace.WithAttributes(attribute.String("db.system.name", "postgresql"), attribute.String("db.query.text", strings.TrimSpace(d.SQL))))
+	return context.WithValue(ctx, ownSpan{}, true)
+}
+
+type ownSpan struct{}
+
 func (t queryTracer) TraceQueryEnd(ctx context.Context, _ *pgx.Conn, d pgx.TraceQueryEndData) {
+	if ctx.Value(ownSpan{}) == nil {
+		return
+	}
 	span := trace.SpanFromContext(ctx)
 	if d.Err != nil && !errors.Is(d.Err, pgx.ErrNoRows) {
 		span.RecordError(d.Err)
 		span.SetStatus(codes.Error, d.Err.Error())
 	}
-	span.SetAttributes(attribute.Int64("db.response.returned_rows", d.CommandTag.RowsAffected()))
+	if d.CommandTag.Select() {
+		span.SetAttributes(attribute.Int64("db.response.returned_rows", d.CommandTag.RowsAffected()))
+	}
 	span.End()
 }

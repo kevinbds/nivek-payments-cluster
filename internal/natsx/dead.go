@@ -1,0 +1,97 @@
+package natsx
+
+import (
+	"context"
+	"errors"
+	"fmt"
+	"strconv"
+	"strings"
+
+	"github.com/nats-io/nats.go"
+	"github.com/nats-io/nats.go/jetstream"
+)
+
+// Headers of a dead letter.
+const (
+	HeaderDeadID       = "X-Dead-Id" // the id the message was published with
+	HeaderDeadSubject  = "X-Dead-Subject"
+	HeaderDeadConsumer = "X-Dead-Consumer"
+	HeaderDeadReason   = "X-Dead-Reason"
+	HeaderDeadAttempts = "X-Dead-Attempts"
+)
+
+// ErrNotReplayable is for a dead letter that does not say where it came from.
+var ErrNotReplayable = errors.New("the dead letter has no original subject")
+
+// messageID survives replays, which need an id of their own to get past the
+// deduplication of the broker.
+func messageID(h nats.Header) string {
+	if id := h.Get(HeaderDeadID); id != "" {
+		return id
+	}
+	return h.Get(jetstream.MsgIDHeader)
+}
+
+// bury copies a message to dlq.<consumer>.<subject>, with the reason.
+func (c *Client) bury(ctx context.Context, spec Consumer, m jetstream.Msg, meta *jetstream.MsgMetadata, cause error) error {
+	msg := &nats.Msg{Subject: "dlq." + spec.Name + "." + m.Subject(), Data: m.Data(), Header: original(m.Headers())}
+	// The sequence is unique, while the same message may die again after a replay.
+	msg.Header.Set(jetstream.MsgIDHeader, fmt.Sprintf("%s:%s:%d", spec.Name, meta.Stream, meta.Sequence.Stream))
+	msg.Header.Set(HeaderDeadID, messageID(m.Headers()))
+	msg.Header.Set(HeaderDeadSubject, m.Subject())
+	msg.Header.Set(HeaderDeadConsumer, spec.Name)
+	msg.Header.Set(HeaderDeadReason, short(cause.Error()))
+	msg.Header.Set(HeaderDeadAttempts, strconv.FormatUint(meta.NumDelivered, 10))
+	_, err := c.JS.PublishMsg(ctx, msg)
+	return err
+}
+
+// Replay publishes a dead letter on its original subject and removes it. When
+// the pod dies in between, a second call finishes the job without a second
+// message: the id depends only on the sequence. It returns
+// jetstream.ErrMsgNotFound when there is no such dead letter.
+func (c *Client) Replay(ctx context.Context, seq uint64) (subject, id string, err error) {
+	dlq, err := c.JS.Stream(ctx, "DLQ")
+	if err != nil {
+		return "", "", err
+	}
+	m, err := dlq.GetMsg(ctx, seq)
+	if err != nil {
+		return "", "", err
+	}
+	subject, id = m.Header.Get(HeaderDeadSubject), "replay:"+strconv.FormatUint(seq, 10)
+	if subject == "" {
+		return "", "", ErrNotReplayable
+	}
+	msg := &nats.Msg{Subject: subject, Data: m.Data, Header: original(m.Header)}
+	msg.Header.Set(jetstream.MsgIDHeader, id)
+	if dead := m.Header.Get(HeaderDeadID); dead != "" {
+		msg.Header.Set(HeaderDeadID, dead)
+	}
+	// The message keeps the trace it was born in.
+	if _, err := c.JS.PublishMsg(ctx, msg); err != nil {
+		return "", "", err
+	}
+	if err := dlq.DeleteMsg(ctx, seq); err != nil && !errors.Is(err, jetstream.ErrMsgNotFound) {
+		return "", "", err
+	}
+	return subject, id, nil
+}
+
+// original drops what belongs to one trip: Nats-* headers are orders to the
+// broker, and X-Dead-* describe an earlier death.
+func original(h nats.Header) nats.Header {
+	kept := nats.Header{}
+	for k, v := range h {
+		if !strings.HasPrefix(k, "Nats-") && !strings.HasPrefix(k, "X-Dead-") {
+			kept[k] = v
+		}
+	}
+	return kept
+}
+
+// short fits a reason in a header, which holds one line.
+func short(s string) string {
+	s = strings.Join(strings.Fields(s), " ")
+	return strings.ToValidUTF8(s[:min(len(s), 1024)], "")
+}

@@ -5,6 +5,8 @@ package natsx_test
 import (
 	"context"
 	"errors"
+	"fmt"
+	"slices"
 	"sync"
 	"sync/atomic"
 	"testing"
@@ -13,6 +15,11 @@ import (
 	"github.com/kevinbds/nivek-payments-cluster/internal/natsx"
 	"github.com/kevinbds/nivek-payments-cluster/internal/pgxx"
 	"github.com/kevinbds/nivek-payments-cluster/internal/testkit"
+	"github.com/nats-io/nats.go"
+	"github.com/nats-io/nats.go/jetstream"
+	"go.opentelemetry.io/otel"
+	"go.opentelemetry.io/otel/propagation"
+	"go.opentelemetry.io/otel/trace"
 )
 
 func connect(t *testing.T) (context.Context, *natsx.Client) {
@@ -91,6 +98,260 @@ func TestRetryThenDeadLetter(t *testing.T) {
 	eventually(t, "two dead letters", func() bool { mu.Lock(); defer mu.Unlock(); return len(dead) == 2 })
 	if flaky.Load() != 2 || poison.Load() != 3 || broken.Load() != 1 {
 		t.Fatalf("attempts: flaky=%d poison=%d broken=%d", flaky.Load(), poison.Load(), broken.Load())
+	}
+}
+
+// consume runs h until the test ends or stop is called. It fails the test when
+// the consumer ends with an error.
+func consume(t *testing.T, c *natsx.Client, spec natsx.Consumer, h natsx.Handler) (stop func()) {
+	t.Helper()
+	ctx, cancel := context.WithCancel(t.Context())
+	done := make(chan error, 1)
+	go func() { done <- c.Consume(ctx, spec, h) }()
+	stop = sync.OnceFunc(func() {
+		cancel()
+		if err := <-done; err != nil {
+			t.Error(err)
+		}
+	})
+	t.Cleanup(stop)
+	return stop
+}
+
+func stored(t *testing.T, c *natsx.Client, stream string) uint64 {
+	t.Helper()
+	s, err := c.JS.Stream(t.Context(), stream)
+	if err != nil {
+		t.Fatal(err)
+	}
+	return s.CachedInfo().State.Msgs
+}
+
+var requests = natsx.Consumer{Stream: "PAYMENTS", Name: "t", Subjects: []string{"payments.requested"}, Concurrency: 4}
+
+func TestAckFreesTheSpace(t *testing.T) {
+	testkit.NATS(t)
+	ctx, c := connect(t)
+	var n atomic.Int32
+	consume(t, c, requests, func(context.Context, natsx.Message) error { n.Add(1); return nil })
+	for i := range 200 {
+		if err := c.Publish(ctx, "payments.requested", fmt.Sprint(i), []byte("{}")); err != nil {
+			t.Fatal(err)
+		}
+	}
+	eventually(t, "an empty stream", func() bool { return n.Load() == 200 && stored(t, c, "PAYMENTS") == 0 })
+}
+
+// A dependency that is away for three seconds must not kill any message.
+func TestOutage(t *testing.T) {
+	testkit.NATS(t)
+	ctx, c := connect(t)
+	for i := range 50 {
+		if err := c.Publish(ctx, "payments.requested", fmt.Sprint(i), []byte("{}")); err != nil {
+			t.Fatal(err)
+		}
+	}
+	back := time.Now().Add(3 * time.Second)
+	var n atomic.Int32
+	consume(t, c, requests, func(context.Context, natsx.Message) error {
+		if time.Now().Before(back) {
+			return errors.New("connection refused")
+		}
+		n.Add(1)
+		return nil
+	})
+	eventually(t, "every message", func() bool { return n.Load() == 50 })
+	if dead := stored(t, c, "DLQ"); dead != 0 {
+		t.Fatalf("%d dead letters", dead)
+	}
+}
+
+func TestReplay(t *testing.T) {
+	testkit.NATS(t)
+	ctx, c := connect(t)
+	var fixed atomic.Bool
+	ids := make(chan string, 10)
+	consume(t, c, requests, func(_ context.Context, m natsx.Message) error {
+		ids <- m.ID
+		if !fixed.Load() {
+			return natsx.Permanent(errors.New("a reason\non two lines"))
+		}
+		return nil
+	})
+	if err := c.Publish(ctx, "payments.requested", "evt-1", []byte("{}")); err != nil {
+		t.Fatal(err)
+	}
+	// It dies again after the first replay, and must be kept again.
+	for seq := range uint64(2) {
+		eventually(t, "a dead letter", func() bool { return stored(t, c, "DLQ") == 1 })
+		fixed.Store(seq == 1)
+		if _, _, err := c.Replay(ctx, seq+1); err != nil {
+			t.Fatal(err)
+		}
+	}
+	for range 3 {
+		if id := <-ids; id != "evt-1" {
+			t.Fatalf("the handler got id %q", id)
+		}
+	}
+	eventually(t, "nothing left", func() bool { return stored(t, c, "DLQ") == 0 && stored(t, c, "PAYMENTS") == 0 })
+	if _, _, err := c.Replay(ctx, 2); !errors.Is(err, jetstream.ErrMsgNotFound) {
+		t.Fatal(err)
+	}
+}
+
+// Python and JavaScript read the header by its exact name.
+func TestTraceCrossesTheQueue(t *testing.T) {
+	testkit.NATS(t)
+	otel.SetTextMapPropagator(propagation.TraceContext{})
+	ctx, c := connect(t)
+	from := trace.NewSpanContext(trace.SpanContextConfig{TraceID: trace.TraceID{1}, SpanID: trace.SpanID{2}, TraceFlags: trace.FlagsSampled})
+	if err := c.Publish(trace.ContextWithSpanContext(ctx, from), "payments.requested", "1", []byte("{}")); err != nil {
+		t.Fatal(err)
+	}
+	s, err := c.JS.Stream(ctx, "PAYMENTS")
+	if err != nil {
+		t.Fatal(err)
+	}
+	m, err := s.GetMsg(ctx, 1)
+	if err != nil || len(m.Header["traceparent"]) != 1 {
+		t.Fatal(m, err)
+	}
+	got := make(chan trace.TraceID, 1)
+	consume(t, c, requests, func(ctx context.Context, _ natsx.Message) error {
+		got <- trace.SpanContextFromContext(ctx).TraceID()
+		return nil
+	})
+	if id := <-got; id != from.TraceID() {
+		t.Fatal(id)
+	}
+}
+
+// Five pods took the message and died. The sixth buries it without running it.
+func TestMessageThatKillsPods(t *testing.T) {
+	testkit.NATS(t)
+	ctx, c := connect(t)
+	if err := c.Publish(ctx, "payments.requested", "1", []byte("{}")); err != nil {
+		t.Fatal(err)
+	}
+	cons, err := c.JS.CreateConsumer(ctx, "PAYMENTS", jetstream.ConsumerConfig{Durable: "t", FilterSubjects: requests.Subjects, AckPolicy: jetstream.AckExplicitPolicy, AckWait: 50 * time.Millisecond, MaxDeliver: -1})
+	if err != nil {
+		t.Fatal(err)
+	}
+	for range 5 {
+		if _, err := cons.Next(); err != nil {
+			t.Fatal(err)
+		}
+	}
+	spec := requests
+	spec.MaxDeliver, spec.AckWait = 5, 50*time.Millisecond
+	consume(t, c, spec, func(context.Context, natsx.Message) error { t.Error("it ran"); return nil })
+	eventually(t, "a dead letter", func() bool { return stored(t, c, "DLQ") == 1 })
+}
+
+func TestPanicIsAFailure(t *testing.T) {
+	testkit.NATS(t)
+	ctx, c := connect(t)
+	var n atomic.Int32
+	consume(t, c, requests, func(context.Context, natsx.Message) error {
+		if n.Add(1) == 1 {
+			panic("bug")
+		}
+		return nil
+	})
+	if err := c.Publish(ctx, "payments.requested", "1", []byte("{}")); err != nil {
+		t.Fatal(err)
+	}
+	eventually(t, "a second try", func() bool { return n.Load() == 2 })
+}
+
+// A pod that is stopping finishes the message, sends the ack and starts no other.
+func TestStop(t *testing.T) {
+	testkit.NATS(t)
+	ctx, c := connect(t)
+	started := make(chan struct{}, 10)
+	var done atomic.Int32
+	spec := requests
+	spec.Concurrency = 1
+	stop := consume(t, c, spec, func(ctx context.Context, _ natsx.Message) error {
+		started <- struct{}{}
+		select {
+		case <-ctx.Done():
+			return ctx.Err()
+		case <-time.After(300 * time.Millisecond):
+			done.Add(1)
+			return nil
+		}
+	})
+	for i := range 3 {
+		if err := c.Publish(ctx, "payments.requested", fmt.Sprint(i), []byte("{}")); err != nil {
+			t.Fatal(err)
+		}
+	}
+	<-started
+	stop()
+	c.Close()
+	if done.Load() != 1 || len(started) != 0 {
+		t.Fatalf("done %d, started later %d", done.Load(), len(started))
+	}
+	_, other := connect(t)
+	if n := stored(t, other, "PAYMENTS"); n != 2 {
+		t.Fatalf("the stream holds %d messages, want 2", n)
+	}
+}
+
+func TestConsumerDeleted(t *testing.T) {
+	testkit.NATS(t)
+	ctx, c := connect(t)
+	ended := make(chan error, 1)
+	go func() {
+		ended <- c.Consume(ctx, requests, func(context.Context, natsx.Message) error { return nil })
+	}()
+	eventually(t, "the consumer", func() bool { return c.JS.DeleteConsumer(ctx, "PAYMENTS", "t") == nil })
+	if err := <-ended; err == nil || ctx.Err() != nil {
+		t.Fatal(err)
+	}
+}
+
+func TestOldPodKeepsNewConfig(t *testing.T) {
+	testkit.NATS(t)
+	ctx, c := connect(t)
+	cfg := natsx.Streams[0]
+	cfg.Subjects = append(slices.Clone(cfg.Subjects), "payments.refunded")
+	cfg.Metadata = map[string]string{"payments-cluster.version": "99"}
+	if _, err := c.JS.UpdateStream(ctx, cfg); err != nil {
+		t.Fatal(err)
+	}
+	ctx, c = connect(t)
+	if err := c.Publish(ctx, "payments.refunded", "1", nil); err != nil {
+		t.Fatal(err)
+	}
+}
+
+func TestRefusedConfigFailsAtOnce(t *testing.T) {
+	testkit.NATS(t)
+	ctx, c := connect(t)
+	consume(t, c, requests, func(context.Context, natsx.Message) error { return nil })
+	eventually(t, "the consumer", func() bool { _, err := c.JS.Consumer(ctx, "PAYMENTS", "t"); return err == nil })
+	// A work queue has one consumer per subject.
+	second := requests
+	second.Name = "second"
+	if err := c.Consume(ctx, second, nil); err == nil || ctx.Err() != nil {
+		t.Fatal(err)
+	}
+}
+
+func TestTooLargeToBury(t *testing.T) {
+	testkit.NATS(t)
+	ctx, c := connect(t)
+	if err := c.Publish(ctx, "payments.requested", "1", make([]byte, 1<<20)); !errors.Is(err, nats.ErrMaxPayload) {
+		t.Fatal(err)
+	}
+}
+
+func TestPermanentNil(t *testing.T) {
+	if natsx.Permanent(nil) != nil {
+		t.Fatal("no error became an error")
 	}
 }
 

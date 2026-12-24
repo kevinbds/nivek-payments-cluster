@@ -39,6 +39,7 @@ func PodName() string {
 }
 
 // HTTPClient talks to other services by name: http://payments-api:8080/...
+// It leaves no trace; service.HTTPClient does.
 func HTTPClient(timeout time.Duration) *http.Client {
 	return &http.Client{Timeout: timeout, Transport: Transport()}
 }
@@ -47,7 +48,12 @@ func HTTPClient(timeout time.Duration) *http.Client {
 // DialContext also keeps Go from using the page's fetch under js/wasm.
 func Transport() *http.Transport {
 	return &http.Transport{
-		DialContext:         func(ctx context.Context, _, addr string) (net.Conn, error) { return DialAddr(ctx, addr) },
+		DialContext: func(ctx context.Context, _, addr string) (net.Conn, error) {
+			// net/http detaches this context from the timeout of the request.
+			ctx, cancel := context.WithTimeout(ctx, 5*time.Second)
+			defer cancel()
+			return DialAddr(ctx, addr)
+		},
 		MaxIdleConnsPerHost: 4,
 		IdleConnTimeout:     30 * time.Second,
 	}
