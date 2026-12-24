@@ -132,9 +132,11 @@ func newer(metadata map[string]string) bool {
 }
 
 // refused tells an answer that will not change from a broker that is starting.
+// The lack of space may be momentary: while several pods create the same
+// stream, the broker reserves its space once for each.
 func refused(err error) bool {
 	var api *jetstream.APIError
-	return errors.As(err, &api) && api.Code != 503
+	return errors.As(err, &api) && api.Code != 503 && api.ErrorCode != 10047
 }
 
 // Close sends what is still in the buffer, acks included, and disconnects.

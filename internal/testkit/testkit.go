@@ -24,7 +24,8 @@ import (
 // NATS starts a broker with JetStream and points NATS_URL to it.
 func NATS(t testing.TB) *server.Server {
 	t.Helper()
-	s, err := server.NewServer(&server.Options{Host: "127.0.0.1", Port: server.RANDOM_PORT, NoSigs: true, NoLog: true, JetStream: true, StoreDir: t.TempDir()})
+	s, err := server.NewServer(&server.Options{Host: "127.0.0.1", Port: server.RANDOM_PORT, NoSigs: true, NoLog: true, JetStream: true, StoreDir: t.TempDir(),
+		JetStreamMaxStore: 256 << 20}) // as in cmd/broker
 	if err != nil {
 		t.Fatal(err)
 	}

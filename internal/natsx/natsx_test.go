@@ -20,6 +20,7 @@ import (
 	"go.opentelemetry.io/otel"
 	"go.opentelemetry.io/otel/propagation"
 	"go.opentelemetry.io/otel/trace"
+	"golang.org/x/sync/errgroup"
 )
 
 func connect(t *testing.T) (context.Context, *natsx.Client) {
@@ -343,6 +344,26 @@ func TestConsumerDeleted(t *testing.T) {
 	}()
 	eventually(t, "the consumer", func() bool { return c.JS.DeleteConsumer(ctx, "PAYMENTS", "t") == nil })
 	if err := <-ended; err == nil || ctx.Err() != nil {
+		t.Fatal(err)
+	}
+}
+
+// Every pod of a new cluster connects at the same moment.
+func TestManyPodsCreateTheStreams(t *testing.T) {
+	testkit.NATS(t)
+	ctx, cancel := context.WithTimeout(t.Context(), 20*time.Second)
+	defer cancel()
+	var pods errgroup.Group
+	for range 12 {
+		pods.Go(func() error {
+			c, err := natsx.Connect(ctx, "test")
+			if err == nil {
+				c.Close()
+			}
+			return err
+		})
+	}
+	if err := pods.Wait(); err != nil {
 		t.Fatal(err)
 	}
 }
