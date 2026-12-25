@@ -9,9 +9,12 @@ import (
 )
 
 var (
-	dnsLabel = regexp.MustCompile(`^[a-z0-9]([-a-z0-9]*[a-z0-9])?$`)
-	envName  = regexp.MustCompile(`^[-._a-zA-Z][-._a-zA-Z0-9]*$`)
+	dnsLabel  = regexp.MustCompile(`^[a-z0-9]([-a-z0-9]*[a-z0-9])?$`)
+	envName   = regexp.MustCompile(`^[-._a-zA-Z][-._a-zA-Z0-9]*$`)
+	imageName = regexp.MustCompile(`^[a-z0-9]+([-._]+[a-z0-9]+)*$`)
 )
+
+const imageRule = "must be a name of lowercase letters and digits, with '-', '.' or '_' only between them"
 
 // A pod is called <deployment>-<10 of the revision>-<5 random> and must still
 // be a DNS label of at most 63 characters.
@@ -183,6 +186,9 @@ func (d *decoder) deployment(o *Deployment) {
 		d.fail("spec.selector.matchLabels", "must match the labels of the template")
 	}
 	d.annotations("spec.template.metadata.annotations", s.Template.Metadata.Annotations, AnnotationImage)
+	if v := s.Template.Metadata.Annotations[AnnotationImage]; v != "" && !ValidImage(v) {
+		d.fail(join("spec.template.metadata.annotations", AnnotationImage), imageRule)
+	}
 	d.podSpec(&s.Template.Spec)
 
 	// Two processes that write to one directory corrupt it, and a rollout that
@@ -271,6 +277,8 @@ func (d *decoder) container(base string, c *Container) {
 	}
 	if c.Image == "" {
 		d.fail(base+".image", "is required")
+	} else if !ValidImage(lastName(c.Image)) {
+		d.fail(base+".image", "the last part "+imageRule)
 	}
 	for i, e := range c.Env {
 		path := at(base+".env", i)

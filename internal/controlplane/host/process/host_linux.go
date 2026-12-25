@@ -64,6 +64,10 @@ func New(dir, images string) (*Host, error) {
 	if err != nil {
 		return nil, err
 	}
+	// A pod starts in its own directory, where a relative path means another file.
+	if images, err = filepath.Abs(images); err != nil {
+		return nil, err
+	}
 	for _, d := range []string{"pods", "volumes"} {
 		if err := os.MkdirAll(filepath.Join(dir, d), 0o755); err != nil {
 			return nil, err
@@ -99,6 +103,10 @@ func (h *Host) Create(_ context.Context, spec host.Spec) error {
 	defer h.mu.Unlock()
 	if h.pods[spec.Name] != nil {
 		return fmt.Errorf("pod %s already exists", spec.Name)
+	}
+	// Checked again, because the saved state is not validated when it is read.
+	if !manifest.ValidImage(spec.Image) {
+		return fmt.Errorf("%q is not the name of an image", spec.Image)
 	}
 	program := filepath.Join(h.images, spec.Image)
 	if _, err := os.Stat(program); err != nil {

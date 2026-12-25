@@ -38,11 +38,19 @@ func (t *PodTemplate) Image() string {
 	if v := t.Metadata.Annotations[AnnotationImage]; v != "" {
 		return v
 	}
-	name, _, _ := strings.Cut(t.Container().Image, "@")
+	return lastName(t.Container().Image)
+}
+
+func lastName(image string) string {
+	name, _, _ := strings.Cut(image, "@")
 	name = name[strings.LastIndexByte(name, '/')+1:]
 	name, _, _ = strings.Cut(name, ":")
 	return name
 }
+
+// ValidImage tells whether a name may be the last part of an image. It is also
+// the name of a file, so it must never be a path.
+func ValidImage(name string) bool { return imageName.MatchString(name) }
 
 // Claim is the claim the pods mount, or "".
 func (t *PodTemplate) Claim() string {

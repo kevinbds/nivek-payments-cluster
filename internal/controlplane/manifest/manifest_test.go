@@ -156,6 +156,8 @@ func TestProblems(t *testing.T) {
 		"no pod for a volume":      {"  replicas: 1", "  replicas: 0", "Deployment/store", "spec.replicas", "must be 1 with a persistentVolumeClaim"},
 		"two writers in a rollout": {"  strategy: {type: Recreate}", "  strategy: {type: RollingUpdate, rollingUpdate: {maxSurge: 0, maxUnavailable: 1}}", "Deployment/store", "spec.strategy.type", "must be Recreate with a persistentVolumeClaim"},
 		"reserved name":            {"kind: Service\nmetadata: {name: api}", "kind: Service\nmetadata: {name: control-plane}", "Service/control-plane", "metadata.name", "reserved"},
+		"image outside its folder": {"metadata: {labels: {app: store}}", "metadata: {labels: {app: store}, annotations: {cluster.browser/image: ../../bin/sh}}", "Deployment/store", `spec.template.metadata.annotations["cluster.browser/image"]`, "must be a name"},
+		"image without a name":     {"image: store:dev", "image: registry.example/..", "Deployment/store", "spec.template.spec.containers[0].image", "the last part must be a name"},
 		"volume mounted elsewhere": {"volumeMounts: [{name: data", "volumeMounts: [{name: cache", "Deployment/store", "spec.template.spec.containers[0].volumeMounts[0].name", "name of a volume"},
 	}
 	for name, c := range cases {
