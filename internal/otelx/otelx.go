@@ -16,7 +16,6 @@ import (
 	"net/http"
 	"os"
 	"runtime"
-	"runtime/debug"
 	"strings"
 	"time"
 
@@ -116,26 +115,16 @@ func (h sameLevel) WithGroup(name string) slog.Handler {
 
 // identity describes this process. PromQL finds it in target_info.
 func identity(ctx context.Context, service string) (*resource.Resource, error) {
-	version := os.Getenv("SERVICE_VERSION")
 	attrs := []attribute.KeyValue{
 		attribute.String("service.name", service),
 		attribute.String("service.instance.id", platform.PodName()),
 		attribute.String("process.runtime.name", "go"),
 		attribute.String("process.runtime.version", runtime.Version()),
 		attribute.String("process.runtime.description", runtime.GOOS+"/"+runtime.GOARCH),
+		attribute.String("service.version", platform.Version()),
 	}
-	if info, ok := debug.ReadBuildInfo(); ok {
-		for _, s := range info.Settings {
-			if s.Key == "vcs.revision" {
-				attrs = append(attrs, attribute.String("vcs.ref.head.revision", s.Value))
-				if version == "" {
-					version = s.Value[:min(len(s.Value), 12)]
-				}
-			}
-		}
+	if r := platform.Revision(); r != "" {
+		attrs = append(attrs, attribute.String("vcs.ref.head.revision", r))
 	}
-	if version == "" {
-		version = "dev"
-	}
-	return resource.New(ctx, resource.WithTelemetrySDK(), resource.WithAttributes(append(attrs, attribute.String("service.version", version))...))
+	return resource.New(ctx, resource.WithTelemetrySDK(), resource.WithAttributes(attrs...))
 }

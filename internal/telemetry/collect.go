@@ -2,7 +2,6 @@ package telemetry
 
 import (
 	"runtime"
-	"runtime/debug"
 	"strconv"
 	"time"
 
@@ -116,7 +115,5 @@ func (c *collector) self() {
 	put(series.Counter, "go_memory_gc_cycles_total", float64(m.NumGC))
 	put(series.Gauge, "go_goroutine_count", float64(runtime.NumGoroutine()))
 	put(series.Gauge, "process_uptime_seconds", float64(c.now-c.start)/1000)
-	if info, ok := debug.ReadBuildInfo(); ok {
-		put(series.Gauge, "target_info", 1, "service_version", platform.Env("SERVICE_VERSION", "dev"), "process_runtime_version", info.GoVersion)
-	}
+	put(series.Gauge, "target_info", 1, "service_version", platform.Version(), "process_runtime_version", runtime.Version())
 }

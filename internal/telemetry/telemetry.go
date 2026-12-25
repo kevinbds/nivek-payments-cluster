@@ -7,7 +7,8 @@
 //	TELEMETRY_MEMORY_MIB         memory for data, shared by the three stores (48)
 //	TELEMETRY_RETENTION          how long samples of metrics live (1h)
 //	TELEMETRY_MAX_SERIES         series in total (10000)
-//	TELEMETRY_TRACES_PER_SECOND  ordinary traces to keep, besides errors and slow ones (5)
+//	TELEMETRY_TRACES_PER_SECOND  ordinary traces to keep, besides errors and slow ones (5);
+//	                             0.001 for almost none
 //	TELEMETRY_RULES_FILE         alerting rules that replace the built-in ones
 //	NATS_MONITOR_URL             monitoring endpoint of the queue (http://nats:8080)
 package telemetry
@@ -63,14 +64,15 @@ func ConfigFromEnv() (Config, error) {
 		return c, fmt.Errorf("TELEMETRY_MEMORY_MIB: want a number of at least 4, got %q", os.Getenv("TELEMETRY_MEMORY_MIB"))
 	}
 	c.MemoryBytes = mib << 20
-	if c.Retention, err = time.ParseDuration(platform.Env("TELEMETRY_RETENTION", "1h")); err != nil {
-		return c, fmt.Errorf("TELEMETRY_RETENTION: %w", err)
+	if c.Retention, err = time.ParseDuration(platform.Env("TELEMETRY_RETENTION", "1h")); err != nil || c.Retention < time.Minute {
+		return c, fmt.Errorf("TELEMETRY_RETENTION: want a duration of at least 1m, got %q", os.Getenv("TELEMETRY_RETENTION"))
 	}
-	if c.MaxSeries, err = strconv.Atoi(platform.Env("TELEMETRY_MAX_SERIES", "10000")); err != nil {
-		return c, fmt.Errorf("TELEMETRY_MAX_SERIES: %w", err)
+	if c.MaxSeries, err = strconv.Atoi(platform.Env("TELEMETRY_MAX_SERIES", "10000")); err != nil || c.MaxSeries < 1 {
+		return c, fmt.Errorf("TELEMETRY_MAX_SERIES: want a number of at least 1, got %q", os.Getenv("TELEMETRY_MAX_SERIES"))
 	}
-	if c.TracesPerSecond, err = strconv.ParseFloat(platform.Env("TELEMETRY_TRACES_PER_SECOND", "5"), 64); err != nil {
-		return c, fmt.Errorf("TELEMETRY_TRACES_PER_SECOND: %w", err)
+	// NaN is not above 0 either.
+	if c.TracesPerSecond, err = strconv.ParseFloat(platform.Env("TELEMETRY_TRACES_PER_SECOND", "5"), 64); err != nil || !(c.TracesPerSecond > 0) {
+		return c, fmt.Errorf("TELEMETRY_TRACES_PER_SECOND: want a number above 0, got %q", os.Getenv("TELEMETRY_TRACES_PER_SECOND"))
 	}
 	if file := os.Getenv("TELEMETRY_RULES_FILE"); file != "" {
 		if c.Rules, err = os.ReadFile(file); err != nil {

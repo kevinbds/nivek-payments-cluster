@@ -3,6 +3,7 @@ package telemetry
 import (
 	"bufio"
 	"bytes"
+	"cmp"
 	"compress/gzip"
 	"context"
 	"encoding/json"
@@ -16,10 +17,12 @@ import (
 	"net/url"
 	"runtime"
 	"slices"
+	"strconv"
 	"strings"
 	"testing"
 	"time"
 
+	"github.com/kevinbds/nivek-payments-cluster/internal/platform"
 	"github.com/kevinbds/nivek-payments-cluster/internal/telemetry/model"
 	"github.com/kevinbds/nivek-payments-cluster/internal/telemetry/traces"
 	"github.com/prometheus/prometheus/promql/parser"
@@ -713,6 +716,41 @@ func exploding(name string, n int, at time.Time) *metricspb.Metric {
 		m.GetGauge().DataPoints = append(m.GetGauge().DataPoints, points(1, at, []string{"user", fmt.Sprint(i + 1)})...)
 	}
 	return m
+}
+
+func TestConfigFromEnv(t *testing.T) {
+	if c, err := ConfigFromEnv(); err != nil || c.MemoryBytes != 48<<20 || c.Retention != time.Hour || c.MaxSeries != 10_000 || c.TracesPerSecond != 5 {
+		t.Errorf("%+v %v", c, err)
+	}
+	for name, values := range map[string][]string{
+		"TELEMETRY_MEMORY_MIB":        {"3", "x"},
+		"TELEMETRY_RETENTION":         {"0", "-1h", "59s", "1"},
+		"TELEMETRY_MAX_SERIES":        {"0", "-1", "1.5"},
+		"TELEMETRY_TRACES_PER_SECOND": {"0", "-1", "NaN", "many"},
+	} {
+		for _, v := range values {
+			t.Run(name+"="+v, func(t *testing.T) {
+				t.Setenv(name, v)
+				if _, err := ConfigFromEnv(); err == nil || !strings.HasPrefix(err.Error(), name+": want ") || !strings.HasSuffix(err.Error(), strconv.Quote(v)) {
+					t.Errorf("error %v", err)
+				}
+			})
+		}
+	}
+}
+
+func TestOwnVersion(t *testing.T) {
+	now := time.Now()
+	l := newLab(t, Config{Now: func() time.Time { return now }})
+	for _, set := range []string{"1.0", ""} {
+		t.Setenv("SERVICE_VERSION", set)
+		now = now.Add(10 * time.Second)
+		l.s.collect(now)
+		want := cmp.Or(set, platform.Version())
+		if v, _ := l.value(`target_info{job="telemetry", service_version="` + want + `"}`); v != "1" {
+			t.Errorf("SERVICE_VERSION=%q: %q", set, v)
+		}
+	}
 }
 
 // The usual explosion is the same series refused again and again, until somebody
