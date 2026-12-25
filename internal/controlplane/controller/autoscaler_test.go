@@ -5,6 +5,7 @@ import (
 	"errors"
 	"slices"
 	"strings"
+	"sync"
 	"sync/atomic"
 	"testing"
 	"testing/synctest"
@@ -112,6 +113,33 @@ func TestAutoscalerFollowsTheQueue(t *testing.T) {
 	})
 }
 
+func TestScalingByHandWinsOverTheAutoscaler(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		c := newCluster(t, Config{})
+		c.apply(options{replicas: 1}.yaml())
+		c.after(time.Second)
+		var once sync.Once
+		c.Pending = func(context.Context, string, string) (int64, error) {
+			once.Do(func() {
+				if err := c.Scale("web", 5); err != nil {
+					t.Error(err)
+				}
+			})
+			return 60, nil
+		}
+		c.apply(autoscalerYAML)
+		c.after(time.Second)
+		if n := c.deployment("web").Replicas(); n != 5 || c.count("SuccessfulRescale") != 0 {
+			t.Fatalf("%d replicas, %d rescales by the autoscaler", n, c.count("SuccessfulRescale"))
+		}
+		// What it did not do must not count against its policies.
+		c.after(5 * time.Second)
+		if n := c.deployment("web").Replicas(); n != 6 || c.count("SuccessfulRescale") != 1 {
+			t.Errorf("%d replicas, %d rescales by the autoscaler", n, c.count("SuccessfulRescale"))
+		}
+	})
+}
+
 func TestScalingRules(t *testing.T) {
 	parse := func(behavior string) *manifest.AutoscalerSpec {
 		t.Helper()
@@ -137,7 +165,10 @@ func TestScalingRules(t *testing.T) {
 			spec, h, now, current := parse(c.behavior), &history{}, time.Now(), 1
 			var got []int
 			for _, wanted := range c.wanted {
-				current = h.decide(spec, current, wanted, now)
+				if next := h.decide(spec, current, wanted, now); next != current {
+					h.changed(now, next-current)
+					current = next
+				}
 				got = append(got, current)
 				now = now.Add(10 * time.Second)
 			}

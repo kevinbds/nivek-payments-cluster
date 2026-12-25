@@ -64,6 +64,7 @@ type Cluster struct {
 	probes   *http.Client
 	probers  probers
 	scaling  scalingHistory
+	creating sync.Map // name of a pod to the context.CancelFunc of its Host.Create
 }
 
 // New wires the controllers. Nothing runs before Run.
@@ -103,6 +104,7 @@ func New(s *store.Store, h host.Host, cfg Config) *Cluster {
 			}
 		}
 	})
+	s.Subscribe(c.stopCreating)
 	return c
 }
 
@@ -244,7 +246,6 @@ func names[T any](list []*T, name func(*T) string) []string {
 }
 
 func podName(p *store.Pod) string               { return p.Name }
-func setName(rs *store.ReplicaSet) string       { return rs.Name }
 func deploymentName(d *store.Deployment) string { return d.Metadata.Name }
 func serviceName(s *store.Service) string       { return s.Metadata.Name }
 func autoscalerName(a *store.Autoscaler) string { return a.Metadata.Name }

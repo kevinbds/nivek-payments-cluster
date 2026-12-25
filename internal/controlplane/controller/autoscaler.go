@@ -4,10 +4,12 @@ import (
 	"context"
 	"encoding/json"
 	"fmt"
+	"io"
 	"math"
 	"net/http"
 	"net/url"
 	"reflect"
+	"strings"
 	"time"
 
 	"github.com/kevinbds/nivek-payments-cluster/internal/controlplane/journal"
@@ -50,6 +52,9 @@ type sample struct {
 	at    time.Time
 	value int
 }
+
+// changed records pods that were really added or removed.
+func (h *history) changed(at time.Time, pods int) { h.changes = append(h.changes, sample{at, pods}) }
 
 // since adds up the values inside a window.
 func since(list []sample, from time.Time) (added, removed int) {
@@ -128,9 +133,10 @@ func (c *Cluster) autoscale(ctx context.Context, name string) (time.Duration, er
 				}
 				setReplicas(now, status.DesiredReplicas)
 				status.LastScaleAt = time.Now()
+				c.scaling[name].changed(status.LastScaleAt, status.DesiredReplicas-status.CurrentReplicas)
+				say(journal.Normal, "SuccessfulRescale", "HorizontalPodAutoscaler/"+name, "From %d to %d replicas, %d messages pending",
+					status.CurrentReplicas, status.DesiredReplicas, status.Metric)
 			})
-			say(journal.Normal, "SuccessfulRescale", "HorizontalPodAutoscaler/"+name, "From %d to %d replicas, %d messages pending",
-				status.CurrentReplicas, status.DesiredReplicas, status.Metric)
 		}
 		t.Autoscalers.Modify(name, func(a *store.Autoscaler) { a.Status = status })
 		return nil
@@ -188,11 +194,7 @@ func (h *history) decide(spec *manifest.AutoscalerSpec, current, wanted int, now
 	case result < current:
 		result = max(result, h.limit(down, current, now, -1))
 	}
-	result = min(max(result, *spec.MinReplicas), spec.MaxReplicas)
-	if result != current {
-		h.changes = append(h.changes, sample{now, result - current})
-	}
-	return result
+	return min(max(result, *spec.MinReplicas), spec.MaxReplicas)
 }
 
 // limit is how far the policies allow to go in a direction (1 up, -1 down).
@@ -228,7 +230,7 @@ func (h *history) limit(r *manifest.ScalingRules, current int, now time.Time, di
 // brokerPending reads the monitoring endpoint of the queue. Messages that were
 // delivered and not acknowledged count too: they are still work.
 func brokerPending(client *http.Client) func(context.Context, string, string) (int64, error) {
-	base := platform.Env("NATS_MONITOR_URL", "http://nats:8080")
+	base := strings.TrimSuffix(platform.Env("NATS_MONITOR_URL", "http://nats:8080"), "/")
 	return func(ctx context.Context, stream, consumer string) (int64, error) {
 		q := url.Values{"acc": {"$G"}, "streams": {"true"}, "consumers": {"true"}}
 		req, err := http.NewRequestWithContext(ctx, http.MethodGet, base+"/jsz?"+q.Encode(), nil)
@@ -255,7 +257,7 @@ func brokerPending(client *http.Client) func(context.Context, string, string) (i
 				} `json:"stream_detail"`
 			} `json:"account_details"`
 		}
-		if err := json.NewDecoder(res.Body).Decode(&info); err != nil {
+		if err := json.NewDecoder(io.LimitReader(res.Body, 4<<20)).Decode(&info); err != nil {
 			return 0, err
 		}
 		for _, a := range info.Accounts {

@@ -74,6 +74,31 @@ func TestCreateErrorIsShownAndRetried(t *testing.T) {
 	})
 }
 
+func TestDeletedPodDoesNotWaitForItsImage(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		c := newCluster(t, Config{})
+		c.fake.change(func(h *fakeHost) { h.pulling = true })
+		c.apply(options{replicas: 2}.yaml())
+		c.after(time.Second)
+		old := c.pods()[0]
+		if old.State != store.PodCreating {
+			t.Fatalf("state %s", old.State)
+		}
+		if err := c.Scale("web", 0); err != nil {
+			t.Fatal(err)
+		}
+		synctest.Wait()
+		if n := len(c.pods()); n != 0 {
+			t.Errorf("%d pods hold their memory until their image arrives", n)
+		}
+		// A worker may hold the pod as it was just before it was deleted.
+		c.fake.change(func(h *fakeHost) { h.pulling = false })
+		if err := c.start(t.Context(), old); err != nil || len(c.fake.history()) != 0 {
+			t.Errorf("a deleted pod must not start: %v, %v", c.fake.history(), err)
+		}
+	})
+}
+
 func TestMissingConfigMap(t *testing.T) {
 	synctest.Test(t, func(t *testing.T) {
 		c := newCluster(t, Config{})
@@ -163,6 +188,21 @@ func TestLateProbeAnswerIsForTheOldContainer(t *testing.T) {
 		}
 		if c.setHealth(t.Context(), old, func(p *store.Pod, _ say) { p.Ready = true }) || c.onlyPod().Ready {
 			t.Error("the new container is not ready because the old one was")
+		}
+	})
+}
+
+// Both probes of a container can answer at the same moment.
+func TestPodThatFailedItsLivenessIsNotReadyAgain(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		c := newCluster(t, Config{})
+		c.fake.stopTime = 10 * time.Second
+		c.apply(options{replicas: 1}.yaml())
+		c.after(time.Second)
+		p := c.onlyPod()
+		c.fail(t.Context(), p, store.ReasonLivenessFailed, "Liveness probe failed: timeout")
+		if c.setHealth(t.Context(), p, func(p *store.Pod, _ say) { p.Ready = true }) || c.onlyPod().Ready {
+			t.Error("ready while it is being stopped")
 		}
 	})
 }

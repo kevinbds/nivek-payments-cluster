@@ -212,11 +212,12 @@ func (c *Cluster) check(ctx context.Context, pod string, container *manifest.Con
 }
 
 // setHealth changes the pod only if it still runs the container that was
-// probed: an answer may arrive after a restart. It returns false then.
+// probed: an answer may arrive after a restart, or after another probe decided
+// to end the container. It returns false then.
 func (c *Cluster) setHealth(ctx context.Context, probed *store.Pod, f func(*store.Pod, say)) (current bool) {
 	err := c.update(func(t *store.Tables, say say) error {
 		p := t.Pods.Get(probed.Name)
-		current = ctx.Err() == nil && p != nil && p.Starts == probed.Starts && p.State == store.PodRunning
+		current = ctx.Err() == nil && p != nil && p.Starts == probed.Starts && p.State == store.PodRunning && p.Unhealthy == ""
 		if current {
 			t.Pods.Modify(probed.Name, func(p *store.Pod) { f(p, say) })
 		}

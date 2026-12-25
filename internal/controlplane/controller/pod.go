@@ -88,7 +88,17 @@ func (c *Cluster) start(ctx context.Context, p *store.Pod) error {
 			return nil
 		})
 	}
+	limited, cancel := context.WithTimeout(ctx, createTimeout)
+	defer cancel()
+	c.creating.Store(p.Name, cancel)
+	defer c.creating.Delete(p.Name)
+	gone := false
 	err := c.Store.Update(func(t *store.Tables) error {
+		// From here on, stopCreating sees every request to delete the pod.
+		if now := t.Pods.Get(p.Name); now == nil || now.Deleting() {
+			gone = true
+			return nil
+		}
 		t.Pods.Modify(p.Name, func(p *store.Pod) {
 			p.State, p.Reason, p.Message = store.PodCreating, store.ReasonCreating, ""
 			p.StartedAt, p.Started, p.Ready, p.Unhealthy = time.Time{}, false, false, ""
@@ -96,11 +106,9 @@ func (c *Cluster) start(ctx context.Context, p *store.Pod) error {
 		})
 		return nil
 	})
-	if err != nil {
-		return err
+	if err != nil || gone {
+		return err // the change that deleted it wakes the pod again
 	}
-	limited, cancel := context.WithTimeout(ctx, createTimeout)
-	defer cancel()
 	// The pod must be on disk before it exists, or a control plane that dies
 	// now would not recognize it later.
 	if err = c.Store.Flush(); err == nil {
@@ -113,6 +121,21 @@ func (c *Cluster) start(ctx context.Context, p *store.Pod) error {
 		return c.ended(p.Name, store.Exit{Code: -1, Reason: store.ReasonStartError, Message: err.Error(), At: time.Now()})
 	}
 	return c.markRunning(p.Name, time.Now())
+}
+
+// stopCreating ends the creation of the pods that are deleted meanwhile. The
+// worker of such a pod waits for its image, and its memory and its volume are
+// not free before that ends.
+func (c *Cluster) stopCreating(changes []store.Change) {
+	for _, ch := range changes {
+		p := either[store.Pod](ch)
+		if p == nil || ch.New != nil && !p.Deleting() {
+			continue
+		}
+		if cancel, ok := c.creating.Load(p.Name); ok {
+			cancel.(context.CancelFunc)()
+		}
+	}
 }
 
 // markRunning is called for the return of Create and for the started event,

@@ -6,6 +6,7 @@ import (
 	"net/http"
 	"net/http/httptest"
 	"testing"
+	"time"
 
 	"github.com/kevinbds/nivek-payments-cluster/internal/testkit"
 	"github.com/nats-io/nats.go"
@@ -15,10 +16,14 @@ import (
 // The number comes from the monitoring endpoint of a real broker.
 func TestPendingFromTheBroker(t *testing.T) {
 	broker := testkit.NATS(t)
-	monitor := httptest.NewServer(http.HandlerFunc(broker.HandleJsz))
+	mux := http.NewServeMux()
+	mux.HandleFunc("/jsz", broker.HandleJsz)
+	monitor := httptest.NewServer(mux)
 	defer monitor.Close()
+	client := &http.Client{CheckRedirect: func(*http.Request, []*http.Request) error { return http.ErrUseLastResponse }}
+	defer client.CloseIdleConnections()
 	t.Setenv("NATS_MONITOR_URL", monitor.URL)
-	pending := brokerPending(monitor.Client())
+	pending := brokerPending(client)
 
 	nc, err := nats.Connect(broker.ClientURL())
 	if err != nil {
@@ -54,15 +59,26 @@ func TestPendingFromTheBroker(t *testing.T) {
 	for m := range batch.Messages() {
 		messages = append(messages, m)
 	}
-	if n, err := pending(ctx, "PAYMENTS", "ledger"); err != nil || n != 7 {
-		t.Errorf("messages in progress are still work: got %d, %v", n, err)
+	// The broker counts what was published in the background.
+	expect := func(want int64) {
+		t.Helper()
+		n, err := pending(ctx, "PAYMENTS", "ledger")
+		for end := time.Now().Add(5 * time.Second); (err != nil || n != want) && time.Now().Before(end); time.Sleep(5 * time.Millisecond) {
+			n, err = pending(ctx, "PAYMENTS", "ledger")
+		}
+		if err != nil || n != want {
+			t.Errorf("got %d, %v, want %d", n, err, want)
+		}
 	}
+	expect(7) // messages in progress are still work
 	for _, m := range messages {
 		if err := m.DoubleAck(ctx); err != nil {
 			t.Fatal(err)
 		}
 	}
-	if n, err := pending(ctx, "PAYMENTS", "ledger"); err != nil || n != 4 {
-		t.Errorf("got %d, %v", n, err)
+	expect(4)
+	t.Setenv("NATS_MONITOR_URL", monitor.URL+"/")
+	if n, err := brokerPending(client)(ctx, "PAYMENTS", "ledger"); err != nil || n != 4 {
+		t.Errorf("with a slash at the end of the address: got %d, %v", n, err)
 	}
 }

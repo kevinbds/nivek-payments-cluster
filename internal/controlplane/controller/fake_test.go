@@ -36,6 +36,7 @@ type fakeHost struct {
 	// boot runs when a pod starts, to let it crash later.
 	boot      func(spec host.Spec)
 	createErr error
+	pulling   bool  // Create waits for an image that never arrives
 	routeErr  error // of SetEndpoints
 	stopping  map[string]bool
 	stopTime  time.Duration // that a pod takes to stop when it is asked to
@@ -47,9 +48,15 @@ func newFakeHost() *fakeHost {
 
 func (h *fakeHost) Watch(emit func(host.Event)) { h.emit = emit }
 
-func (h *fakeHost) Create(_ context.Context, spec host.Spec) error {
+func (h *fakeHost) Create(ctx context.Context, spec host.Spec) error {
 	h.mu.Lock()
 	defer h.mu.Unlock()
+	if h.pulling {
+		h.mu.Unlock()
+		<-ctx.Done()
+		h.mu.Lock()
+		return ctx.Err()
+	}
 	if h.createErr != nil {
 		return h.createErr
 	}
