@@ -35,9 +35,13 @@ for (const name of await readdir(path.join(service, 'antifraud'))) {
 }
 python.FS.writeFile('/app/podloop.py', await readFile(path.join(here, 'podloop.py')));
 python.runPython(`
-import compileall, py_compile, shutil
+import compileall, pathlib, py_compile, zipfile
 # Unchecked: the time of a file changes when it is unpacked.
 assert compileall.compile_dir('/app', quiet=1, invalidation_mode=py_compile.PycInvalidationMode.UNCHECKED_HASH)
-shutil.make_archive('/out', 'zip', '/app')
+# No times either: the same files give the same archive, and a release changes only when they do.
+app = pathlib.Path('/app')
+with zipfile.ZipFile('/out.zip', 'w') as archive:
+    for path in sorted(p for p in app.rglob('*') if p.is_file()):
+        archive.writestr(zipfile.ZipInfo(str(path.relative_to(app))), path.read_bytes(), zipfile.ZIP_DEFLATED)
 `);
 await writeFile(path.join(out, 'app.zip'), python.FS.readFile('/out.zip'));

@@ -34,13 +34,13 @@ export async function goSources(pkg) {
 }
 
 /**
- * @param {string} out a folder with the runtime and the images. Whatever else is in it goes away
+ * @param {string} out a folder with the runtime and the images. What is not part of a release, such as a page, stays
  * @param {string[]} images the names in images/index.json
  * @param {Record<string, { components: import('./notices.mjs').Component[], sources: string[] }>} contents
  * @param {string} manifests
  */
 export async function finish(out, images, contents, manifests = path.join(root, 'deploy/base')) {
-  for (const f of await readdir(out)) if (!RUNTIME.includes(f)) await rm(path.join(out, f), { recursive: true });
+  for (const f of ADDED) await rm(path.join(out, f), { recursive: true, force: true });
   await writeFile(path.join(out, 'client.d.ts'), await clientTypes());
   const yaml = (await readdir(manifests)).filter((f) => f.endsWith('.yaml')).sort().map((f) => path.join(manifests, f));
   await writeFile(path.join(out, 'manifests.yaml'), join(await Promise.all(yaml.map((f) => readFile(f, 'utf8'))), images));

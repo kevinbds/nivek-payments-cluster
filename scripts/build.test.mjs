@@ -1,11 +1,11 @@
 import assert from 'node:assert/strict';
 import { spawnSync } from 'node:child_process';
-import { mkdtemp, mkdir, readFile, rm, writeFile } from 'node:fs/promises';
+import { mkdtemp, mkdir, readdir, readFile, rm, writeFile } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import path from 'node:path';
 import { after, before, describe, test } from 'node:test';
 import { build } from './build.mjs';
-import { check, clientTypes, goSources, join, PART } from './release.mjs';
+import { check, clientTypes, finish, goSources, join, PART } from './release.mjs';
 
 const root = path.resolve(import.meta.dirname, '..');
 
@@ -70,6 +70,23 @@ describe('a release', () => {
     const files = (await goSources('./cmd/payments-cluster')).map((f) => path.relative(root, f));
     for (const f of ['cmd/payments-cluster/main.go', 'internal/platform/net_js.go', 'db/migrations/0001_payments.sql']) assert.ok(files.includes(f), f);
     assert.deepEqual(files.filter((f) => /^\.\.|_test\.go$|_linux\.go$|stop_native/.test(f)), []);
+  });
+
+  test('replaces the one before it and leaves the page of the user alone', async () => {
+    const dir = await mkdtemp(path.join(tmpdir(), 'release-'));
+    try {
+      const out = path.join(dir, 'dist');
+      await mkdir(path.join(dir, 'manifests'));
+      for (const f of ['client.js', 'kernel.js', 'pod.js', 'wasm_exec.js', 'images/index.json', 'source/old.go', 'index.html']) {
+        await mkdir(path.dirname(path.join(out, f)), { recursive: true });
+        await writeFile(path.join(out, f), f);
+      }
+      await finish(out, [], { runtime: { components: [], sources: ['runtime/src/client.ts'] } }, path.join(dir, 'manifests'));
+      assert.equal(await readFile(path.join(out, 'index.html'), 'utf8'), 'index.html');
+      assert.deepEqual((await readdir(path.join(out, 'source'))).sort(), ['index.json', 'runtime']);
+    } finally {
+      await rm(dir, { recursive: true, force: true });
+    }
   });
 
   test('has the types of its client in one file', async () => {
