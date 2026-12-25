@@ -7,10 +7,40 @@ import (
 	"errors"
 	"fmt"
 	"math/rand/v2"
+	"net/http/httptest"
+	"strings"
 	"syscall"
 	"testing"
 	"time"
+
+	"github.com/kevinbds/nivek-payments-cluster/internal/objectstore/s3"
 )
+
+// One key without the other is a typo. Taking it for the setup without
+// credentials would open the store to everybody.
+func TestHalfTheCredentials(t *testing.T) {
+	const id, secret = "AWS_ACCESS_KEY_ID", "AWS_SECRET_ACCESS_KEY"
+	t.Setenv("OBJECT_STORE_DIR", t.TempDir())
+	ctx, cancel := context.WithCancel(t.Context())
+	cancel() // a store that starts ends at once
+	for set, missing := range map[string]string{id: secret, secret: id} {
+		t.Setenv(set, "x")
+		t.Setenv(missing, "")
+		if err := run(ctx, nil); err == nil || !strings.HasSuffix(err.Error(), missing+" is not") {
+			t.Errorf("only %s: %v", set, err)
+		}
+	}
+	for _, half := range []s3.Credentials{{AccessKey: "x"}, {SecretKey: "x"}} {
+		r := httptest.NewRequest("PUT", "/lake/k", nil)
+		if err := half.Verify(r, time.Now()); !errors.Is(err, s3.ErrSignature) {
+			t.Errorf("%+v, not signed: %v", half, err)
+		}
+		half.Sign(r, s3.UnsignedPayload, time.Now())
+		if err := half.Verify(r, time.Now()); !errors.Is(err, s3.ErrSignature) {
+			t.Errorf("%+v, signed with it: %v", half, err)
+		}
+	}
+}
 
 // A store that cannot write any more looks healthy to the probes, so the
 // process has to end for somebody to start it again.

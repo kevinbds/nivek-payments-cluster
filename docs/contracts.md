@@ -274,7 +274,7 @@ The browser has a single Postgres session. Transactions must be short, never wai
   upload. Anything else gets `501 NotImplemented`. Keys arrive untouched, also with `//` or `..`.
 - `Authorization` in the object store: with `AWS_ACCESS_KEY_ID` and `AWS_SECRET_ACCESS_KEY` set, every request needs an AWS signature version 4 made
   with them, or it gets 403. Without them the header is ignored and every client may do everything. The browser runs without: only pods of the
-  same tab can connect. On Linux set them, and also in `lake-writer` and `query`.
+  same tab can connect. On Linux set them, and also in `lake-writer` and `query`. With only one of the two the store does not start.
 
 ### Query API
 

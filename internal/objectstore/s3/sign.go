@@ -53,9 +53,13 @@ func (c Credentials) Sign(r *http.Request, payloadHash string, now time.Time) {
 }
 
 // Verify checks the Authorization header of a request received by a server.
+// Credentials with only one of the keys accept nobody.
 func (c Credentials) Verify(r *http.Request, now time.Time) error {
-	if c.AccessKey == "" {
+	if c.AccessKey == "" && c.SecretKey == "" {
 		return nil
+	}
+	if c.AccessKey == "" || c.SecretKey == "" {
+		return ErrSignature
 	}
 	rest, ok := strings.CutPrefix(r.Header.Get("Authorization"), algorithm)
 	if !ok {

@@ -6,7 +6,8 @@
 //
 //	OBJECT_STORE_DIR       where the data lives, default /data
 //	OBJECT_STORE_BUCKETS   comma separated, created at start, default lake
-//	AWS_ACCESS_KEY_ID      with AWS_SECRET_ACCESS_KEY, requires signed requests
+//	AWS_ACCESS_KEY_ID      with AWS_SECRET_ACCESS_KEY, requires signed requests;
+//	                       one without the other is an error
 package objectstore
 
 import (
@@ -23,6 +24,13 @@ import (
 func init() { service.Register("object-store", run) }
 
 func run(ctx context.Context, _ []string) error {
+	cred := s3.Credentials{AccessKey: os.Getenv("AWS_ACCESS_KEY_ID"), SecretKey: os.Getenv("AWS_SECRET_ACCESS_KEY")}
+	if cred.AccessKey == "" && cred.SecretKey != "" {
+		return errors.New("AWS_SECRET_ACCESS_KEY is set and AWS_ACCESS_KEY_ID is not")
+	}
+	if cred.SecretKey == "" && cred.AccessKey != "" {
+		return errors.New("AWS_ACCESS_KEY_ID is set and AWS_SECRET_ACCESS_KEY is not")
+	}
 	store, err := Open(platform.Env("OBJECT_STORE_DIR", "/data"))
 	if err != nil {
 		return err
@@ -32,8 +40,7 @@ func run(ctx context.Context, _ []string) error {
 			return errors.Join(err, store.Close())
 		}
 	}
-	h := Handler{Store: store, Credentials: s3.Credentials{AccessKey: os.Getenv("AWS_ACCESS_KEY_ID"), SecretKey: os.Getenv("AWS_SECRET_ACCESS_KEY")}}
-	return errors.Join(serveUntilBroken(ctx, h), store.Close())
+	return errors.Join(serveUntilBroken(ctx, Handler{Store: store, Credentials: cred}), store.Close())
 }
 
 // serveUntilBroken also ends when the journal fails. From then on every write
