@@ -73,5 +73,5 @@ payments per second. It needs a limit of 64 MiB: with 32 it dies under load.
 ```sh
 pip install --require-hashes -r requirements.txt
 python -m unittest                                          # with a real nats-server and the real telemetry service, needs Go
-node --test ../../images/antifraud/test/browser.test.ts    # the same service in Chromium
+node --test "../../images/antifraud/test/*.test.ts"         # how it is packed, and the same service in Chromium
 ```
