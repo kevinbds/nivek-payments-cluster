@@ -226,6 +226,8 @@ class Registry:
         self._bucket = bucket
         self._revision = 0
         self._earlier: list[str | None] = []
+        self._broken = False
+        """The stored value does not work here, and the model of the image is used in its place."""
         self._changing = asyncio.Lock()
         """A read that started before a write must not bring the old model back."""
         self.active = builtin()
@@ -246,8 +248,14 @@ class Registry:
         async with self._changing:
             # What is active may have changed on another replica.
             await self._load()
-            # The same model once more would only push the earlier ones out.
-            if await self._write(lambda: None if model.source == self.active.source else (model.source, [self._current(), *self._earlier][:MAX_EARLIER])):
+
+            def following() -> tuple[str | None, list[str | None]] | None:
+                if model.source != self.active.source:
+                    return model.source, [self._current(), *self._earlier][:MAX_EARLIER]
+                # The same model once more would only push the earlier ones out.
+                return (model.source, self._earlier) if self._broken else None
+
+            if await self._write(following):
                 log.info("model activated", extra={"model": self.active.id})
         return report
 
@@ -310,15 +318,17 @@ class Registry:
             except (ValueError, KeyError, TypeError) as err:
                 # Another release may use another format. The pod must still start, and the next PUT replaces the value.
                 log.error("the stored model cannot be read, using the one of the image", extra={"err": repr(err)})
-                sources = [None]
-            self._use(sources[0], sources[1:], found[1])
+                self._use(None, [], found[1])
+                self._broken = True
+            else:
+                self._use(sources[0], sources[1:], found[1])
 
     def _use(self, active: str | None, earlier: list[str | None], revision: int) -> None:
+        self._earlier, self._revision, self._broken = earlier, revision, False
         if active != self._current():
             try:
                 self.active = builtin() if active in (None, builtin().source) else Model(active)
             except ModelError as err:
                 # It passed the tests in another release. The pod must still start.
                 log.error("the active model does not load here, using the one of the image", extra={"err": str(err)})
-                self.active = builtin()
-        self._earlier, self._revision = earlier, revision
+                self.active, self._broken = builtin(), True

@@ -152,9 +152,9 @@ class RegistryTest(unittest.IsolatedAsyncioTestCase):
             "raise SystemExit": "SystemExit",
             "raise KeyboardInterrupt": "line 1: KeyboardInterrupt",
             "import asyncio\ndef score(p, v): raise asyncio.CancelledError": "line 2: CancelledError",
-            "while True: pass": "did not finish",
-            "def score(p, v):\n  while True: pass": "did not finish",
-            "def score(p, v):\n  while True: pass\n  yield": "did not finish",
+            "while True: pass": "^it did not finish in 3 s$",
+            "def score(p, v):\n  while True: pass": "^it did not finish in 0.25 s$",
+            "def score(p, v):\n  while True: pass\n  yield": "^it did not finish in 0.25 s$",
             "def score(p, v):\n  yield p.nothing": "line 2: AttributeError",
             "def score(p, v): return 1": "must return a number and a list",
             "def score(p, v): return float('nan'), []": "between 0 and 1",
@@ -229,7 +229,7 @@ class RegistryTest(unittest.IsolatedAsyncioTestCase):
             self.assertEqual(self.registry.rollbacks + other.rollbacks, rollbacks)
 
     def test_the_time_runs_out_after_the_last_line(self) -> None:
-        with self.assertRaisesRegex(ModelError, "did not finish in 0.01 s"), explained(), deadline(0.01):
+        with self.assertRaisesRegex(ModelError, "^it did not finish in 0.01 s$"), explained(), deadline(0.01):
             time.sleep(0.02)
 
     async def test_the_way_back_has_a_limit_and_ends_at_the_image(self) -> None:
@@ -255,6 +255,18 @@ class RegistryTest(unittest.IsolatedAsyncioTestCase):
         await fresh.activate(GOOD)
         await self.registry.refresh()
         self.assertTrue(self.registry.active.id.startswith("mine@"))
+
+    async def test_the_model_of_the_image_replaces_what_does_not_work_here(self) -> None:
+        for revision, value in enumerate((b"not json", json.dumps({"active": "import a_module_that_is_gone", "earlier": [GOOD]}).encode()), 1):
+            with self.subTest(value):
+                self.bucket.keys["model"] = value, revision
+                fresh = Registry(self.bucket)
+                await fresh.refresh()
+                await fresh.activate(builtin().source)
+                state = json.loads(self.bucket.keys["model"][0])
+                self.assertEqual(state["active"], builtin().source)
+        # What was before it is still there, once.
+        self.assertEqual(state["earlier"], [GOOD])
 
     async def test_a_stored_model_that_does_not_load_here(self) -> None:
         await self.registry.activate(GOOD)
