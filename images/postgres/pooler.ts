@@ -62,6 +62,8 @@ export const DEFAULTS: PoolerOptions = {
 };
 
 const STARTUP_MS = 10_000;
+/** A timer with a longer delay fires at once. */
+const MAX_DELAY = 2 ** 31 - 1;
 /** Transactions that may share one flush. */
 const MAX_GROUP = 32;
 
@@ -161,6 +163,8 @@ export class Pooler {
     try {
       if (await this.#welcome(client)) await this.#serve(client);
     } catch (err) {
+      // First, because the farewell may wait for a client that does not read.
+      this.#leave(client);
       const error = err instanceof Refusal ? err.error : { code: 'XX000', message: `the pooler failed: ${String(err)}` };
       try {
         await stream.write(pg.errorResponse({ ...error, severity: 'FATAL' }));
@@ -182,7 +186,7 @@ export class Pooler {
           reject(err);
           if (err instanceof EngineCrash) throw err;
         });
-        return new Uint8Array(0);
+        return NOTHING;
       };
       this.#queue.push({ client: null, run, answer: () => resolve(), since: performance.now() });
       void this.#pump();
@@ -331,8 +335,8 @@ export class Pooler {
       return await this.#submit(client, batch);
     } catch (err) {
       if (!(err instanceof Refusal)) throw err;
-      // The client believes it is in a transaction, and there is no session to say that it failed.
-      if (err.error === FULL && client.begin) throw err;
+      // With FULL the client believes it is in a transaction, and there is no session to say that it failed.
+      if (err.error.severity === 'FATAL' || (err.error === FULL && client.begin)) throw err;
       this.#count.refused++;
       const error = pg.errorResponse(err.error);
       if (last === 'H') {
@@ -371,7 +375,7 @@ export class Pooler {
     client.gone = true;
     this.#clients.delete(client);
     const waiting = this.#queue.findIndex((w) => w.client === client);
-    if (waiting >= 0) this.#queue.splice(waiting, 1)[0]?.answer(new Uint8Array(0));
+    if (waiting >= 0) this.#queue.splice(waiting, 1)[0]?.answer(NOTHING);
     if (this.#owner === client) void this.#pump();
   }
 
@@ -401,9 +405,20 @@ export class Pooler {
   #submit(client: Client, batch: pg.Message[]): Promise<Uint8Array> {
     if (this.#ended) return Promise.reject(new Refusal(this.#ended));
     return new Promise((resolve, reject) => {
-      const work: Work = { client, run: () => this.#run(client, batch), answer: resolve, since: performance.now() };
+      const run = (): Promise<Uint8Array> =>
+        this.#run(client, batch).catch((err: unknown) => {
+          if (!(err instanceof Refusal)) throw err;
+          reject(err);
+          return NOTHING;
+        });
+      const work: Work = { client, run, answer: resolve, since: performance.now() };
       if (this.#owner === client) {
         clearTimeout(this.#timer);
+        // The timer alone never fires for a client that sends its statements ahead.
+        if (performance.now() - this.#ownerSince >= this.#options.transactionMs) {
+          reject(new Refusal(TOO_LONG));
+          return;
+        }
         this.#next = work;
       } else if (this.#queue.length >= this.#options.maxWaiting) {
         reject(new Refusal(FULL));
@@ -469,12 +484,23 @@ export class Pooler {
     if (this.#owner !== client) {
       this.#owner = client;
       this.#ownerSince = performance.now();
-      if (client.settings) await this.#session.run(pg.query(client.settings));
+      const error = client.settings && errorIn(await this.#session.run(pg.query(client.settings)));
+      if (error) {
+        // They were valid at the login. Without them a statement may do something else, or have more rights.
+        await this.#release(client);
+        throw new Refusal({ ...error, severity: 'FATAL' });
+      }
     }
     if (client.begin) {
       const { begin } = client;
       client.begin = null;
-      await this.#session.run(begin);
+      const error = errorIn(await this.#session.run(begin));
+      if (error) {
+        // The client believes it is in a transaction, so there has to be one that fails.
+        client.begin = NEW_BEGIN;
+        this.#watch(client);
+        throw new Refusal(error);
+      }
     }
     const { input, restore } = this.#plans.rewrite(batch, client.dialect);
     const out = restore(await this.#session.run(input));
@@ -522,7 +548,7 @@ export class Pooler {
     }
     this.#resetPrepared = false;
     const error = errorIn(await this.#session.run(DISCARD_ALL));
-    if (error) throw new EngineCrash(error['M'] ?? 'the reset of the session failed');
+    if (error) throw new EngineCrash(error.message);
   }
 
   async #rollback(client: Client): Promise<void> {
@@ -536,17 +562,14 @@ export class Pooler {
     clearTimeout(this.#timer);
     const { idleInTransactionMs, transactionMs } = this.#options;
     const left = this.#ownerSince + transactionMs - performance.now();
-    const error: pg.PgError =
-      left < idleInTransactionMs
-        ? { code: '25P04', message: 'terminating connection due to transaction timeout' }
-        : { code: '25P03', message: 'terminating connection due to idle-in-transaction timeout' };
-    this.#timer = setTimeout(() => void this.#evict(client, error), Math.max(0, Math.min(idleInTransactionMs, left)));
+    const error = left < idleInTransactionMs ? TOO_LONG : TOO_IDLE;
+    this.#timer = setTimeout(() => void this.#evict(client, error), Math.max(0, Math.min(idleInTransactionMs, left, MAX_DELAY)));
   }
 
   async #evict(client: Client, error: pg.PgError): Promise<void> {
     if (this.#owner !== client || this.#next) return;
     this.#leave(client);
-    await client.stream.write(pg.errorResponse({ ...error, severity: 'FATAL' })).catch(() => {});
+    await client.stream.write(pg.errorResponse(error)).catch(() => {});
     client.stream.close();
   }
 
@@ -568,12 +591,18 @@ export class Pooler {
       void bye.catch(() => {}).finally(() => client.stream.close());
     }
     this.#clients.clear();
-    for (const w of this.#queue.splice(0)) if (w.client) w.answer(new Uint8Array(0));
+    for (const w of this.#queue.splice(0)) if (w.client) w.answer(NOTHING);
   }
 }
 
 const CRASHED: pg.PgError = { code: '57P02', message: 'terminating connection because the server crashed', hint: 'Connect again in a moment.' };
 const FULL: pg.PgError = { code: '53300', message: 'too many clients are waiting for the database session', hint: 'Try again later, with a delay that grows.' };
+const TOO_LONG: pg.PgError = { severity: 'FATAL', code: '25P04', message: 'terminating connection due to transaction timeout' };
+const TOO_IDLE: pg.PgError = { severity: 'FATAL', code: '25P03', message: 'terminating connection due to idle-in-transaction timeout' };
+/** The answer for a client that does not get one anymore. */
+const NOTHING = new Uint8Array(0);
+/** The failed one may have left a transaction that is aborted, or none. */
+const NEW_BEGIN = pg.query('rollback; begin');
 const DISCARD_ALL = pg.query('discard all');
 /** The manual defines DISCARD ALL as these and two more, which would throw the kept statements away. */
 const RESETS = ['close all', 'set session authorization default', 'reset all', 'unlisten *', 'select pg_advisory_unlock_all()', 'discard temp', 'discard sequences'];
@@ -586,8 +615,8 @@ const ABORT = [...pg.messages(pg.concat([pg.parse('aborted by the pooler'), pg.s
 const READY = 6;
 
 const LEVEL = '(isolation\\s+level\\s+(serializable|repeatable\\s+read|read\\s+committed|read\\s+uncommitted)|read\\s+(only|write)|(not\\s+)?deferrable)';
-/** Only what cannot fail: BEGIN, and after it SET LOCAL for a name that belongs to the application. */
-const BEGIN = new RegExp(`^\\s*begin(\\s+${LEVEL}(\\s*,?\\s*${LEVEL})*)?\\s*(;\\s*(set\\s+local\\s+(?!plpgsql\\.|pg_)[a-z_]+\\.[a-z_]+\\s*=\\s*'[^'\\\\]*'\\s*;?\\s*)?)?$`, 'i');
+/** Only what hardly fails: BEGIN, and after it SET LOCAL for a name that belongs to the application. */
+const BEGIN = new RegExp(`^\\s*begin(\\s+${LEVEL}((\\s*,\\s*|\\s+)${LEVEL})*)?\\s*(;\\s*(set\\s+local\\s+(?!plpgsql\\.|pg_)[a-z_]+\\.[a-z_]+\\s*=\\s*'[^'\\\\]*'\\s*;?\\s*)?)?$`, 'i');
 
 /** What Postgres will answer to a plain BEGIN, or null for anything else. */
 function begins(sql: string): Uint8Array | null {
@@ -620,9 +649,9 @@ class Turns {
   }
 }
 
-/** The fields of the first error in an answer. */
-function errorIn(out: Uint8Array): Record<string, string> | null {
-  for (const m of pg.messages(out)) if (m.type === 'E') return m.fields();
+/** The first error in an answer. */
+function errorIn(out: Uint8Array): pg.PgError | null {
+  for (const m of pg.messages(out)) if (m.type === 'E') return { code: m.fields()['C'] ?? 'XX000', message: m.fields()['M'] ?? 'unknown error' };
   return null;
 }
 

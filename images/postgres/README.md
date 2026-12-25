@@ -48,6 +48,7 @@ effect at the reset, without harm to other clients.
 | idle in a transaction after its first statement (`IDLE_IN_TRANSACTION_MS`, 5000) | rollback, `25P03`, connection closed |
 | long transaction (`TRANSACTION_MS`, 30000), checked between statements | rollback, `25P04`, connection closed |
 | client gone in a transaction | rollback |
+| startup parameter that is not valid anymore, such as a role that was dropped | its error, connection closed |
 | message or batch too big (`MAX_MESSAGE_BYTES`, 32 MiB) | `08P01` or `54000`, connection closed |
 | PL/pgSQL that calls itself some 100 times, a sum of some 500 terms | `54001` |
 | cancel request for a client in the queue | `57014` |

@@ -311,6 +311,29 @@ test('a transaction that never ends is stopped even when it is busy', async () =
   assert.equal(last.code, '25P04', last.log.join());
 });
 
+test('a client that sends ahead cannot escape the limit of a transaction', async () => {
+  const p = pooler({ transactionMs: 200 });
+  const [a, b] = [await Client.connect(p), await Client.connect(p)];
+  await take(a);
+  const waiting = b.query('select 1');
+  const sent = 20_000;
+  a.send(pg.concat(Array.from({ length: sent }, () => pg.query('select 1'))));
+  let answered = 0;
+  let last = await a.answer();
+  for (; last.status === 'T'; last = await a.answer()) answered++;
+  assert.deepEqual(last.log, ['E FATAL 25P04 terminating connection due to transaction timeout', 'closed']);
+  assert.ok(answered < sent, 'every statement ran');
+  assert.deepEqual((await waiting).rows, [['1']]);
+});
+
+test('limits of a transaction that are longer than any timer', async () => {
+  const p = pooler({ idleInTransactionMs: 1e11, transactionMs: 1e11 });
+  const a = await Client.connect(p);
+  await take(a);
+  await new Promise((r) => setTimeout(r, 20));
+  assert.equal((await a.query('commit')).code, undefined);
+});
+
 test('nothing of a session reaches the next client', async () => {
   const p = pooler();
   const [a, b] = [await Client.connect(p), await Client.connect(p)];
@@ -342,6 +365,17 @@ test('startup parameters hold in every transaction of their client only', async 
   assert.ok((await a.query("set application_name = 'other'")).log.includes('S application_name=other'));
   assert.deepEqual((await a.query('commit')).log, ['C COMMIT', 'S application_name=ledger', 'Z I']);
   assert.deepEqual((await a.query('select 1')).log, ['T', 'D 1', 'C SELECT 1', 'Z I']);
+});
+
+test('a client whose startup parameters stopped being valid is disconnected', async () => {
+  const p = pooler();
+  const a = await Client.connect(p);
+  await a.query('create role app');
+  const b = await Client.connect(p, { options: '-c role=app' });
+  assert.deepEqual((await b.query('select current_user')).rows, [['app']]);
+  await a.query('drop role app');
+  assert.deepEqual((await b.query('select current_user')).log, ['E FATAL 22023 role "app" does not exist', 'closed']);
+  assert.deepEqual((await a.query('select current_user')).rows, [['postgres']]);
 });
 
 test('what would silently do nothing is refused before it runs', async () => {
@@ -652,6 +686,7 @@ test('a plain BEGIN does not take the session, the first statement does', async 
   for (const [sql, log] of [
     ['begin', ['C BEGIN', 'Z T']],
     ['BEGIN ISOLATION LEVEL REPEATABLE READ, READ ONLY;', ['C BEGIN', 'Z T']],
+    ['begin read write ,not deferrable isolation level serializable', ['C BEGIN', 'Z T']],
   ] as const) {
     assert.deepEqual((await a.query(sql)).log, log);
     assert.equal(metrics(p).active, null);
@@ -661,6 +696,18 @@ test('a plain BEGIN does not take the session, the first statement does', async 
   // What is not plain goes to Postgres, which knows better.
   assert.equal((await a.query('begin; set local work_mem = 1')).code, '22023');
   await a.query('rollback');
+  assert.deepEqual((await a.query('begin read writedeferrable')).log.at(-1), 'Z I');
+
+  // It looks plain, but this name is a keyword. The error comes with the first statement, which must not run.
+  for (const last of [pg.sync, frame('H')]) {
+    assert.equal((await a.query("begin; set local user.id = '7'")).status, 'T');
+    a.send(Client.extended('insert into t values (640, 1)'), last);
+    if (last !== pg.sync) a.send(pg.sync);
+    assert.deepEqual((await a.answer()).log, ['E ERROR 42601 syntax error at or near "user"', 'Z E']);
+    assert.equal((await a.query('select 1')).code, '25P02');
+    assert.deepEqual((await a.query('commit')).log, ['C ROLLBACK', 'Z I']);
+  }
+  assert.deepEqual((await a.query('select count(*) from t where id = 640')).rows, [['0']]);
 
   await a.query('begin isolation level serializable read only');
   assert.deepEqual((await a.query('show transaction_isolation')).rows, [['serializable']]);
