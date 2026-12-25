@@ -11,7 +11,8 @@ the test set is written, so a model cannot make the pod crash at each start.
 
 This runs the source of whoever can reach the port. In the browser that is the
 visitor, in the visitor's own page. Elsewhere it stays off unless MODEL_UPLOAD
-is true: checks and a time limit are not a sandbox.
+is true: checks and a time limit are not a sandbox. While it is off, nobody
+calls `refresh`, because the bucket holds the same kind of source.
 """
 
 import asyncio

@@ -75,7 +75,8 @@ class Service:
             await asyncio.wait([starting, stopping], return_when=asyncio.FIRST_COMPLETED)
             if starting.done():
                 worker, registry = starting.result()
-                background.append(asyncio.create_task(self._refresh(registry)))
+                if self._uploads:
+                    background.append(asyncio.create_task(self._refresh(registry)))
                 self._waiting = ""
                 log.info("ready", extra={"model": registry.active.id})
                 await worker.run()
@@ -98,7 +99,9 @@ class Service:
         self._waiting = "waiting for the state"
         self._velocity = VelocityStore(await KvBucket.open(js, "antifraud_velocity", megabytes=16, max_age=7 * DAY))
         self._registry = registry = Registry(await KvBucket.open(js, "antifraud_model", megabytes=2, max_age=0))
-        await eventually("model", registry.refresh)
+        if self._uploads:
+            # Otherwise the source in the bucket is never read: anyone who reaches the broker can write there.
+            await eventually("model", registry.refresh)
         spec = Consumer("PAYMENTS", SERVICE, "payments.requested", int(env("CONCURRENCY", "4")))
         await eventually(f"consumer {SERVICE}", partial(attach, js, spec))
         return Worker(nc, self.telemetry, spec, partial(self._handle, js), self._stop), registry

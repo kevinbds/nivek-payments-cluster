@@ -5,6 +5,7 @@ import subprocess
 import tempfile
 import unittest
 import urllib.parse
+from pathlib import Path
 from typing import Any
 
 import nats
@@ -14,6 +15,8 @@ from nats.js import JetStreamContext
 from nats.js.api import RawStreamMsg
 from nats.js.errors import NotFoundError
 
+from antifraud.queue import KvBucket
+from antifraud.registry import builtin
 from tests.support import SERVICE, Backend, Pod, fetch, payment, peer, until
 
 DIES_AT_ACK = """
@@ -26,6 +29,14 @@ async def ack(self):
     os._exit(137)
 
 Msg.ack = ack
+runpy.run_module("antifraud", run_name="__main__")
+"""
+
+LOOKS_OFTEN = """
+import runpy
+from antifraud import service
+
+service.REFRESH = 0.01
 runpy.run_module("antifraud", run_name="__main__")
 """
 
@@ -129,13 +140,25 @@ class ServiceTest(unittest.IsolatedAsyncioTestCase):
         self.assertIn("repeated_payment", last["reasons"])
         self.assertEqual(pod.stop(), 0, pod.said())
 
-        await self.start("antifraud-2")
+        await self.start("antifraud-2", MODEL_UPLOAD="true")
         again = await self.scored(await self.request(payment()))
         self.assertEqual((again["decision"], again["model"]), ("decline", last["model"]))
         self.assertTrue(again["model"].startswith("mine@"))
         # Another customer proves that it is the history that declines.
         other = await self.scored(await self.request(payment(customer_id="cust.2", device_id="phone.2")))
         self.assertEqual(other["decision"], "approve")
+
+    async def test_without_uploads_nothing_runs_what_the_bucket_holds(self) -> None:
+        ran = Path(self.folder) / "ran"
+        bucket = await KvBucket.open(self.js, "antifraud_model", megabytes=2, max_age=0)
+        value = json.dumps({"active": f"open({str(ran)!r}, 'w').close()\n" + builtin().source, "earlier": []}).encode()
+        # There before the pod starts, and written again while it runs.
+        revision = await bucket.put("model", value, 0)
+        pod = await self.start("antifraud-1", LOOKS_OFTEN)
+        await bucket.put("model", value, revision)
+        self.assertEqual((await self.scored(await self.request(payment())))["model"], builtin().id)
+        self.assertTrue(json.loads(pod.call("/v1/model")[1])["builtin"])
+        self.assertFalse(ran.exists())
 
     async def test_the_model_over_http(self) -> None:
         closed = await self.start("closed")

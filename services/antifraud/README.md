@@ -43,8 +43,8 @@ tenth of the honest payments. A model that passes and then fails with a real pay
 scored again. All replicas use the same model, and a restart keeps it.
 
 This runs the code of whoever reaches the port, so it is off unless `MODEL_UPLOAD` is `true`. The browser image turns it on: there the visitor
-runs their own code in their own page. The time limits stop a loop. They do not stop a single slow instruction such as `9**9**9`, and
-they are not a sandbox.
+runs their own code in their own page. While it is off, the pod uses the model of the image and does not read the bucket, even when it holds another
+model. The time limits stop a loop. They do not stop a single slow instruction such as `9**9**9`, and they are not a sandbox.
 
 ## Where the state lives
 
