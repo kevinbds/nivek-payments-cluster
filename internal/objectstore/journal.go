@@ -46,6 +46,7 @@ type journal struct {
 		Sync() error
 	}
 	size int64
+	last []byte // the last whole line, until trim
 	// broken is set when the file may hold something we did not mean to keep.
 	// Nothing is written after that: only a restart, which rereads it, helps.
 	broken error
@@ -96,12 +97,18 @@ func openJournal(path string, apply func(record) error) (*journal, error) {
 			return nil, err
 		}
 		j.size += int64(len(line))
+		j.last = line
 	}
 	return j, nil
 }
 
+// trim makes the journal durable as it was read. After a failed fsync Linux
+// keeps the line in memory and takes it for written, so that it can be read but
+// is not on the disk, and only writing it again gives Sync something to do.
 func (j *journal) trim() error {
-	return errors.Join(j.f.Truncate(j.size), j.f.Sync(), syncDir(filepath.Dir(j.path)))
+	_, err := j.f.WriteAt(j.last, j.size-int64(len(j.last)))
+	j.last = nil
+	return errors.Join(err, j.f.Truncate(j.size), j.f.Sync(), syncDir(filepath.Dir(j.path)))
 }
 
 func encodeLine(rec record) ([]byte, error) {

@@ -252,6 +252,51 @@ func TestFailedSync(t *testing.T) {
 	}
 }
 
+// written is what a disk gets of a file, as far as a Sync promises it.
+type written struct {
+	*os.File
+	pending, synced string
+}
+
+func (w *written) WriteAt(b []byte, at int64) (int, error) {
+	w.pending += fmt.Sprintf("%d:%s", at, b)
+	return w.File.WriteAt(b, at)
+}
+
+func (w *written) Sync() error {
+	w.synced = w.pending
+	return w.File.Sync()
+}
+
+// The line that TestFailedSync finds again may be only in memory.
+func TestLastLineIsWrittenAgain(t *testing.T) {
+	dir := t.TempDir()
+	s := open(t, dir)
+	at := s.journal.size
+	put(t, s, "k", "x")
+	_ = s.Close()
+	path := filepath.Join(dir, "index.log")
+	before, err := os.ReadFile(path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	j, err := openJournal(path, func(record) error { return nil })
+	if err != nil {
+		t.Fatal(err)
+	}
+	disk := &written{File: j.f.(*os.File)}
+	j.f = disk
+	if err := errors.Join(j.trim(), j.close()); err != nil {
+		t.Fatal(err)
+	}
+	if want := fmt.Sprintf("%d:%s", at, before[at:]); disk.synced != want {
+		t.Errorf("synced %q, want %q", disk.synced, want)
+	}
+	if after, _ := os.ReadFile(path); !bytes.Equal(after, before) {
+		t.Errorf("the journal is now %q, before %q", after, before)
+	}
+}
+
 // Two processes would sweep each other's blobs and overwrite each other's lines.
 func TestOneOwner(t *testing.T) {
 	dir := t.TempDir()
