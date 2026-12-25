@@ -7,6 +7,7 @@ import type { Device, Files } from '../../../runtime/src/volume.ts';
 const SECTOR = 4096;
 
 type Op = { at: number; bytes: Uint8Array } | { truncate: number };
+type Before = (call: 'write' | 'truncate' | 'flush') => void;
 
 export class FaultyDevice implements Device {
   /** What the process sees: the page cache of the operating system. */
@@ -14,9 +15,9 @@ export class FaultyDevice implements Device {
   /** What survives a power cut for sure. */
   readonly #device = new MemoryDevice();
   #unflushed: Op[] = [];
-  readonly #before: () => void;
+  readonly #before: Before;
 
-  constructor(before: () => void) {
+  constructor(before: Before) {
     this.#before = before;
   }
 
@@ -27,17 +28,17 @@ export class FaultyDevice implements Device {
     return this.#cache.read(into, options);
   }
   write(from: Uint8Array, { at }: { at: number }): number {
-    this.#before();
+    this.#before('write');
     this.#unflushed.push({ at, bytes: from.slice() });
     return this.#cache.write(from, { at });
   }
   truncate(size: number): void {
-    this.#before();
+    this.#before('truncate');
     this.#cache.truncate(size);
     this.#unflushed.push({ truncate: size });
   }
   flush(): void {
-    this.#before();
+    this.#before('flush');
     for (const op of this.#unflushed) apply(this.#device, op);
     this.#unflushed = [];
   }
@@ -82,8 +83,8 @@ export class FaultyFiles implements Files {
   readonly data: FaultyDevice;
   readonly logs: [FaultyDevice, FaultyDevice];
 
-  /** `before` runs ahead of every call that changes the disk. */
-  constructor(before: () => void) {
+  /** `before` runs ahead of every call that changes the disk, which fails if it throws. */
+  constructor(before: Before) {
     this.data = new FaultyDevice(before);
     this.logs = [new FaultyDevice(before), new FaultyDevice(before)];
   }

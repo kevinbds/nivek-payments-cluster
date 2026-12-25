@@ -31,6 +31,8 @@ export class PgData extends BaseFilesystem {
   readonly #handles = new Map<number, Handle>();
   #lastHandle = 0;
   #owed = false;
+  /** Why a flush failed. What it lost stays lost, although the next one may succeed. */
+  #broken: unknown = null;
 
   constructor(volume: Volume) {
     super();
@@ -135,7 +137,7 @@ export class PgData extends BaseFilesystem {
   close(fd: number): void {
     const { node } = this.#handle(fd);
     this.#handles.delete(fd);
-    this.#volume.release(node);
+    attempt(() => this.#volume.release(node));
   }
 
   read(fd: number, buffer: Uint8Array, offset: number, length: number, position: number): number {
@@ -151,8 +153,10 @@ export class PgData extends BaseFilesystem {
     // write the pages it describes. More log is the only thing that can go
     // ahead of a deferred flush.
     if (wal) this.stats.walBytes += length;
-    else this.settle();
-    attempt(() => this.#volume.write(node, bytes, position));
+    attempt(() => {
+      if (!wal) this.settle();
+      this.#volume.write(node, bytes, position);
+    });
     return length;
   }
 
@@ -217,13 +221,22 @@ export class PgData extends BaseFilesystem {
   }
 
   #change(f: (volume: Volume) => void): void {
-    this.settle();
-    attempt(() => f(this.#volume));
+    attempt(() => {
+      this.settle();
+      f(this.#volume);
+    });
   }
 
   #flush(): void {
+    if (this.#broken) throw this.#broken;
     const start = performance.now();
-    this.#volume.sync();
+    this.#owed = true;
+    try {
+      this.#volume.sync();
+    } catch (err) {
+      this.#broken = err;
+      throw err;
+    }
     this.#owed = false;
     this.stats.flushes++;
     this.stats.flushMs += performance.now() - start;
@@ -253,7 +266,7 @@ function fail(name: string): Error {
   return Object.assign(new Error(name), { code: errno[name] ?? errno['EIO'] });
 }
 
-/** Turns the errors of the volume into the numbers Emscripten expects. */
+/** Turns the errors of the volume into the numbers Emscripten expects. It would take any text for success. */
 function attempt<T>(f: () => T): T {
   try {
     return f();

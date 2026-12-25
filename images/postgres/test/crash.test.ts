@@ -95,3 +95,30 @@ test('a first boot that was interrupted starts over', async () => {
     await engine.close();
   }
 });
+
+test('a flush that fails once is an error, and the last one', async () => {
+  const { seed, blob } = await image;
+  let failing = false;
+  const files = new FaultyFiles((call) => {
+    if (!failing || call !== 'flush') return;
+    failing = false;
+    throw new DOMException('no room for a moment', 'QuotaExceededError');
+  });
+  const data = new PgData(Volume.mount(ordered(files)));
+  data.create(seed, blob);
+  const engine = await Engine.start(data, undefined, { shared_buffers: '512kB' });
+  // Larger than the cache, so the update writes pages, and each one waits for the log.
+  await engine.command("create table big as select g as id, 0 as v, repeat('x', 100) as note from generate_series(1, 5000) g");
+  await engine.command('checkpoint');
+  data.deferred = true;
+  failing = true;
+  await assert.rejects(engine.command('update big set v = 1'), /No space left on device/);
+  assert.equal(failing, false);
+  for (let i = 0; i < 2; i++) assert.throws(() => data.settle(), /no room for a moment/);
+
+  const left = files.afterKill();
+  await engine.close();
+  const next = await Engine.start(new PgData(Volume.mount(ordered(left))));
+  assert.deepEqual(await next.command('select v, count(*) from big group by v'), [['0', '5000']]);
+  await next.close();
+});
