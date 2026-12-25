@@ -205,7 +205,7 @@ class Worker:
         with self._telemetry.span(f"process {m.subject}", "consumer", attributes, parent=headers.get("traceparent")) as span:
             try:
                 if attempt > MAX_DELIVER:
-                    # Every delivery ended without an answer: the pod died each time.
+                    # The pods that tried it died, or could not write its dead letter.
                     raise Permanent(f"delivered {attempt - 1} times without an answer")
                 async with asyncio.timeout(ACK_WAIT * 0.9), self._room.take(alone=attempt >= SUSPECT):
                     await self._handle(m)
@@ -247,7 +247,7 @@ class Worker:
         try:
             await self._js.publish(f"dlq.{name}.{m.subject}", m.data, timeout=5, headers=dead)
         except (NatsError, OSError, TimeoutError) as err:
-            log.error("dead letter not written, retrying the message", extra={"err": repr(err)})
+            log.error("dead letter not written, retrying the message", extra={"subject": m.subject, "consumer": name, "err": repr(err), "cause": describe(cause)})
             await self._answer(m, m.nak(delay=30))
             return "retry"
         log.error("message is dead", extra={"subject": m.subject, "consumer": name, "attempts": meta.num_delivered, "err": describe(cause)})
