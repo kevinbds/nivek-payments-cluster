@@ -29,6 +29,7 @@ import (
 	"github.com/kevinbds/nivek-payments-cluster/internal/natsx"
 	"github.com/kevinbds/nivek-payments-cluster/internal/outbox"
 	"github.com/kevinbds/nivek-payments-cluster/internal/payments"
+	"github.com/kevinbds/nivek-payments-cluster/internal/pgxx"
 	"github.com/kevinbds/nivek-payments-cluster/internal/platform"
 	"go.opentelemetry.io/otel"
 	"go.opentelemetry.io/otel/attribute"
@@ -102,9 +103,9 @@ type leg struct {
 	amount  int64
 }
 
-var (
-	errRepeated = errors.New("already posted")
-	errFunds    = errors.New("insufficient_funds")
+const (
+	errRepeated = pgxx.Outcome("already posted")
+	errFunds    = pgxx.Outcome("insufficient_funds")
 )
 
 // OnApproved handles payments.approved.

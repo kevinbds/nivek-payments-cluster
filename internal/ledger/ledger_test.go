@@ -6,6 +6,7 @@ import (
 	"context"
 	"encoding/json"
 	"fmt"
+	"slices"
 	"strings"
 	"sync"
 	"testing"
@@ -19,8 +20,12 @@ import (
 	"github.com/kevinbds/nivek-payments-cluster/internal/pgxx"
 	"github.com/kevinbds/nivek-payments-cluster/internal/testkit"
 	"go.opentelemetry.io/otel"
+	"go.opentelemetry.io/otel/codes"
 	sdkmetric "go.opentelemetry.io/otel/sdk/metric"
 	"go.opentelemetry.io/otel/sdk/metric/metricdata"
+	sdktrace "go.opentelemetry.io/otel/sdk/trace"
+	"go.opentelemetry.io/otel/sdk/trace/tracetest"
+	"go.opentelemetry.io/otel/trace"
 	"uuid"
 )
 
@@ -28,8 +33,12 @@ import (
 // provider can be set only once.
 var reader = sdkmetric.NewManualReader()
 
+// spans has the traces that a test starts itself.
+var spans = tracetest.NewSpanRecorder()
+
 func TestMain(m *testing.M) {
 	otel.SetMeterProvider(sdkmetric.NewMeterProvider(sdkmetric.WithReader(reader)))
+	otel.SetTracerProvider(sdktrace.NewTracerProvider(sdktrace.WithSpanProcessor(spans), sdktrace.WithSampler(sdktrace.ParentBased(sdktrace.NeverSample()))))
 	m.Run()
 }
 
@@ -241,6 +250,38 @@ func TestSameMessageManyTimes(t *testing.T) {
 	deliver(t, replicas(t, 2), repeated)
 	if w := balanceOf(t, pool, "customer:ana:BRL"); w.balance != 1_000_000-9*1000 {
 		t.Fatalf("LAB_DISABLE_DEDUP protected the wallet: %+v", w)
+	}
+}
+
+// A queue delivers more than once and a wallet can be empty. A graph that shows
+// these as failures of the ledger hides the real ones.
+func TestExpectedOutcomesAreNoFailures(t *testing.T) {
+	spans.Reset()
+	pool := migrated(t)
+	ledger := replicas(t, 1)[0]
+	ctx := trace.ContextWithSpanContext(t.Context(), trace.NewSpanContext(trace.SpanContextConfig{TraceID: trace.TraceID{1}, SpanID: trace.SpanID{1}, TraceFlags: trace.FlagsSampled}))
+	failed := func() (names []string) {
+		for _, s := range spans.Ended() {
+			if s.Status().Code == codes.Error {
+				names = append(names, s.Name())
+			}
+		}
+		return names
+	}
+	paid, refused := approved("ana", "shop", 1000), approved("ana", "shop", 1<<40)
+	for _, m := range []natsx.Message{paid, paid, refused, refused} {
+		if err := ledger.OnApproved(ctx, m); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if len(spans.Ended()) == 0 || len(failed()) > 0 {
+		t.Fatalf("%d spans, failed: %q", len(spans.Ended()), failed())
+	}
+	if _, err := pool.Exec(ctx, "drop table ledger.entries"); err != nil {
+		t.Fatal(err)
+	}
+	if err := ledger.OnApproved(ctx, approved("ana", "shop", 1)); err == nil || !slices.Contains(failed(), "postgres batch") {
+		t.Fatalf("%v, failed: %q", err, failed())
 	}
 }
 

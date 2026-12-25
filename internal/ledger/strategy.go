@@ -10,6 +10,7 @@ import (
 	"github.com/jackc/pgx/v5/pgconn"
 	"github.com/kevinbds/nivek-payments-cluster/internal/outbox"
 	"github.com/kevinbds/nivek-payments-cluster/internal/payments"
+	"github.com/kevinbds/nivek-payments-cluster/internal/pgxx"
 	"go.opentelemetry.io/otel/attribute"
 	"go.opentelemetry.io/otel/metric"
 )
@@ -111,7 +112,7 @@ func (l *Ledger) post(ctx context.Context, t transfer) error {
 }
 
 // errStale means that an account changed after the optimistic strategy read it.
-var errStale = errors.New("the account changed meanwhile")
+const errStale = pgxx.Outcome("the account changed meanwhile")
 
 // raceOf names the race behind an error, or returns "" when trying again
 // would not help.

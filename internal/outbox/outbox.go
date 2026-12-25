@@ -25,7 +25,6 @@ import (
 	"github.com/kevinbds/nivek-payments-cluster/internal/platform"
 	"go.opentelemetry.io/otel"
 	"go.opentelemetry.io/otel/attribute"
-	"go.opentelemetry.io/otel/codes"
 	"go.opentelemetry.io/otel/propagation"
 	"go.opentelemetry.io/otel/trace"
 	"uuid"
@@ -108,8 +107,7 @@ func (t *Tx) Flush(ctx context.Context) (err error) {
 		attribute.String("db.query.text", strings.Join(statements, ";\n"))))
 	defer span.End()
 	if err = t.SendBatch(ctx, &batch).Close(); err != nil {
-		span.RecordError(err)
-		span.SetStatus(codes.Error, err.Error())
+		pgxx.Fail(span, err)
 	}
 	return err
 }

@@ -174,7 +174,7 @@ func (p *Processor) OnLedger(ctx context.Context, m natsx.Message) error {
 }
 
 // errRepeated rolls back a transaction that had nothing to do.
-var errRepeated = errors.New("already done")
+const errRepeated = pgxx.Outcome("already done")
 
 // change locks a payment and runs f on it. reached are the statuses to count
 // when it commits.

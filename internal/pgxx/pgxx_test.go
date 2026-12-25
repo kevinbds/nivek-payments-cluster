@@ -5,9 +5,11 @@ package pgxx_test
 import (
 	"bytes"
 	"context"
+	"errors"
 	"fmt"
 	"log/slog"
 	"os"
+	"slices"
 	"strings"
 	"sync"
 	"testing"
@@ -71,6 +73,30 @@ func TestSpans(t *testing.T) {
 	}
 	if len(names) != 2 || names[0] != "postgres select" {
 		t.Fatalf("%q", names)
+	}
+}
+
+// A transaction that ends as planned must not look like a failure in the graph
+// of services. One that the database refused must.
+func TestOutcomeIsNoFailure(t *testing.T) {
+	pool, spans := open(t)
+	ctx, request := otel.Tracer("test").Start(t.Context(), "request")
+	defer request.End()
+	const repeated = pgxx.Outcome("already done")
+	if err := pgxx.InTx(ctx, pool, pgx.TxOptions{}, func(pgx.Tx) error { return fmt.Errorf("later: %w", repeated) }); !errors.Is(err, repeated) {
+		t.Fatal(err)
+	}
+	if err := pgxx.InTx(ctx, pool, pgx.TxOptions{}, func(tx pgx.Tx) error { _, err := tx.Exec(ctx, "select 1/0"); return err }); err == nil {
+		t.Fatal("no error")
+	}
+	var got []string
+	for _, s := range spans.Ended() {
+		if s.Name() == "transaction" {
+			got = append(got, s.Status().Code.String())
+		}
+	}
+	if !slices.Equal(got, []string{"Unset", "Error"}) {
+		t.Fatal(got)
 	}
 }
 

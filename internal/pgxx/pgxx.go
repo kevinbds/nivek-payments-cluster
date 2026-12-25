@@ -76,6 +76,22 @@ func Ready(pool *pgxpool.Pool) func(context.Context) error {
 	}
 }
 
+// Outcome is an error that undoes a transaction as planned, such as a repeated
+// message or a wallet without money. Its span does not count as a failure.
+type Outcome string
+
+func (o Outcome) Error() string { return string(o) }
+
+// Fail marks a span with the error that ended it.
+func Fail(span trace.Span, err error) {
+	if o, ok := errors.AsType[Outcome](err); ok {
+		span.SetAttributes(attribute.String("outcome", string(o)))
+		return
+	}
+	span.RecordError(err)
+	span.SetStatus(codes.Error, err.Error())
+}
+
 // InTx runs f in a transaction and retries when Postgres asks for it
 // (serialization failure or deadlock). f must not have effects outside tx.
 //
@@ -87,8 +103,7 @@ func InTx(ctx context.Context, pool *pgxpool.Pool, opts pgx.TxOptions, f func(pg
 		ctx, span = otel.Tracer(scope).Start(ctx, "transaction")
 		defer func() {
 			if err != nil {
-				span.RecordError(err)
-				span.SetStatus(codes.Error, err.Error())
+				Fail(span, err)
 			}
 			span.End()
 		}()
@@ -157,8 +172,7 @@ func (t queryTracer) TraceQueryEnd(ctx context.Context, _ *pgx.Conn, d pgx.Trace
 	}
 	span := trace.SpanFromContext(ctx)
 	if d.Err != nil && !errors.Is(d.Err, pgx.ErrNoRows) {
-		span.RecordError(d.Err)
-		span.SetStatus(codes.Error, d.Err.Error())
+		Fail(span, d.Err)
 	}
 	if d.CommandTag.Select() {
 		span.SetAttributes(attribute.Int64("db.response.returned_rows", d.CommandTag.RowsAffected()))
