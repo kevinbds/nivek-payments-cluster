@@ -39,7 +39,12 @@ type record struct {
 // disk is a commit; everything else in the store can be rebuilt or thrown away.
 type journal struct {
 	path string
-	f    *os.File
+	f    interface { // an *os.File, or one that fails in the tests
+		io.WriterAt
+		io.Closer
+		Truncate(size int64) error
+		Sync() error
+	}
 	size int64
 	// broken is set when the file may hold something we did not mean to keep.
 	// Nothing is written after that: only a restart, which rereads it, helps.
@@ -49,6 +54,8 @@ type journal struct {
 var (
 	errCorrupt = errors.New("journal is corrupt")
 	errUnknown = errors.New("journal has a line that this version does not understand, a newer one may have written it")
+	// errUncertain comes with a write that the next Open may find or not.
+	errUncertain = errors.New("journal may hold this write or not")
 )
 
 // openJournal replays every record. A line cut short by a crash stays in the
@@ -127,7 +134,8 @@ func decodeLine(line []byte) (rec record, whole bool, err error) {
 	return rec, true, nil
 }
 
-// append returns after the record is on disk.
+// append returns after the record is on disk. With errUncertain it may be there
+// too, and any other error means that it is not.
 func (j *journal) append(rec record) error {
 	if j.broken != nil {
 		return j.broken
@@ -138,17 +146,21 @@ func (j *journal) append(rec record) error {
 	}
 	if _, err := j.f.WriteAt(line, j.size); err != nil {
 		if undo := j.f.Truncate(j.size); undo != nil {
-			j.broken = fmt.Errorf("journal is read-only: %w", errors.Join(err, undo))
+			return j.fail(errors.Join(err, undo))
 		}
 		return err
 	}
 	if err := j.f.Sync(); err != nil {
 		// After a failed fsync nobody knows what the disk holds.
-		j.broken = fmt.Errorf("journal is read-only: %w", err)
-		return err
+		return j.fail(err)
 	}
 	j.size += int64(len(line))
 	return nil
+}
+
+func (j *journal) fail(err error) error {
+	j.broken = fmt.Errorf("journal is read-only: %w", err)
+	return fmt.Errorf("%w: %w", errUncertain, err)
 }
 
 // rewrite replaces the file with only the records given.

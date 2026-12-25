@@ -16,6 +16,7 @@ import (
 	"os/exec"
 	"path/filepath"
 	"strings"
+	"syscall"
 	"testing"
 )
 
@@ -180,6 +181,73 @@ func TestRefusesToForget(t *testing.T) {
 	}
 	if _, err := Open(dir); !errors.Is(err, errCorrupt) || blobs(t, dir) != 2 {
 		t.Errorf("no journal: %v, %d blobs", err, blobs(t, dir))
+	}
+}
+
+// failingSync is a disk that takes every write and cannot promise to keep it.
+type failingSync struct{ *os.File }
+
+func (failingSync) Sync() error { return syscall.EIO }
+
+func breakJournal(s *Store) { s.journal.f = failingSync{s.journal.f.(*os.File)} }
+
+// After a failed fsync the line may be on the disk or not. The next Open finds
+// the new content or the old one, and never a name without its bytes.
+func TestFailedSync(t *testing.T) {
+	for _, kept := range []bool{true, false} {
+		for name, write := range map[string]func(s *Store, id string) error{
+			"put": func(s *Store, _ string) error {
+				_, err := s.Put(t.Context(), "lake", "k", "", strings.NewReader("new"), Condition{})
+				return err
+			},
+			"part": func(s *Store, id string) error {
+				_, err := s.PutPart(t.Context(), "lake", "big", id, 1, strings.NewReader("new"))
+				return err
+			},
+		} {
+			dir := t.TempDir()
+			s := open(t, dir)
+			put(t, s, "k", "old")
+			id, err := s.CreateUpload("lake", "big", "")
+			if err != nil {
+				t.Fatal(err)
+			}
+			if _, err := s.PutPart(t.Context(), "lake", "big", id, 1, strings.NewReader("old")); err != nil {
+				t.Fatal(err)
+			}
+			size := s.journal.size
+			breakJournal(s)
+			if err := write(s, id); !errors.Is(err, syscall.EIO) {
+				t.Fatalf("%s: %v", name, err)
+			}
+			if err := write(s, id); err == nil || !strings.Contains(err.Error(), "journal is read-only") {
+				t.Fatalf("%s after the failure: %v", name, err)
+			}
+			_ = s.Close()
+			want := "new"
+			if !kept {
+				want = "old"
+				if err := os.Truncate(filepath.Join(dir, "index.log"), size); err != nil {
+					t.Fatal(err)
+				}
+			}
+			s = open(t, dir)
+			parts, err := s.Parts("lake", "big", id)
+			if err != nil || len(parts) != 1 {
+				t.Fatalf("%s: %v, %v", name, parts, err)
+			}
+			got := content(t, s, "k")
+			if name == "part" {
+				b, err := os.ReadFile(s.blobPath(parts[0].Blob.ID))
+				if err != nil {
+					t.Fatal(err)
+				}
+				got = string(b)
+			}
+			if got != want || blobs(t, dir) != 2 {
+				t.Errorf("%s, line kept %v: %q with %d blobs, want %q with 2", name, kept, got, blobs(t, dir), want)
+			}
+		}
 	}
 }
 

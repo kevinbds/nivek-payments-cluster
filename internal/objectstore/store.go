@@ -354,6 +354,14 @@ func (s *Store) writeBlob(ctx context.Context, body io.Reader) (b blob, sum []by
 	return b, h.Sum(nil), nil
 }
 
+// dropUnnamed removes the blob of a write that failed. When the journal may name
+// it after all, it stays for the next Open, which knows.
+func (s *Store) dropUnnamed(b blob, failure error) {
+	if !errors.Is(failure, errUncertain) {
+		_ = os.Remove(s.blobPath(b.ID))
+	}
+}
+
 type ctxReader struct {
 	ctx context.Context
 	io.Reader
@@ -446,7 +454,7 @@ func (s *Store) Put(ctx context.Context, bucketName, key, contentType string, bo
 	}
 	o := &Object{Key: key, Size: b.Size, ETag: hex.EncodeToString(sum), Modified: time.Now().UnixMilli(), Type: contentType, Blobs: []blob{b}}
 	if err := s.commitRecord(record{Bucket: bucketName, Put: o}, func() error { return s.check(bucketName, key, c) }); err != nil {
-		_ = os.Remove(s.blobPath(b.ID))
+		s.dropUnnamed(b, err)
 		return nil, err
 	}
 	return o, nil
@@ -668,7 +676,7 @@ func (s *Store) PutPart(ctx context.Context, bucketName, key, id string, number 
 	p := &part{Number: number, ETag: hex.EncodeToString(sum), Blob: b}
 	err = s.commitRecord(record{UploadID: id, Part: p}, func() error { _, err := s.findUpload(id, bucketName, key); return err })
 	if err != nil {
-		_ = os.Remove(s.blobPath(b.ID))
+		s.dropUnnamed(b, err)
 	}
 	return p.ETag, err
 }
