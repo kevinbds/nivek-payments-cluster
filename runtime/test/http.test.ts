@@ -119,6 +119,19 @@ test('answers that end in every legal way', async () => {
   assert.deepEqual(await ask('HTTP/1.1 200\r\nContent-Length: 10\r\n\r\n', 'HEAD'), [200, '', '']);
 });
 
+test('a status carries its usual name unless the handler gives another', async () => {
+  const { client, server } = pair();
+  serve(server, 8080, (req) => {
+    const [, status, statusText = ''] = req.url.pathname.split('/');
+    return new Response(null, { status: Number(status), statusText });
+  });
+  const ask = async (path: string) => (await request(client, 'server', path)).statusText;
+  assert.equal(await ask('/200'), 'OK');
+  assert.equal(await ask('/404'), 'Not Found');
+  assert.equal(await ask('/200/Fine'), 'Fine');
+  assert.equal(await ask('/599'), '');
+});
+
 test('answers that are cut are errors', async () => {
   for (const answer of [
     '',

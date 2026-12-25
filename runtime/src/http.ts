@@ -12,6 +12,30 @@ import type { PodNet } from './types.ts';
 
 const MAX_HEAD = 64 << 10;
 const NO_BODY = new Set([204, 205, 304]);
+/** What a status is called when the handler does not say. An unknown one goes without a name, which HTTP/1.1 allows. */
+const REASONS: Readonly<Record<number, string>> = {
+  200: 'OK',
+  201: 'Created',
+  202: 'Accepted',
+  204: 'No Content',
+  206: 'Partial Content',
+  304: 'Not Modified',
+  400: 'Bad Request',
+  403: 'Forbidden',
+  404: 'Not Found',
+  405: 'Method Not Allowed',
+  408: 'Request Timeout',
+  409: 'Conflict',
+  413: 'Content Too Large',
+  422: 'Unprocessable Content',
+  429: 'Too Many Requests',
+  431: 'Request Header Fields Too Large',
+  500: 'Internal Server Error',
+  501: 'Not Implemented',
+  502: 'Bad Gateway',
+  503: 'Service Unavailable',
+  504: 'Gateway Timeout',
+};
 const encoder = new TextEncoder();
 const decoder = new TextDecoder();
 
@@ -206,7 +230,7 @@ async function respond(stream: Stream, method: string, res: Response, keep: bool
     if (res.body === null) headers.set('content-length', '0');
     else headers.set('transfer-encoding', 'chunked');
   }
-  await stream.write(encodeHead(`HTTP/1.1 ${res.status} ${res.statusText || 'Status'}`, headers));
+  await stream.write(encodeHead(`HTTP/1.1 ${res.status} ${res.statusText || (REASONS[res.status] ?? '')}`, headers));
   if (empty || !res.body) {
     await res.body?.cancel();
   } else {
