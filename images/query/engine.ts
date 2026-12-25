@@ -507,8 +507,8 @@ export class Engine {
         if (this.#pages.exceeded) throw new TooMuchData(this.#pages.limitBytes);
         if (!this.#pages.faulted) {
           if (this.#timeZones || !(err instanceof SqlError) || !/TIME ZONE|icu/i.test(err.message)) throw err;
-          this.#timeZones = true;
           await this.#duck.loadTimeZones();
+          this.#timeZones = true;
           continue;
         }
       }

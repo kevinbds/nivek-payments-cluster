@@ -4,7 +4,7 @@
 import '../as-browser.ts';
 import assert from 'node:assert/strict';
 import { execFile, spawn, type ChildProcess } from 'node:child_process';
-import { cp, mkdir, readFile } from 'node:fs/promises';
+import { cp, mkdir, readFile, rename } from 'node:fs/promises';
 import { createServer, request as forward, type IncomingMessage, type Server, type ServerResponse } from 'node:http';
 import type { AddressInfo } from 'node:net';
 import path from 'node:path';
@@ -74,7 +74,7 @@ class Pod {
     this.#proxy = proxy;
   }
 
-  static async start(sample: string[], env: Record<string, string> = {}): Promise<Pod> {
+  static async start(sample: string[], env: Record<string, string> = {}, assets = path.join(work, 'assets')): Promise<Pod> {
     const store = spawn(path.join(work, 'sample'), sample, { stdio: ['pipe', 'pipe', 'inherit'] });
     const [, target = ''] = await line(store, 'stdout', /"url":"([^"]+)"/);
     let pod: Pod | undefined;
@@ -89,7 +89,7 @@ class Pod {
       req.pipe(out);
     });
     await new Promise<void>((resolve) => proxy.listen(0, '127.0.0.1', resolve));
-    const node = spawn(process.execPath, [path.join(root, 'images/query/node.ts'), path.join(work, 'assets')], {
+    const node = spawn(process.execPath, [path.join(root, 'images/query/node.ts'), assets], {
       stdio: ['ignore', 'ignore', 'pipe'],
       env: { ...process.env, AWS_ACCESS_KEY_ID: '', AWS_SECRET_ACCESS_KEY: '', S3_ENDPOINT: `http://127.0.0.1:${(proxy.address() as AddressInfo).port}`, PORT: '0', ...env },
     });
@@ -453,12 +453,24 @@ describe('query', () => {
   });
 });
 
-describe('query with an object store that fails', () => {
+describe('query with files and an object store that fail', () => {
+  const assets = path.join(work, 'assets-of-the-failures');
   let pod: Pod;
   before(async () => {
-    pod = await Pod.start(['-rows', '12000', '-files', '12', '-days', '12']);
+    await cp(path.join(work, 'assets'), assets, { recursive: true });
+    pod = await Pod.start(['-rows', '12000', '-files', '12', '-days', '12'], {}, assets);
   });
   after(() => pod?.close());
+
+  // The first one here: later queries need the time zones too.
+  test('time zones that did not load once are loaded by the next query', async () => {
+    const file = path.join(assets, 'icu.duckdb_extension.wasm');
+    const sql = "select '2024-10-04 10:00:00Z'::timestamptz::date";
+    await rename(file, `${file}.gone`);
+    assert.equal((await pod.query(sql)).status, 500);
+    await rename(`${file}.gone`, file);
+    assert.deepEqual(await pod.rows(sql), [['2024-10-04']]);
+  });
 
   for (const [name, fault] of Object.entries<Fault>({
     'an error': (_req, res) => (res.writeHead(503).end('<Error><Code>SlowDown</Code></Error>'), true),
