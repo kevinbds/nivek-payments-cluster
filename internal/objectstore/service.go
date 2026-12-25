@@ -33,5 +33,21 @@ func run(ctx context.Context, _ []string) error {
 		}
 	}
 	h := Handler{Store: store, Credentials: s3.Credentials{AccessKey: os.Getenv("AWS_ACCESS_KEY_ID"), SecretKey: os.Getenv("AWS_SECRET_ACCESS_KEY")}}
-	return errors.Join(service.ServeHTTP(ctx, platform.PortHTTP, h, nil), store.Close())
+	return errors.Join(serveUntilBroken(ctx, h), store.Close())
+}
+
+// serveUntilBroken also ends when the journal fails. From then on every write
+// would get an error, and only a new process, which rereads the journal, helps.
+func serveUntilBroken(ctx context.Context, h Handler) error {
+	ctx, stop := context.WithCancel(ctx)
+	defer stop()
+	served := make(chan error, 1)
+	go func() { served <- service.ServeHTTP(ctx, platform.PortHTTP, h, nil) }()
+	select {
+	case err := <-served:
+		return err
+	case err := <-h.Store.journal.failed:
+		stop()
+		return errors.Join(err, <-served)
+	}
 }

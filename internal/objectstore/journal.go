@@ -49,6 +49,7 @@ type journal struct {
 	// broken is set when the file may hold something we did not mean to keep.
 	// Nothing is written after that: only a restart, which rereads it, helps.
 	broken error
+	failed chan error // gets the reason, once
 }
 
 var (
@@ -65,7 +66,7 @@ func openJournal(path string, apply func(record) error) (*journal, error) {
 	if err != nil {
 		return nil, err
 	}
-	j := &journal{path: path, f: f}
+	j := &journal{path: path, f: f, failed: make(chan error, 1)}
 	r := bufio.NewReaderSize(f, 64<<10)
 	for {
 		line, err := r.ReadBytes('\n')
@@ -160,6 +161,7 @@ func (j *journal) append(rec record) error {
 
 func (j *journal) fail(err error) error {
 	j.broken = fmt.Errorf("journal is read-only: %w", err)
+	j.failed <- j.broken
 	return fmt.Errorf("%w: %w", errUncertain, err)
 }
 
