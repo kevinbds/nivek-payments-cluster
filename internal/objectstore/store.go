@@ -131,16 +131,8 @@ func Open(dir string) (_ *Store, err error) {
 		_ = j.close()
 		return nil, err
 	}
-	for range s.live() {
-		records--
-	}
-	s.garbage = records
-	for _, u := range s.uploads {
-		if time.Since(time.UnixMilli(u.Started)) > uploadTTL {
-			err = errors.Join(err, s.AbortUpload(u.Bucket, u.Key, u.ID))
-		}
-	}
-	if err := errors.Join(err, s.compact(), s.sweep()); err != nil {
+	s.garbage = records - s.countLive()
+	if err := errors.Join(s.expireUploads(), s.compact(), s.sweep()); err != nil {
 		_ = j.close()
 		return nil, err
 	}
@@ -256,16 +248,21 @@ func (s *Store) live() func(yield func(record) bool) {
 	}
 }
 
+// countLive is how many records live yields, without going through them.
+func (s *Store) countLive() int {
+	n := len(s.buckets) + len(s.uploads)
+	for _, b := range s.buckets {
+		n += len(b.keys)
+	}
+	for _, u := range s.uploads {
+		n += len(u.parts)
+	}
+	return n
+}
+
 // compact rewrites the journal once most of it is history.
 func (s *Store) compact() error {
-	if s.garbage < 1000 {
-		return nil
-	}
-	live := 0
-	for range s.live() {
-		live++
-	}
-	if s.garbage < 2*live {
+	if s.garbage < 1000 || s.garbage < 2*s.countLive() {
 		return nil
 	}
 	if err := s.journal.rewrite(s.live()); err != nil {
@@ -665,10 +662,33 @@ func (s *Store) List(bucketName, prefix, delimiter, after, token string, limit i
 	return p, nil
 }
 
-// CreateUpload starts a multipart upload, which survives a restart.
+// CreateUpload starts a multipart upload, which survives a restart. It also ends
+// the abandoned ones, so that they cannot pile up while the store runs.
 func (s *Store) CreateUpload(bucketName, key, contentType string) (string, error) {
+	if err := s.expireUploads(); err != nil {
+		return "", err
+	}
 	u := &upload{ID: randomID(), Bucket: bucketName, Key: key, Type: validText(contentType), Started: time.Now().UnixMilli()}
 	return u.ID, s.commitRecord(record{Upload: u}, func() error { return s.check(bucketName, key, Condition{}) })
+}
+
+func (s *Store) expireUploads() error {
+	var old []*upload
+	s.mu.RLock()
+	for _, u := range s.uploads {
+		if time.Since(time.UnixMilli(u.Started)) > uploadTTL {
+			old = append(old, u)
+		}
+	}
+	s.mu.RUnlock()
+	var failed error
+	for _, u := range old {
+		// Its client, or another request like this one, may have ended it.
+		if err := s.AbortUpload(u.Bucket, u.Key, u.ID); !errors.Is(err, ErrNoSuchUpload) {
+			failed = errors.Join(failed, err)
+		}
+	}
+	return failed
 }
 
 func (s *Store) findUpload(id, bucketName, key string) (*upload, error) {

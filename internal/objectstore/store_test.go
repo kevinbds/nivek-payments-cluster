@@ -18,6 +18,7 @@ import (
 	"strings"
 	"syscall"
 	"testing"
+	"time"
 )
 
 func open(t *testing.T, dir string) *Store {
@@ -321,6 +322,47 @@ func TestUploadSurvivesRestart(t *testing.T) {
 	b := make([]byte, 4)
 	if _, err := io.ReadFull(r, b); err != nil || string(b) != "o wo" {
 		t.Fatalf("read across parts: %q, %v", b, err)
+	}
+}
+
+// The parts of an upload that nobody finishes go when the next upload starts, not
+// only when the store does.
+func TestAbandonedUpload(t *testing.T) {
+	dir := t.TempDir()
+	s := open(t, dir)
+	put(t, s, "k", "x")
+	var ids []string
+	for _, age := range []time.Duration{uploadTTL + time.Hour, uploadTTL - time.Hour} {
+		id, err := s.CreateUpload("lake", "big", "")
+		if err != nil {
+			t.Fatal(err)
+		}
+		for n := range 3 {
+			if _, err := s.PutPart(t.Context(), "lake", "big", id, n+1, strings.NewReader("part")); err != nil {
+				t.Fatal(err)
+			}
+		}
+		s.uploads[id].Started = time.Now().Add(-age).UnixMilli()
+		ids = append(ids, id)
+	}
+	if _, err := s.CreateUpload("lake", "other", ""); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := s.Parts("lake", "big", ids[0]); !errors.Is(err, ErrNoSuchUpload) {
+		t.Errorf("the old upload: %v", err)
+	}
+	if parts, err := s.Parts("lake", "big", ids[1]); err != nil || len(parts) != 3 {
+		t.Errorf("the recent upload: %v, %v", parts, err)
+	}
+	if n := blobs(t, dir); n != 1+3 {
+		t.Errorf("%d blobs, want 4", n)
+	}
+	records := 0
+	for range s.live() {
+		records++
+	}
+	if n := s.countLive(); n != records || n != 1+1+2+3 {
+		t.Errorf("%d records are live, countLive says %d", records, n)
 	}
 }
 
