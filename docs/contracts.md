@@ -110,12 +110,20 @@ heap, which no page can limit. PGlite answers with an SQL error when its memory 
 ```ts
 class Cluster extends EventTarget {
   static start(opts: { baseUrl: string; manifests: string;        // baseUrl on the origin of the page; empty manifests keep the saved state
-                       controlPlane?: Partial<PodSpec>; onpod?: (e: PodEvent) => void }): Promise<Cluster>;
+                       controlPlane?: Partial<PodSpec>; onpod?: (e: PodEvent) => void;
+                       signal?: AbortSignal }): Promise<Cluster>;             // the signal gives up a start that did not resolve yet
   fetch(service: string, path: string, init?: RequestInit): Promise<Response>;  // real HTTP/1.1 over the pod network
   kill(pod: string): Promise<void>;
-  stop(): Promise<void>;
+  stop(graceMs?: number): Promise<void>;                                      // 5000 when left out
 }
 ```
+
+- `pod` is a `CustomEvent` whose `detail` is a `PodEvent`, the same that `onpod` receives. `error` is an `ErrorEvent`: the kernel
+  worker broke, and nothing else announces it.
+- `fetch` uses `method`, `headers`, `body` and `signal` of its `init` and ignores the rest. It never follows a redirect. A `ReadableStream`
+  and a `Blob` are sent as they are read. Read or cancel the body of every answer: a large one holds back the pod that sends it until then.
+- `stop` ends the control plane, then the pods without a volume, then the others. Each of the three groups has `graceMs` to end by itself.
+- The types are in `client.d.ts`, next to `client.js`.
 
 Volumes live in OPFS, one directory per claim, and survive pod restarts and page reloads. A volume has one writer: a second pod waits
 for it and then fails with a clear message. The same is true for the whole cluster, which runs in one tab at a time.

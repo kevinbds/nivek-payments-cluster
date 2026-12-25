@@ -16,6 +16,8 @@ export interface ClusterOptions {
   controlPlane?: Partial<PodSpec>;
   /** Sees every event, including the ones before `start` resolves. */
   onpod?: (event: PodEvent) => void;
+  /** Gives up a start: everything that runs ends and `start` rejects with the reason. Nothing happens once it resolved. */
+  signal?: AbortSignal;
 }
 
 const CONTROL_PLANE: PodSpec = {
@@ -30,6 +32,18 @@ const CONTROL_PLANE: PodSpec = {
 
 /** Fired as `pod` for everything that happens to a pod, log lines included. `error` means that the kernel broke. */
 export type ClusterEvent = CustomEvent<PodEvent>;
+
+interface ClusterEvents {
+  pod: ClusterEvent;
+  error: ErrorEvent;
+}
+
+export interface Cluster {
+  addEventListener<T extends keyof ClusterEvents>(type: T, listener: (event: ClusterEvents[T]) => void, options?: boolean | AddEventListenerOptions): void;
+  addEventListener(type: string, listener: EventListenerOrEventListenerObject | null, options?: boolean | AddEventListenerOptions): void;
+  removeEventListener<T extends keyof ClusterEvents>(type: T, listener: (event: ClusterEvents[T]) => void, options?: boolean | EventListenerOptions): void;
+  removeEventListener(type: string, listener: EventListenerOrEventListenerObject | null, options?: boolean | EventListenerOptions): void;
+}
 
 export class Cluster extends EventTarget {
   readonly #kernel: Worker;
@@ -53,28 +67,35 @@ export class Cluster extends EventTarget {
 
   /** Resolves when the control plane answers and accepted the manifests. */
   static async start(options: ClusterOptions): Promise<Cluster> {
+    const { onpod, signal } = options;
+    signal?.throwIfAborted();
     const baseUrl = new URL(options.baseUrl, document.baseURI);
     if (!baseUrl.pathname.endsWith('/')) baseUrl.pathname += '/';
     const cluster = new Cluster(baseUrl.href);
-    const { onpod } = options;
-    if (onpod) cluster.addEventListener('pod', (e) => onpod((e as ClusterEvent).detail));
+    if (onpod) cluster.addEventListener('pod', (e) => onpod(e.detail));
+    const onabort = (): void => cluster.#started.reject(signal?.reason);
+    signal?.addEventListener('abort', onabort);
     try {
       cluster.#send({ t: 'start', uid: 'page', controlPlane: { ...CONTROL_PLANE, ...options.controlPlane } });
       await cluster.#started.promise;
-      await cluster.#ready();
+      await cluster.#ready(signal);
       if (options.manifests.trim() !== '') {
         const res = await cluster.fetch('control-plane', '/api/manifests', {
           method: 'PUT',
           headers: { 'content-type': 'application/yaml' },
           body: options.manifests,
+          signal: signal ?? null,
         });
         if (!res.ok) throw new Error(`manifests refused: ${await res.text()}`);
         await res.body?.cancel();
       }
       return cluster;
     } catch (err) {
+      // Takes the pods with it and frees the lock, so another start can follow at once.
       cluster.#kernel.terminate();
       throw err;
+    } finally {
+      signal?.removeEventListener('abort', onabort);
     }
   }
 
@@ -106,17 +127,19 @@ export class Cluster extends EventTarget {
     return this.#stopped;
   }
 
-  async #ready(): Promise<void> {
+  async #ready(signal?: AbortSignal): Promise<void> {
     let last: unknown;
     const deadline = AbortSignal.timeout(60_000);
+    const either = signal ? AbortSignal.any([signal, deadline]) : deadline;
     while (!deadline.aborted) {
       try {
-        const res = await this.fetch('control-plane', '/readyz', { signal: deadline });
+        const res = await this.fetch('control-plane', '/readyz', { signal: either });
         last = new Error(`${res.status} ${await res.text()}`);
         if (res.ok) return;
       } catch (err) {
         last = err;
       }
+      signal?.throwIfAborted();
       await new Promise((resolve) => setTimeout(resolve, 50));
     }
     throw new Error('the control plane did not become ready', { cause: last });

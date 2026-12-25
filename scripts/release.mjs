@@ -2,6 +2,7 @@
 // host can serve:
 //
 //   client.js, kernel.js, pod.js, wasm_exec.js, images/   what build.mjs made
+//   client.d.ts      the types of client.js
 //   manifests.yaml   everything in deploy/base, to give to Cluster.start
 //   source/          the code inside the images and the manifests, at the paths that
 //                    code.file.path has in a span; index.json lists them, because
@@ -21,7 +22,7 @@ const root = path.resolve(import.meta.dirname, '..');
 export const PART = 20 << 20;
 
 const RUNTIME = ['client.js', 'kernel.js', 'pod.js', 'wasm_exec.js', 'images'];
-const ADDED = ['manifests.yaml', 'source', 'LICENSES.txt'];
+const ADDED = ['client.d.ts', 'manifests.yaml', 'source', 'LICENSES.txt'];
 /** What is worth reading. The inputs of an image may also have models and test data. */
 const CODE = /\.(go|ts|py|sql|yaml|txt)$/;
 
@@ -40,6 +41,7 @@ export async function goSources(pkg) {
  */
 export async function finish(out, images, contents, manifests = path.join(root, 'deploy/base')) {
   for (const f of await readdir(out)) if (!RUNTIME.includes(f)) await rm(path.join(out, f), { recursive: true });
+  await writeFile(path.join(out, 'client.d.ts'), await clientTypes());
   const yaml = (await readdir(manifests)).filter((f) => f.endsWith('.yaml')).sort().map((f) => path.join(manifests, f));
   await writeFile(path.join(out, 'manifests.yaml'), join(await Promise.all(yaml.map((f) => readFile(f, 'utf8'))), images));
   await copySources(path.join(out, 'source'), [...yaml, ...Object.values(contents).flatMap((c) => c.sources)]);
@@ -47,6 +49,18 @@ export async function finish(out, images, contents, manifests = path.join(root, 
   const components = Object.fromEntries(Object.entries(contents).map(([name, c]) => [name, c.components]));
   await writeFile(path.join(out, 'LICENSES.txt'), render({ 'this project': ours, ...components }));
   await check(out);
+}
+
+/** The types of client.js in one file: the interfaces that client.ts takes from types.ts are copied into it. */
+export async function clientTypes() {
+  const { default: ts } = await import('typescript'); // Slow to load, and only a release needs it.
+  const read = (f) => readFile(path.join(root, 'runtime/src', f), 'utf8');
+  const types = await read('types.ts');
+  const { outputText } = ts.transpileDeclaration(await read('client.ts'), { fileName: 'client.ts', compilerOptions: { target: ts.ScriptTarget.ES2024 } });
+  const copy = (name) => new RegExp(`^export interface ${name} \\{.*?^\\}\\n`, 'ms').exec(types)[0];
+  return outputText
+    .replace(/^export type \{.*\} from '\.\/types\.ts';\n/m, '')
+    .replace(/^import type \{ (.*) \} from '\.\/types\.ts';\n/m, (_, names) => names.split(', ').map(copy).join(''));
 }
 
 /** One YAML document after the other. A pod whose image is missing would only fail in the browser. */

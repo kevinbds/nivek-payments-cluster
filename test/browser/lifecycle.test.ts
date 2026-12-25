@@ -210,3 +210,30 @@ test('a second tab cannot run the same cluster', async () => {
     await b.close();
   }
 });
+
+test('a start that is given up leaves room for the next one', async () => {
+  await buildImages(['control']);
+  const b = await Browser.open();
+  try {
+    const { refused, ms, status } = await b.page.evaluate(async () => {
+      const controlPlane = { image: 'control', args: [] };
+      const given = new AbortController();
+      const first = start({ controlPlane, signal: given.signal }).then(() => 'started', (e: Error) => e.name);
+      // From here on it holds the lock and its control plane runs.
+      await until((e) => e.pod === 'control-plane' && e.type === 'started');
+      given.abort();
+      const refused = await first;
+      const since = performance.now();
+      const later = new AbortController();
+      await start({ controlPlane, signal: later.signal });
+      const ms = performance.now() - since;
+      later.abort(); // Too late to mean anything.
+      return { refused, ms, status: (await cluster.fetch('control-plane', '/readyz')).status };
+    });
+    assert.equal(refused, 'AbortError');
+    assert.ok(ms < 8_000, `the next start waited ${ms} ms`);
+    assert.equal(status, 200);
+  } finally {
+    await b.close();
+  }
+});

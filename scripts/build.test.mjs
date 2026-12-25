@@ -1,10 +1,11 @@
 import assert from 'node:assert/strict';
+import { spawnSync } from 'node:child_process';
 import { mkdtemp, mkdir, readFile, rm, writeFile } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import path from 'node:path';
 import { after, before, describe, test } from 'node:test';
 import { build } from './build.mjs';
-import { check, goSources, join, PART } from './release.mjs';
+import { check, clientTypes, goSources, join, PART } from './release.mjs';
 
 const root = path.resolve(import.meta.dirname, '..');
 
@@ -71,10 +72,36 @@ describe('a release', () => {
     assert.deepEqual(files.filter((f) => /^\.\.|_test\.go$|_linux\.go$|stop_native/.test(f)), []);
   });
 
+  test('has the types of its client in one file', async () => {
+    const dir = await mkdtemp(path.join(tmpdir(), 'types-'));
+    try {
+      await writeFile(path.join(dir, 'client.d.ts'), await clientTypes());
+      await writeFile(
+        path.join(dir, 'page.ts'),
+        `import { Cluster, type ClusterEvent, type ClusterOptions, type PodEvent, type PodSpec } from './client.js';
+         const onpod = (e: PodEvent): number => e.at;
+         const options: ClusterOptions = { baseUrl: '/', manifests: '', onpod, signal: new AbortController().signal };
+         const cluster: Cluster = await Cluster.start(options);
+         cluster.addEventListener('pod', (e) => e.detail.reason satisfies string | undefined);
+         cluster.removeEventListener('pod', (e: ClusterEvent) => onpod(e.detail));
+         cluster.addEventListener('error', (e) => e.message.trim());
+         export const spec: PodSpec['memoryMiB'] = 64;
+         // @ts-expect-error: a page that gets any would not notice.
+         cluster.kill(64);`,
+      );
+      const tsc = path.join(root, 'node_modules/typescript/bin/tsc');
+      const flags = '--noEmit --strict --target es2022 --module esnext --moduleResolution bundler --lib es2022,dom,dom.iterable'.split(' ');
+      const { status, stdout } = spawnSync(process.execPath, [tsc, ...flags, path.join(dir, 'page.ts')], { cwd: dir, encoding: 'utf8' });
+      assert.equal(status, 0, stdout);
+    } finally {
+      await rm(dir, { recursive: true, force: true });
+    }
+  });
+
   test('is refused with anything that must not be published', async () => {
     const out = await mkdtemp(path.join(tmpdir(), 'release-'));
     try {
-      const good = { 'client.js': '', 'kernel.js': 'const url = "//# sourceMappingURL=x";', 'pod.js': '', 'wasm_exec.js': '', 'manifests.yaml': '', 'LICENSES.txt': '', 'images/a.wasm': Buffer.alloc(PART), 'source/a.go': '' };
+      const good = { 'client.js': '', 'kernel.js': 'const url = "//# sourceMappingURL=x";', 'pod.js': '', 'wasm_exec.js': '', 'client.d.ts': '', 'manifests.yaml': '', 'LICENSES.txt': '', 'images/a.wasm': Buffer.alloc(PART), 'source/a.go': '' };
       for (const [f, text] of Object.entries(good)) {
         await mkdir(path.dirname(path.join(out, f)), { recursive: true });
         await writeFile(path.join(out, f), text);
