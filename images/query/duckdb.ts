@@ -162,8 +162,11 @@ export class DuckDB {
     this.#call(() => this.#db.dropFile(path));
   }
 
+  /** Ends the query in progress, also one whose rows were read only in part. */
   cancel(): void {
     this.#call(() => this.#db.cancelPendingQuery(this.#conn));
+    // It lets go of its files when another statement starts, and a file in use cannot be dropped.
+    this.execute('select 1');
   }
 
   /** Time zones and calendars: 6 MB that most queries do not need. */

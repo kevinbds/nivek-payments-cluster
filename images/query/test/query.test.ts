@@ -660,8 +660,14 @@ test('a table can have hundreds of commits', async () => {
   // Their manifest is longer than 16 KiB, which is how much DuckDB-Wasm reads at a time.
   const pod = await Pod.start(['-rows', '2000', '-files', '200', '-days', '4']);
   try {
+    let metadata = '';
+    pod.fault = (req) => (/\.metadata\.json$/.test(req.url ?? '') && (metadata = `s3:/${req.url}`), false);
     const count = `select count(*), max(amount) from ${TABLE}`;
     assert.deepEqual(await pod.rows(count), [[2000, 1999]]);
+    // Cut while it still has the metadata open, which the next query drops.
+    const lines = `read_csv(repeat(['${metadata}'], 10), delim = '~', quote = '', header = false, columns = {line: 'VARCHAR'})`;
+    const cut = await pod.query(`select length(line) from ${lines}, (select count(*) from ${TABLE})`, { max_rows: 1 });
+    assert.deepEqual([cut.status, cut.truncated], [200, true], JSON.stringify(cut.error));
     const { body } = await pod.get(`/v1/tables/${TABLE}`);
     const snapshots = body['snapshots'] as { id: string; rows: number }[];
     assert.equal(snapshots.length, 200);
