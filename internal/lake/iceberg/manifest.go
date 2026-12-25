@@ -162,80 +162,98 @@ func unpairs[V any](v any) map[int]V {
 	return m
 }
 
-func encodeManifest(entries []entry, spec Spec, s Schema, snapshot, sequence int64) ([]byte, manifest, error) {
-	m := manifest{spec: int64(spec.ID), sequence: sequence, minSequence: sequence, snapshot: snapshot}
+// manifestWriter builds one manifest and its line in the manifest list.
+type manifestWriter struct {
+	avro  *avro.Writer
+	spec  Spec
+	m     manifest
+	parts []summary // one per partition field
+}
+
+func newManifestWriter(spec Spec, s Schema, snapshot, sequence int64) (*manifestWriter, error) {
 	part, err := partitionSchema(spec, s)
 	if err != nil {
-		return nil, m, err
-	}
-	records := make([]avro.Record, len(entries))
-	for i, e := range entries {
-		f := e.file
-		partition := avro.Record{}
-		for k, field := range spec.Fields {
-			partition[field.Name] = f.Partition[k]
-		}
-		splits := make([]any, len(f.splits))
-		for k, x := range f.splits {
-			splits[k] = x
-		}
-		r := avro.Record{"status": e.status, "snapshot_id": snapshot, "sequence_number": nil, "file_sequence_number": nil,
-			"data_file": avro.Record{"content": int64(0), "file_path": f.Path, "file_format": "PARQUET", "partition": partition, "record_count": f.Rows,
-				"file_size_in_bytes": f.Size, "column_sizes": pairs(f.columnSizes), "value_counts": pairs(f.valueCounts), "null_value_counts": pairs(f.nullCounts),
-				"lower_bounds": pairs(f.lower), "upper_bounds": pairs(f.upper), "split_offsets": splits, "sort_order_id": int64(0)}}
-		if e.status != added {
-			// A new file inherits its numbers from the manifest list, which lets
-			// a manifest be reused when a commit is retried. Others state them.
-			r["sequence_number"], r["file_sequence_number"] = f.sequence, f.fileSequence
-			if e.status == existing {
-				r["snapshot_id"] = f.snapshot
-			}
-			m.minSequence = min(m.minSequence, f.sequence)
-		}
-		m.files[e.status]++
-		m.rows[e.status] += f.Rows
-		records[i] = r
-	}
-	m.hasLive = m.files[added]+m.files[existing] > 0
-	for k := range spec.Fields {
-		m.partitions = append(m.partitions, summarize(entries, k))
+		return nil, err
 	}
 	schemaJSON, err := json.Marshal(s)
 	if err != nil {
-		return nil, m, err
+		return nil, err
 	}
 	specJSON, err := json.Marshal(spec.Fields)
 	if err != nil {
-		return nil, m, err
+		return nil, err
 	}
-	b, err := avro.Marshal(fmt.Sprintf(manifestSchema, fmt.Sprintf(dataFileSchema, part)), map[string]string{
+	out, err := avro.NewWriter(fmt.Sprintf(manifestSchema, fmt.Sprintf(dataFileSchema, part)), map[string]string{
 		"schema": string(schemaJSON), "schema-id": strconv.Itoa(s.ID), "partition-spec": string(specJSON), "partition-spec-id": strconv.Itoa(spec.ID),
-		"format-version": "2", "content": "data"}, records)
-	m.length = int64(len(b))
-	return b, m, err
+		"format-version": "2", "content": "data"})
+	return &manifestWriter{avro: out, spec: spec, parts: make([]summary, len(spec.Fields)),
+		m: manifest{spec: int64(spec.ID), sequence: sequence, minSequence: sequence, snapshot: snapshot}}, err
 }
 
-// summarize gives the range of one partition field, so readers can skip the
-// whole manifest.
-func summarize(entries []entry, k int) avro.Record {
-	r := avro.Record{"contains_null": false, "contains_nan": false}
-	var low, high any
-	for _, e := range entries {
-		switch v := e.file.Partition[k].(type) {
-		case nil:
-			r["contains_null"] = true
-		case int64:
-			if low == nil {
-				low, high = v, v
-			}
-			low, high = min(low.(int64), v), max(high.(int64), v)
-		case string:
-			if low == nil {
-				low, high = v, v
-			}
-			low, high = min(low.(string), v), max(high.(string), v)
-		}
+func (w *manifestWriter) add(e entry) error {
+	f, m := e.file, &w.m
+	partition := avro.Record{}
+	for k, field := range w.spec.Fields {
+		partition[field.Name] = f.Partition[k]
+		w.parts[k].add(f.Partition[k])
 	}
+	splits := make([]any, len(f.splits))
+	for k, x := range f.splits {
+		splits[k] = x
+	}
+	r := avro.Record{"status": e.status, "snapshot_id": m.snapshot, "sequence_number": nil, "file_sequence_number": nil,
+		"data_file": avro.Record{"content": int64(0), "file_path": f.Path, "file_format": "PARQUET", "partition": partition, "record_count": f.Rows,
+			"file_size_in_bytes": f.Size, "column_sizes": pairs(f.columnSizes), "value_counts": pairs(f.valueCounts), "null_value_counts": pairs(f.nullCounts),
+			"lower_bounds": pairs(f.lower), "upper_bounds": pairs(f.upper), "split_offsets": splits, "sort_order_id": int64(0)}}
+	if e.status != added {
+		// A new file inherits its numbers from the manifest list, which lets
+		// a manifest be reused when a commit is retried. Others state them.
+		r["sequence_number"], r["file_sequence_number"] = f.sequence, f.fileSequence
+		if e.status == existing {
+			r["snapshot_id"] = f.snapshot
+		}
+		m.minSequence = min(m.minSequence, f.sequence)
+	}
+	m.files[e.status]++
+	m.rows[e.status] += f.Rows
+	return w.avro.Append(r)
+}
+
+func (w *manifestWriter) close() ([]byte, manifest, error) {
+	b, err := w.avro.Close()
+	w.m.length = int64(len(b))
+	w.m.hasLive = w.m.files[added]+w.m.files[existing] > 0
+	for _, p := range w.parts {
+		w.m.partitions = append(w.m.partitions, p.record())
+	}
+	return b, w.m, err
+}
+
+// summary is the range of one partition field, so readers can skip the whole
+// manifest.
+type summary struct {
+	hasNull   bool
+	low, high any
+}
+
+func (s *summary) add(v any) {
+	switch v := v.(type) {
+	case nil:
+		s.hasNull = true
+	case int64:
+		if s.low == nil {
+			s.low, s.high = v, v
+		}
+		s.low, s.high = min(s.low.(int64), v), max(s.high.(int64), v)
+	case string:
+		if s.low == nil {
+			s.low, s.high = v, v
+		}
+		s.low, s.high = min(s.low.(string), v), max(s.high.(string), v)
+	}
+}
+
+func (s summary) record() avro.Record {
 	serialize := func(v any) any {
 		switch x := v.(type) {
 		case int64:
@@ -245,50 +263,62 @@ func summarize(entries []entry, k int) avro.Record {
 		}
 		return nil
 	}
-	r["lower_bound"], r["upper_bound"] = serialize(low), serialize(high)
-	return r
+	return avro.Record{"contains_null": s.hasNull, "contains_nan": false, "lower_bound": serialize(s.low), "upper_bound": serialize(s.high)}
 }
 
-// decodeManifest returns the entries of a manifest, removed files included.
-func decodeManifest(b []byte, m manifest, spec Spec) ([]entry, error) {
-	_, records, err := avro.Unmarshal(b)
-	if err != nil {
-		return nil, err
+// decodeManifest calls f with each entry of a manifest, removed files included.
+func decodeManifest(b []byte, m manifest, spec Spec, f func(entry) error) error {
+	var count [3]int64
+	if _, err := avro.Unmarshal(b, func(r avro.Record) error {
+		e, err := decodeEntry(r, m, spec)
+		if err != nil {
+			return err
+		}
+		count[e.status]++
+		return f(e)
+	}); err != nil {
+		return err
 	}
-	entries := make([]entry, 0, len(records))
-	for _, r := range records {
-		d, ok := r["data_file"].(avro.Record)
-		if !ok {
-			return nil, errors.New("manifest entry without a data file")
-		}
-		e := entry{file: DataFile{columnSizes: unpairs[int64](d["column_sizes"]), valueCounts: unpairs[int64](d["value_counts"]), nullCounts: unpairs[int64](d["null_value_counts"]),
-			lower: unpairs[[]byte](d["lower_bounds"]), upper: unpairs[[]byte](d["upper_bounds"]), snapshot: m.snapshot, sequence: m.sequence, fileSequence: m.sequence}}
-		f := &e.file
-		e.status, _ = r["status"].(int64)
-		f.Path, _ = d["file_path"].(string)
-		f.Rows, _ = d["record_count"].(int64)
-		f.Size, _ = d["file_size_in_bytes"].(int64)
-		if v, ok := r["snapshot_id"].(int64); ok {
-			f.snapshot = v
-		}
-		if v, ok := r["sequence_number"].(int64); ok {
-			f.sequence = v
-		}
-		if v, ok := r["file_sequence_number"].(int64); ok {
-			f.fileSequence = v
-		}
-		splits, _ := d["split_offsets"].([]any)
-		for _, x := range splits {
-			v, _ := x.(int64)
-			f.splits = append(f.splits, v)
-		}
-		partition, _ := d["partition"].(avro.Record)
-		for _, field := range spec.Fields {
-			f.Partition = append(f.Partition, partition[field.Name])
-		}
-		entries = append(entries, e)
+	if count != m.files {
+		// Whoever copied these entries would drop files from the table.
+		return fmt.Errorf("the manifest has %v entries by status, and its list says %v", count, m.files)
 	}
-	return entries, nil
+	return nil
+}
+
+func decodeEntry(r avro.Record, m manifest, spec Spec) (entry, error) {
+	d, ok := r["data_file"].(avro.Record)
+	if !ok {
+		return entry{}, errors.New("manifest entry without a data file")
+	}
+	e := entry{file: DataFile{columnSizes: unpairs[int64](d["column_sizes"]), valueCounts: unpairs[int64](d["value_counts"]), nullCounts: unpairs[int64](d["null_value_counts"]),
+		lower: unpairs[[]byte](d["lower_bounds"]), upper: unpairs[[]byte](d["upper_bounds"]), snapshot: m.snapshot, sequence: m.sequence, fileSequence: m.sequence}}
+	f := &e.file
+	if e.status, ok = r["status"].(int64); !ok || e.status < existing || e.status > deleted {
+		return entry{}, fmt.Errorf("manifest entry with the status %v", r["status"])
+	}
+	f.Path, _ = d["file_path"].(string)
+	f.Rows, _ = d["record_count"].(int64)
+	f.Size, _ = d["file_size_in_bytes"].(int64)
+	if v, ok := r["snapshot_id"].(int64); ok {
+		f.snapshot = v
+	}
+	if v, ok := r["sequence_number"].(int64); ok {
+		f.sequence = v
+	}
+	if v, ok := r["file_sequence_number"].(int64); ok {
+		f.fileSequence = v
+	}
+	splits, _ := d["split_offsets"].([]any)
+	for _, x := range splits {
+		v, _ := x.(int64)
+		f.splits = append(f.splits, v)
+	}
+	partition, _ := d["partition"].(avro.Record)
+	for _, field := range spec.Fields {
+		f.Partition = append(f.Partition, partition[field.Name])
+	}
+	return e, nil
 }
 
 func encodeManifestList(list []manifest, s Snapshot) ([]byte, error) {
@@ -307,16 +337,11 @@ func encodeManifestList(list []manifest, s Snapshot) ([]byte, error) {
 		"sequence-number": strconv.FormatInt(s.Sequence, 10), "format-version": "2"}, records)
 }
 
-func decodeManifestList(b []byte) ([]manifest, error) {
-	_, records, err := avro.Unmarshal(b)
-	if err != nil {
-		return nil, err
-	}
-	list := make([]manifest, len(records))
-	for i, r := range records {
+func decodeManifestList(b []byte) (list []manifest, err error) {
+	_, err = avro.Unmarshal(b, func(r avro.Record) error {
 		n := func(k string) int64 { v, _ := r[k].(int64); return v }
 		if n("content") != 0 {
-			return nil, errors.New("tables with delete files are not supported")
+			return errors.New("tables with delete files are not supported")
 		}
 		m := manifest{length: n("manifest_length"), spec: n("partition_spec_id"), sequence: n("sequence_number"), minSequence: n("min_sequence_number"), snapshot: n("added_snapshot_id"),
 			files: [3]int64{existing: n("existing_files_count"), added: n("added_files_count"), deleted: n("deleted_files_count")},
@@ -324,7 +349,8 @@ func decodeManifestList(b []byte) ([]manifest, error) {
 		m.path, _ = r["manifest_path"].(string)
 		m.partitions, _ = r["partitions"].([]any)
 		m.hasLive = m.files[added]+m.files[existing] > 0
-		list[i] = m
-	}
-	return list, nil
+		list = append(list, m)
+		return nil
+	})
+	return list, err
 }

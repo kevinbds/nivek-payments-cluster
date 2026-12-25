@@ -27,9 +27,13 @@ const (
 	// keepMetadata is how many old metadata files stay, for readers that
 	// already have the name of one.
 	keepMetadata = 20
-	// maxManifests is when an append also merges the manifests, so planning a
-	// query does not get slower with every micro-batch.
+	// maxManifests is how many small manifests may pile up before an append
+	// merges them, so planning a query does not get slower with every
+	// micro-batch.
 	maxManifests = 16
+	// manifestBytes is when a manifest is large enough to be left alone. With
+	// it a merge costs the same however many files the table has.
+	manifestBytes = 64 << 10
 	// inherited is the prefix of summary keys that every new snapshot copies
 	// from the previous one: progress must outlive compaction and expiry.
 	inherited = "cluster."
@@ -133,41 +137,39 @@ func (tx *Tx) Append(files []DataFile, summary map[string]string) error {
 		return err
 	}
 	id := newSnapshotID()
-	entries := make([]entry, len(files))
-	for i, f := range files {
-		entries[i] = entry{status: added, file: f}
-	}
-	kept := slices.DeleteFunc(slices.Clone(list), func(m manifest) bool { return !m.hasLive })
-	if len(kept) >= maxManifests {
-		var live []entry
-		for _, m := range kept {
-			old, err := tx.t.entries(tx.ctx, m)
-			if err != nil {
-				return err
-			}
-			live = append(live, survivors(old)...)
+	var next, small []manifest
+	for _, m := range list {
+		switch {
+		case !m.hasLive:
+		case m.length < manifestBytes:
+			small = append(small, m)
+		default:
+			next = append(next, m)
 		}
-		merged, err := tx.putManifest(live, id)
-		if err != nil {
+	}
+	if len(small) >= maxManifests {
+		if small, err = tx.putManifests(id, func(add func(entry) error) error {
+			for _, m := range small {
+				if err := tx.t.each(tx.ctx, m, func(e entry) error {
+					if e.status == deleted {
+						return nil
+					}
+					e.status = existing
+					return add(e)
+				}); err != nil {
+					return err
+				}
+			}
+			return nil
+		}); err != nil {
 			return err
 		}
-		kept = []manifest{merged}
 	}
-	fresh, err := tx.putManifest(entries, id)
+	fresh, err := tx.putFiles(id, files)
 	if err != nil {
 		return err
 	}
-	return tx.snapshot(id, opAppend, append(kept, fresh), files, nil, summary)
-}
-
-func survivors(entries []entry) []entry {
-	var live []entry
-	for _, e := range entries {
-		if e.status != deleted {
-			live = append(live, entry{status: existing, file: e.file})
-		}
-	}
-	return live
+	return tx.snapshot(id, opAppend, slices.Concat(next, small, fresh), files, nil, summary)
 }
 
 // Overwrite replaces every file that remove selects with new ones.
@@ -201,55 +203,100 @@ func (tx *Tx) rewrite(op string, remove func(DataFile) bool, files []DataFile, s
 	id := newSnapshotID()
 	var next []manifest
 	var gone []DataFile
-	for _, m := range list {
-		if !m.hasLive {
-			continue
-		}
-		entries, err := tx.t.entries(tx.ctx, m)
-		if err != nil {
-			return 0, err
-		}
-		live, before := survivors(entries), len(gone)
-		for i := range live {
-			if remove(live[i].file) {
-				live[i].status = deleted
-				gone = append(gone, live[i].file)
+	changed, err := tx.putManifests(id, func(add func(entry) error) error {
+		for _, m := range list {
+			if !m.hasLive {
+				continue
+			}
+			b, _, err := tx.t.c.S3.Get(tx.ctx, tx.t.c.Bucket, tx.t.key(m.path))
+			if err != nil {
+				return err
+			}
+			before := len(gone)
+			if err := tx.t.decode(b, m, func(e entry) error {
+				if e.status != deleted && remove(e.file) {
+					gone = append(gone, e.file)
+				}
+				return nil
+			}); err != nil {
+				return err
+			}
+			if len(gone) == before {
+				next = append(next, m)
+				continue
+			}
+			// Again from the start: what to copy is only known at the end.
+			if err := tx.t.decode(b, m, func(e entry) error {
+				if e.status == deleted {
+					return nil
+				}
+				if e.status = existing; remove(e.file) {
+					e.status = deleted
+				}
+				return add(e)
+			}); err != nil {
+				return err
 			}
 		}
-		if len(gone) == before {
-			next = append(next, m)
-			continue
-		}
-		changed, err := tx.putManifest(live, id)
-		if err != nil {
-			return 0, err
-		}
-		next = append(next, changed)
+		return nil
+	})
+	if err != nil {
+		return 0, err
 	}
-	if len(files) > 0 {
-		entries := make([]entry, len(files))
-		for i, f := range files {
-			entries[i] = entry{status: added, file: f}
-		}
-		m, err := tx.putManifest(entries, id)
-		if err != nil {
-			return 0, err
-		}
-		next = append(next, m)
+	fresh, err := tx.putFiles(id, files)
+	if err != nil {
+		return 0, err
 	}
-	return len(gone), tx.snapshot(id, op, next, files, gone, summary)
+	return len(gone), tx.snapshot(id, op, slices.Concat(next, changed, fresh), files, gone, summary)
 }
 
 func newSnapshotID() int64 { return rand.Int64N(1<<62) + 1 }
 
-func (tx *Tx) putManifest(entries []entry, snapshot int64) (manifest, error) {
-	b, m, err := encodeManifest(entries, tx.Meta.Spec(), tx.Meta.Schema(), snapshot, tx.Meta.LastSequence+1)
-	if err != nil {
-		return m, err
+// putFiles writes the manifests of new files.
+func (tx *Tx) putFiles(snapshot int64, files []DataFile) ([]manifest, error) {
+	return tx.putManifests(snapshot, func(add func(entry) error) error {
+		for _, f := range files {
+			if err := add(entry{status: added, file: f}); err != nil {
+				return err
+			}
+		}
+		return nil
+	})
+}
+
+// putManifests writes the entries that fill gives to add, in as many manifests
+// as it takes to keep each one small.
+func (tx *Tx) putManifests(snapshot int64, fill func(add func(entry) error) error) ([]manifest, error) {
+	var out []manifest
+	var w *manifestWriter
+	finish := func() error {
+		b, m, err := w.close()
+		if err != nil {
+			return err
+		}
+		w = nil
+		key := tx.t.prefix + "metadata/" + uuid.NewString() + "-m0.avro"
+		m.path = tx.t.uri(key)
+		out = append(out, m)
+		return tx.put(key, b)
 	}
-	key := tx.t.prefix + "metadata/" + uuid.NewString() + "-m0.avro"
-	m.path = tx.t.uri(key)
-	return m, tx.put(key, b)
+	if err := fill(func(e entry) (err error) {
+		if w == nil {
+			if w, err = newManifestWriter(tx.Meta.Spec(), tx.Meta.Schema(), snapshot, tx.Meta.LastSequence+1); err != nil {
+				return err
+			}
+		}
+		if err = w.add(e); err != nil || w.avro.Size() < manifestBytes {
+			return err
+		}
+		return finish()
+	}); err != nil {
+		return nil, err
+	}
+	if w == nil {
+		return out, nil
+	}
+	return out, finish()
 }
 
 func (tx *Tx) put(key string, b []byte) error {

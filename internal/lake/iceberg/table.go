@@ -340,51 +340,59 @@ func (t *Table) cacheList(path string, list []manifest) {
 	t.lists[path] = list
 }
 
-func (t *Table) entries(ctx context.Context, m manifest) ([]entry, error) {
+// each calls f with every entry of a manifest, one at a time: a manifest may
+// hold more of them than fit in memory.
+func (t *Table) each(ctx context.Context, m manifest, f func(entry) error) error {
 	b, _, err := t.c.S3.Get(ctx, t.c.Bucket, t.key(m.path))
 	if err != nil {
-		return nil, err
+		return err
 	}
+	return t.decode(b, m, f)
+}
+
+func (t *Table) decode(b []byte, m manifest, f func(entry) error) error {
 	specs := t.Metadata().Specs
 	i := slices.IndexFunc(specs, func(s Spec) bool { return int64(s.ID) == m.spec })
 	if i < 0 {
-		return nil, fmt.Errorf("%s: unknown partition spec %d", m.path, m.spec)
+		return fmt.Errorf("%s: unknown partition spec %d", m.path, m.spec)
 	}
-	entries, err := decodeManifest(b, m, specs[i])
-	if err != nil {
-		return nil, fmt.Errorf("%s: %w", m.path, err)
+	if err := decodeManifest(b, m, specs[i], f); err != nil {
+		return fmt.Errorf("%s: %w", m.path, err)
 	}
-	return entries, nil
+	return nil
 }
 
 // Files lists the data files of a snapshot. A nil snapshot has none.
 func (t *Table) Files(ctx context.Context, s *Snapshot) ([]DataFile, error) {
-	list, err := t.manifests(ctx, s)
-	if err != nil {
-		return nil, err
-	}
-	var files []DataFile
-	for _, m := range list {
-		if !m.hasLive {
-			continue
-		}
-		entries, err := t.entries(ctx, m)
-		if err != nil {
-			return nil, err
-		}
-		for _, e := range entries {
-			if e.status != deleted {
-				files = append(files, e.file)
-			}
-		}
-	}
-	return files, nil
+	return t.files(ctx, s, 0)
 }
 
 // Added returns the files that a version has and that entered the table after
 // a sequence number. It needs no history, so expiry never gets in the way. A
 // file made by compaction counts as new although its rows are not.
 func (t *Table) Added(ctx context.Context, m *Metadata, after int64) ([]DataFile, error) {
-	files, err := t.Files(ctx, m.Current())
-	return slices.DeleteFunc(files, func(f DataFile) bool { return f.sequence <= after }), err
+	return t.files(ctx, m.Current(), after)
+}
+
+func (t *Table) files(ctx context.Context, s *Snapshot, after int64) ([]DataFile, error) {
+	list, err := t.manifests(ctx, s)
+	if err != nil {
+		return nil, err
+	}
+	var files []DataFile
+	for _, m := range list {
+		// No entry is newer than its manifest.
+		if !m.hasLive || m.sequence <= after {
+			continue
+		}
+		if err := t.each(ctx, m, func(e entry) error {
+			if e.status != deleted && e.file.sequence > after {
+				files = append(files, e.file)
+			}
+			return nil
+		}); err != nil {
+			return nil, err
+		}
+	}
+	return files, nil
 }

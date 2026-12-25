@@ -9,6 +9,8 @@ import (
 	"net"
 	"net/http"
 	"net/http/httptest"
+	"runtime"
+	"slices"
 	"strings"
 	"sync"
 	"sync/atomic"
@@ -322,6 +324,147 @@ func TestAdded(t *testing.T) {
 	}
 	if files, rows := added(); files != 3 || rows != 210 {
 		t.Fatalf("%d files with %d rows, want the 3 merged ones with all 210", files, rows)
+	}
+
+	// Whole manifests are skipped by their number. The answer has to be the one
+	// that all entries give, from any point.
+	for i := range int64(20) {
+		appendRows(t, tb, 210+i*10, 10, day0)
+	}
+	all, err := tb.Files(t.Context(), tb.Metadata().Current())
+	if err != nil {
+		t.Fatal(err)
+	}
+	for from := range tb.Metadata().LastSequence + 1 {
+		want := slices.DeleteFunc(slices.Clone(all), func(f DataFile) bool { return f.sequence <= from })
+		got, err := tb.Added(t.Context(), tb.Metadata(), from)
+		if err != nil || !slices.EqualFunc(got, want, func(a, b DataFile) bool { return a.Path == b.Path }) {
+			t.Errorf("%d files after %d, want %d (%v)", len(got), from, len(want), err)
+		}
+	}
+}
+
+// synthetic describes a file that does not exist, with the statistics of a wide
+// table.
+func synthetic(i int) DataFile {
+	info := parquet.Info{Rows: 1, Size: 1000, RowGroups: []int64{4}}
+	for id := range 25 {
+		info.Columns = append(info.Columns, parquet.ColumnInfo{Column: parquet.Column{ID: id + 1, Type: parquet.String}, Bytes: 40, Values: 1,
+			Min: fmt.Appendf(nil, "%032x", i*id), Max: fmt.Appendf(nil, "%032x", i*id+1)})
+	}
+	return newDataFile(fmt.Sprintf("s3://lake/bronze/t/data/%06d.parquet", i), []any{int64(day0)}, info)
+}
+
+// What a commit reads and writes must not grow with the files of the table, or
+// the writer runs out of memory one day and then on each start. This table has
+// all its files in one manifest, as a merge without a limit leaves it.
+func TestLargeTable(t *testing.T) {
+	tb := create(t, catalog(laketest.Store(t, nil)))
+	const old, more = 1000, 20
+	want := map[string]bool{}
+	if err := tb.Commit(t.Context(), func(tx *Tx) error {
+		id := newSnapshotID()
+		w, err := newManifestWriter(tx.Meta.Spec(), tx.Meta.Schema(), id, tx.Meta.LastSequence+1)
+		if err != nil {
+			return err
+		}
+		for i := range old {
+			f := synthetic(i)
+			want[f.Path] = true
+			if err := w.add(entry{status: added, file: f}); err != nil {
+				return err
+			}
+		}
+		b, m, err := w.close()
+		if err != nil {
+			return err
+		}
+		key := tb.prefix + "metadata/one-m0.avro"
+		m.path = tb.uri(key)
+		return errors.Join(tx.put(key, b), tx.snapshot(id, opAppend, []manifest{m}, nil, nil, nil))
+	}); err != nil {
+		t.Fatal(err)
+	}
+	from := tb.Metadata().LastSequence
+
+	allocated := func(f func() error) uint64 {
+		t.Helper()
+		var before, after runtime.MemStats
+		runtime.ReadMemStats(&before)
+		if err := f(); err != nil {
+			t.Fatal(err)
+		}
+		runtime.ReadMemStats(&after)
+		return after.TotalAlloc - before.TotalAlloc
+	}
+	most := uint64(0)
+	for i := range more {
+		f := synthetic(old + i)
+		want[f.Path] = true
+		most = max(most, allocated(func() error {
+			return tb.Commit(t.Context(), func(tx *Tx) error { return tx.Append([]DataFile{f}, nil) })
+		}))
+	}
+	if most > 20<<20 {
+		t.Errorf("a commit of one file allocated %d MiB", most>>20)
+	}
+	if n := allocated(func() error {
+		files, err := tb.Added(t.Context(), tb.Metadata(), from)
+		if len(files) != more {
+			t.Errorf("%d files are new, want %d", len(files), more)
+		}
+		return err
+	}); n > 20<<20 {
+		t.Errorf("finding the new files allocated %d MiB", n>>20)
+	}
+
+	// Taking a file out of the large manifest leaves small ones.
+	gone := synthetic(7).Path
+	delete(want, gone)
+	if err := tb.Commit(t.Context(), func(tx *Tx) error {
+		return tx.Overwrite(func(f DataFile) bool { return f.Path == gone }, nil, nil)
+	}); err != nil {
+		t.Fatal(err)
+	}
+	list, err := tb.manifests(t.Context(), tb.Metadata().Current())
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, m := range list {
+		if m.length > manifestBytes*3/2 {
+			t.Errorf("a manifest of %d bytes", m.length)
+		}
+	}
+	files, err := tb.Files(t.Context(), tb.Metadata().Current())
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, f := range files {
+		if !want[f.Path] {
+			t.Errorf("%s is there twice, or should not be there", f.Path)
+		}
+		delete(want, f.Path)
+	}
+	if len(want) > 0 {
+		t.Errorf("%d files are missing", len(want))
+	}
+	t.Logf("%d MiB for the largest commit, %d manifests", most>>20, len(list))
+}
+
+// A manifest with fewer entries than its list says is damaged. Copying what is
+// left of it would drop files from the table without a word.
+func TestDamagedManifest(t *testing.T) {
+	tb := create(t, catalog(laketest.Store(t, nil)))
+	if err := tb.Commit(t.Context(), func(tx *Tx) error { return tx.Append([]DataFile{synthetic(0), synthetic(1)}, nil) }); err != nil {
+		t.Fatal(err)
+	}
+	list, err := tb.manifests(t.Context(), tb.Metadata().Current())
+	if err != nil {
+		t.Fatal(err)
+	}
+	list[0].files[added]++
+	if _, err := tb.Files(t.Context(), tb.Metadata().Current()); err == nil {
+		t.Error("nobody noticed that an entry is missing")
 	}
 }
 

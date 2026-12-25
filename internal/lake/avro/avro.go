@@ -30,6 +30,9 @@ const (
 	codecKey  = "avro.codec"
 	// blockSize is when a block is closed. Small blocks keep memory flat.
 	blockSize = 64 << 10
+	// maxBlock is the largest block that a reader inflates. Every writer closes
+	// its blocks long before that.
+	maxBlock = 16 << 20
 )
 
 type schema struct {
@@ -86,10 +89,20 @@ func (s *schema) UnmarshalJSON(b []byte) error {
 	return nil
 }
 
-// Marshal writes a file with the records. meta goes in the file header.
-func Marshal(schemaJSON string, meta map[string]string, records []Record) ([]byte, error) {
-	var s schema
-	if err := json.Unmarshal([]byte(schemaJSON), &s); err != nil {
+// Writer builds a file in memory, one record at a time, so the records do not
+// have to exist all at once.
+type Writer struct {
+	schema schema
+	sync   [16]byte
+	out    []byte // the header and the blocks that are closed
+	block  []byte
+	count  int // records in block
+}
+
+// NewWriter starts a file. meta goes in its header.
+func NewWriter(schemaJSON string, meta map[string]string) (*Writer, error) {
+	w := &Writer{}
+	if err := json.Unmarshal([]byte(schemaJSON), &w.schema); err != nil {
 		return nil, fmt.Errorf("avro schema: %w", err)
 	}
 	head := maps.Clone(meta)
@@ -97,53 +110,75 @@ func Marshal(schemaJSON string, meta map[string]string, records []Record) ([]byt
 		head = map[string]string{}
 	}
 	head[schemaKey], head[codecKey] = schemaJSON, "deflate"
-	var sync [16]byte
-	_, _ = rand.Read(sync[:])
+	_, _ = rand.Read(w.sync[:])
 
-	out := bytes.Clone(magic)
-	out = binary.AppendVarint(out, int64(len(head)))
+	w.out = bytes.Clone(magic)
+	w.out = binary.AppendVarint(w.out, int64(len(head)))
 	for _, k := range slices.Sorted(maps.Keys(head)) {
-		out = appendBytes(out, k)
-		out = appendBytes(out, head[k])
+		w.out = appendBytes(w.out, k)
+		w.out = appendBytes(w.out, head[k])
 	}
-	out = append(out, 0)
-	out = append(out, sync[:]...)
+	w.out = append(w.out, 0)
+	w.out = append(w.out, w.sync[:]...)
+	return w, nil
+}
 
-	var block []byte
-	count := 0
-	flush := func() error {
-		if count == 0 {
-			return nil
-		}
-		var z bytes.Buffer
-		w, err := flate.NewWriter(&z, flate.BestSpeed)
-		if err != nil {
-			return err
-		}
-		if _, err := w.Write(block); err != nil {
-			return err
-		}
-		if err := w.Close(); err != nil {
-			return err
-		}
-		out = binary.AppendVarint(out, int64(count))
-		out = appendBytes(out, z.Bytes())
-		out = append(out, sync[:]...)
-		block, count = block[:0], 0
+// Append adds a record. After an error the file is of no use.
+func (w *Writer) Append(r Record) error {
+	b, err := appendValue(w.block, &w.schema, r)
+	if err != nil {
+		return err
+	}
+	w.block = b
+	if w.count++; len(w.block) >= blockSize {
+		return w.flush()
+	}
+	return nil
+}
+
+func (w *Writer) flush() error {
+	if w.count == 0 {
 		return nil
 	}
+	var body bytes.Buffer
+	z, err := flate.NewWriter(&body, flate.BestSpeed)
+	if err != nil {
+		return err
+	}
+	if _, err := z.Write(w.block); err != nil {
+		return err
+	}
+	if err := z.Close(); err != nil {
+		return err
+	}
+	w.out = binary.AppendVarint(w.out, int64(w.count))
+	w.out = appendBytes(w.out, body.Bytes())
+	w.out = append(w.out, w.sync[:]...)
+	w.block, w.count = w.block[:0], 0
+	return nil
+}
+
+// Size is the length so far, without the block that is still open.
+func (w *Writer) Size() int { return len(w.out) }
+
+// Close returns the file.
+func (w *Writer) Close() ([]byte, error) {
+	err := w.flush()
+	return w.out, err
+}
+
+// Marshal writes a file with the records. meta goes in the file header.
+func Marshal(schemaJSON string, meta map[string]string, records []Record) ([]byte, error) {
+	w, err := NewWriter(schemaJSON, meta)
+	if err != nil {
+		return nil, err
+	}
 	for i, r := range records {
-		var err error
-		if block, err = appendValue(block, &s, r); err != nil {
+		if err := w.Append(r); err != nil {
 			return nil, fmt.Errorf("record %d: %w", i, err)
 		}
-		if count++; len(block) >= blockSize {
-			if err := flush(); err != nil {
-				return nil, err
-			}
-		}
 	}
-	return out, flush()
+	return w.Close()
 }
 
 func appendBytes[T string | []byte](b []byte, v T) []byte {
@@ -220,9 +255,10 @@ func appendValue(b []byte, s *schema, v any) ([]byte, error) {
 	return nil, fmt.Errorf("cannot write %T as avro %s", v, s.kind)
 }
 
-// Unmarshal reads a whole file. The schema comes from the file itself, so
+// Unmarshal calls f with each record of a file, and nothing else holds them.
+// It ends with the first error of f. The schema comes from the file itself, so
 // files written by other tools and older versions work.
-func Unmarshal(data []byte) (meta map[string]string, records []Record, err error) {
+func Unmarshal(data []byte, f func(Record) error) (meta map[string]string, err error) {
 	defer func() {
 		// decoder panics with a decodeError; anything else is a bug of ours.
 		if r := recover(); r != nil {
@@ -235,7 +271,7 @@ func Unmarshal(data []byte) (meta map[string]string, records []Record, err error
 	}()
 	rest, ok := bytes.CutPrefix(data, magic)
 	if !ok {
-		return nil, nil, errors.New("not an avro file")
+		return nil, errors.New("not an avro file")
 	}
 	d := &decoder{rest}
 	meta = map[string]string{}
@@ -243,33 +279,41 @@ func Unmarshal(data []byte) (meta map[string]string, records []Record, err error
 	sync := d.take(16)
 	var s schema
 	if err := json.Unmarshal([]byte(meta[schemaKey]), &s); err != nil {
-		return nil, nil, fmt.Errorf("avro schema: %w", err)
+		return nil, fmt.Errorf("avro schema: %w", err)
 	}
 	for len(d.b) > 0 {
 		n := d.long()
 		body := d.bytes()
 		if !bytes.Equal(d.take(16), sync) {
-			return nil, nil, errors.New("avro block does not end with the sync marker")
+			return nil, errors.New("avro block does not end with the sync marker")
 		}
 		switch codec := meta[codecKey]; codec {
 		case "", "null":
 		case "deflate":
-			if body, err = io.ReadAll(flate.NewReader(bytes.NewReader(body))); err != nil {
-				return nil, nil, fmt.Errorf("avro block: %w", err)
+			if body, err = io.ReadAll(io.LimitReader(flate.NewReader(bytes.NewReader(body)), maxBlock+1)); err != nil {
+				return nil, fmt.Errorf("avro block: %w", err)
+			}
+			if len(body) > maxBlock {
+				return nil, fmt.Errorf("avro block has more than %d bytes", maxBlock)
 			}
 		default:
-			return nil, nil, fmt.Errorf("avro codec %s is not supported", codec)
+			return nil, fmt.Errorf("avro codec %s is not supported", codec)
 		}
 		block := &decoder{body}
-		for range n {
+		for range block.count(n) {
 			r, ok := block.value(&s).(Record)
 			if !ok {
-				return nil, nil, errors.New("the avro file does not hold records")
+				return nil, errors.New("the avro file does not hold records")
 			}
-			records = append(records, r)
+			if err := f(r); err != nil {
+				return nil, err
+			}
+		}
+		if len(block.b) > 0 {
+			return nil, errors.New("avro block has more records than it says")
 		}
 	}
-	return meta, records, nil
+	return meta, nil
 }
 
 type decodeError struct{ error }
@@ -296,6 +340,15 @@ func (d *decoder) long() int64 {
 
 func (d *decoder) bytes() []byte { return d.take(d.long()) }
 
+// count checks how many items the file says that come next. Whatever Iceberg
+// stores takes at least one byte, so no more items than bytes can be left.
+func (d *decoder) count(n int64) int64 {
+	if n < 0 || n > int64(len(d.b)) {
+		panic(decodeError{errors.New("avro count is out of range")})
+	}
+	return n
+}
+
 // blocks walks the items of an array or map. A negative count means that the
 // size of the block in bytes comes next.
 func (d *decoder) blocks(item func()) {
@@ -308,7 +361,7 @@ func (d *decoder) blocks(item func()) {
 			n = -n
 			d.long()
 		}
-		for range n {
+		for range d.count(n) {
 			item()
 		}
 	}

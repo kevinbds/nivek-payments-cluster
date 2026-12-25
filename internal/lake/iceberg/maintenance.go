@@ -174,14 +174,13 @@ func (t *Table) reachable(ctx context.Context, m *Metadata) (map[string]bool, er
 				continue
 			}
 			keys[t.key(mf.path)] = true
-			entries, err := t.entries(ctx, mf)
-			if err != nil {
-				return nil, err
-			}
-			for _, e := range entries {
+			if err := t.each(ctx, mf, func(e entry) error {
 				if e.status != deleted {
 					keys[t.key(e.file.Path)] = true
 				}
+				return nil
+			}); err != nil {
+				return nil, err
 			}
 		}
 	}
