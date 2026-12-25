@@ -377,6 +377,17 @@ describe('query', () => {
     assert.deepEqual(await pod.rows('select 1'), [[1]]);
   });
 
+  test('a result stops at 32 MiB, also in the middle of a batch', async () => {
+    const long = await pod.query("select repeat('x', 60000) || i as long, [i] from range(2048) t(i)", { max_rows: 5000 });
+    assert.deepEqual([long.status, long.truncated, long.row_count], [200, true, Math.floor((32 << 20) / 60_011)], JSON.stringify(long.error));
+    assert.deepEqual([long.rows.length, long.rows[500]?.[0]], [long.row_count, 'x'.repeat(60_000) + '500']);
+    // The rows before a very long one still arrive.
+    const uneven = await pod.query("select if(i = 3, repeat('x', 40000000), 'y') from range(10) t(i)");
+    assert.deepEqual([uneven.rows, uneven.truncated], [[['y'], ['y'], ['y']], true]);
+    const single = await pod.query("select [repeat('x', 40000000)]");
+    assert.deepEqual([single.status, single.error?.code], [413, 'out_of_memory']);
+  });
+
   test('Arrow has the same rows', async () => {
     const sql = `select amount, status from ${TABLE} order by amount`;
     const res = await fetch(`${pod.url}/v1/query`, { method: 'POST', headers: { accept: 'application/vnd.apache.arrow.stream' }, body: JSON.stringify({ sql, max_rows: 3000 }) });

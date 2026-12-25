@@ -12,7 +12,7 @@ import { DuckDB, identifier, literal, SqlError, type Asset } from './duckdb.ts';
 import { columns, Lake, NAMESPACES, NoSuchTable, version, type Version } from './lake.ts';
 import { ObjectError, type Objects } from './objects.ts';
 import { Pages, TooMuchData } from './pages.ts';
-import { UnsupportedType } from './result.ts';
+import { rowsWithin, UnsupportedType } from './result.ts';
 
 /** A data file of a table. */
 export interface File {
@@ -450,6 +450,7 @@ export class Engine {
   }
 
   async #select(sql: string, maxRows: number, signal: AbortSignal): Promise<Omit<Result, 'stats' | 'tables'>> {
+    const { maxResultBytes } = this.#options;
     return this.#repeat(signal, async () => {
       let head: Uint8Array | null;
       let ended = false;
@@ -471,16 +472,16 @@ export class Engine {
             ended = true;
             break;
           }
-          for (let batch of tableFromIPC([head, part]).batches) {
-            if (rows + batch.numRows > maxRows) {
-              batch = batch.slice(0, maxRows - rows);
-              truncated = true;
-            }
-            rows += batch.numRows;
-            if (batch.numRows > 0) batches.push(batch);
+          for (const batch of tableFromIPC([head, part]).batches) {
+            let keep = Math.min(batch.numRows, maxRows - rows);
+            // A batch has up to 2,048 rows, and each one can be long.
+            if (bytes + part.length > maxResultBytes) keep = Math.min(keep, rowsWithin(batch, maxResultBytes - bytes));
+            truncated ||= keep < batch.numRows;
+            if (truncated && rows + keep === 0) throw new SqlError(`Out of Memory Error: one row is larger than ${maxResultBytes >> 20} MiB`);
+            rows += keep;
+            if (keep > 0) batches.push(truncated ? batch.slice(0, keep) : batch);
           }
           bytes += part.length;
-          if (bytes > this.#options.maxResultBytes) truncated = true;
           if (n % 16 === 0) {
             await breathe();
             signal.throwIfAborted();

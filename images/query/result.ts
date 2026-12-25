@@ -2,7 +2,7 @@
 // docs/contracts.md: a value is never rounded, so an integer that a number
 // cannot hold and a decimal with a fraction come as text.
 
-import { DataType, type Field, type Schema, type Vector } from 'apache-arrow';
+import { DataType, type Data, type Field, type RecordBatch, type Schema, type Vector } from 'apache-arrow';
 
 export interface ResultColumn {
   name: string;
@@ -28,6 +28,23 @@ type Read = (row: number) => unknown;
 export function appendRows(rows: unknown[][], columns: Vector[], count: number): void {
   const readers = columns.map(reader);
   for (let i = 0; i < count; i++) rows.push(readers.map((read) => read(i)));
+}
+
+/** How many rows from the start of a batch fit in some bytes. */
+export function rowsWithin(batch: RecordBatch, bytes: number): number {
+  for (let i = 0; i < batch.numRows; i++) {
+    for (const column of batch.data.children) bytes -= sizeOf(column, i, i + 1);
+    if (bytes < 0) return i;
+  }
+  return batch.numRows;
+}
+
+/** The bytes of the values from one row of a column to another, exclusive. */
+function sizeOf({ valueOffsets: at, values, children, length }: Data, from: number, to: number): number {
+  // Texts and lists of any length say where each row starts. The other types take the same for every row.
+  if (at) [from, to] = [at[from] ?? 0, at[to] ?? 0];
+  if (children.length > 0) return children.reduce((sum, child) => sum + sizeOf(child, from, to), 0);
+  return values && length > 0 ? (to - from) * (at ? 1 : values.byteLength / length) : 0;
 }
 
 const UNITS = [1n, 1_000n, 1_000_000n, 1_000_000_000n];
