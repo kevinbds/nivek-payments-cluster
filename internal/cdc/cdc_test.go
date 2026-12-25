@@ -353,7 +353,9 @@ func launch(t *testing.T, r *reader) func() {
 	done := make(chan struct{})
 	go func() {
 		defer close(done)
-		r.run(ctx)
+		if err := r.run(ctx); err != nil {
+			t.Error(err)
+		}
 	}()
 	stop := sync.OnceFunc(func() { cancel(); <-done })
 	t.Cleanup(stop)

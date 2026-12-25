@@ -252,7 +252,8 @@ the `migrate` service command under an advisory lock, one transaction per file.
 - `ledger`: `accounts`, `transfers`, `entries`, `outbox` (owner: ledger).
 - `cdc`: `change_log`, `offsets` (owner: cdc). Triggers record changes in the same transaction. Logical decoding is not used
   because reading a slot kills the session in PGlite 0.6.3; the reader advances only past the oldest running transaction, so changes may
-  arrive out of the order of `pos`.
+  arrive out of the order of `pos`. When the queue is new, or the database went back to a backup, `cdc` copies the tables again with
+  positions above all others.
 
 `pgxx.InTx` leaves the current trace in `cluster.traceparent`, local to the transaction. The triggers store it with each change and `cdc`
 publishes with it, which carries the trace from the request to the lake. A commit of the lake has links to the traces in its batch.

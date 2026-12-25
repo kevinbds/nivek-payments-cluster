@@ -4,6 +4,7 @@ import (
 	"context"
 	"encoding/json"
 	"errors"
+	"fmt"
 	"log/slog"
 	"net/http"
 	"strings"
@@ -17,6 +18,8 @@ import (
 	"github.com/kevinbds/nivek-payments-cluster/internal/pgxx"
 	"github.com/kevinbds/nivek-payments-cluster/internal/platform"
 	"github.com/kevinbds/nivek-payments-cluster/internal/service"
+	"github.com/nats-io/nats.go"
+	"github.com/nats-io/nats.go/jetstream"
 	"go.opentelemetry.io/otel"
 	"go.opentelemetry.io/otel/metric"
 )
@@ -34,24 +37,44 @@ func run(ctx context.Context, _ []string) error {
 	if err := migrate.Wait(ctx, pool); err != nil {
 		return err
 	}
+	tables, err := configured(ctx, pool)
+	if err != nil {
+		return fmt.Errorf("CDC_TABLES: %w", err)
+	}
 	mq, err := natsx.Connect(ctx, "cdc")
 	if err != nil {
 		return err
 	}
 	defer mq.Close()
-	var tables []string
-	for name := range strings.SplitSeq(platform.Env("CDC_TABLES", defaultTables), ",") {
-		tables = append(tables, strings.TrimSpace(name))
-	}
 	r := newReader(pool, mq, tables)
 	ctx, stop := context.WithCancel(ctx)
 	defer stop()
-	loop := make(chan struct{})
-	go func() { defer close(loop); r.run(ctx) }()
+	ended := make(chan error, 1)
+	go func() { defer stop(); ended <- r.run(ctx) }()
 	err = service.ServeHTTP(ctx, platform.PortHTTP, r.routes(), nil)
 	stop()
-	<-loop
-	return err
+	return errors.Join(err, <-ended)
+}
+
+// configured returns the tables to capture. A wrong name must end the service
+// here, before it is ready: a rollout then keeps the pod that works.
+func configured(ctx context.Context, pool *pgxpool.Pool) (tables []string, err error) {
+	for name := range strings.SplitSeq(platform.Env("CDC_TABLES", defaultTables), ",") {
+		if name = strings.TrimSpace(name); name != "" {
+			tables = append(tables, name)
+		}
+	}
+	if len(tables) == 0 {
+		return nil, errors.New("no table")
+	}
+	var wrong string
+	err = pool.QueryRow(ctx, `select coalesce(string_agg(name, ', '), '') from unnest($1::text[]) name where not exists (
+		select from pg_index i join pg_class c on c.oid = i.indrelid join pg_namespace n on n.oid = c.relnamespace
+		where i.indisprimary and n.nspname || '.' || c.relname = name)`, tables).Scan(&wrong)
+	if err == nil && wrong != "" {
+		err = fmt.Errorf("%s: no such table with a primary key", wrong)
+	}
+	return tables, err
 }
 
 // Status of a replica, served at GET /v1/status.
@@ -94,10 +117,18 @@ func (r *reader) routes() http.Handler {
 	return mux
 }
 
-// run leads whenever the lease is free, until ctx ends.
-func (r *reader) run(ctx context.Context) {
-	for ctx.Err() == nil {
+// run leads whenever the lease is free, until ctx ends. It returns an error
+// when the stream is gone or the client closed its connection for good. A new
+// Connect repairs both.
+func (r *reader) run(ctx context.Context) error {
+	for gone := 0; ctx.Err() == nil; {
 		err := r.lead(ctx)
+		if gone++; !errors.Is(err, jetstream.ErrStreamNotFound) && !errors.Is(err, jetstream.ErrNoStreamResponse) {
+			gone = 0
+		}
+		if gone == 5 || errors.Is(err, nats.ErrConnectionClosed) {
+			return err
+		}
 		if err != nil && !errors.Is(err, errLost) && ctx.Err() == nil {
 			r.trouble.Say(ctx, "reader stopped, will try again", err)
 			r.status.Store(&Status{Error: err.Error()})
@@ -106,6 +137,7 @@ func (r *reader) run(ctx context.Context) {
 		}
 		pause(ctx, r.ttl/5)
 	}
+	return nil
 }
 
 func pause(ctx context.Context, d time.Duration) {
@@ -145,15 +177,23 @@ func (r *reader) lead(ctx context.Context) error {
 		}
 		if resume {
 			last, err := pub.resume(ctx)
-			if errors.Is(err, errEmpty) && pos > 0 {
-				// The queue lost its volume, and with it changes that are gone
-				// from the log. Copying the tables again brings the lake back.
-				slog.WarnContext(ctx, "the queue is new, copying the tables again")
-				err = src.Restart(ctx)
-				more = true
+			known, isNew := true, errors.Is(err, errEmpty)
+			if err == nil {
+				known, err = src.Knows(ctx, last)
 			}
-			if err != nil && !errors.Is(err, errEmpty) {
+			if err != nil && !isNew {
 				return err
+			}
+			if isNew && pos > 0 || !known {
+				// Either the queue lost its volume, and with it changes that are gone
+				// from the log, or the database went back, and hands out positions
+				// that the queue has already. Copying the tables again brings the lake
+				// back, except for rows whose delete nobody can see any more.
+				if err := src.Restart(ctx, last.Source.LSN); err != nil {
+					return err
+				}
+				slog.WarnContext(ctx, "the queue and the database do not match, copying the tables again", "queue_is_new", isNew)
+				more = true
 			}
 			pos, resume = max(pos, last.Source.LSN), false
 		}

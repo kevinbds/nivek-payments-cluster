@@ -40,7 +40,8 @@
 //
 // # Environment
 //
-//	CDC_TABLES   comma separated schema.table, default all tables of the platform
+//	CDC_TABLES   comma separated schema.table, default all tables of the platform.
+//	             Each needs a primary key
 package cdc
 
 import (
@@ -66,8 +67,13 @@ type Source interface {
 	// capture. It is called often, does a bounded amount of work, and tells if
 	// there is more to do.
 	Prepare(ctx context.Context) (more bool, err error)
-	// Restart makes Prepare copy the existing rows again.
-	Restart(ctx context.Context) error
+	// Restart makes Prepare copy the existing rows again. They and all later
+	// changes get positions after the one given.
+	Restart(ctx context.Context, after int64) error
+	// Knows tells if a change that is in the queue comes from this history. It
+	// does not when the database went back in time: to a backup, or to a replica
+	// that missed the last commits.
+	Knows(ctx context.Context, c event.Change) (bool, error)
 }
 
 // patience is how long a statement may take. Without a limit, a connection

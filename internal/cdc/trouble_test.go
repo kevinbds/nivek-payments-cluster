@@ -14,8 +14,12 @@ import (
 
 	"github.com/jackc/pgx/v5"
 	"github.com/jackc/pgx/v5/pgxpool"
+	"github.com/kevinbds/nivek-payments-cluster/db"
+	"github.com/kevinbds/nivek-payments-cluster/internal/migrate"
 	"github.com/kevinbds/nivek-payments-cluster/internal/natsx"
+	"github.com/kevinbds/nivek-payments-cluster/internal/pgxx"
 	"github.com/kevinbds/nivek-payments-cluster/internal/testkit"
+	"github.com/nats-io/nats.go"
 	"github.com/nats-io/nats.go/jetstream"
 )
 
@@ -102,6 +106,96 @@ func TestFullStream(t *testing.T) {
 	eventually(t, "the others", func() bool { return messages(t, mq) == 1000 && r.status.Load().Published == 1000 })
 	if e := r.status.Load().Error; e != "" {
 		t.Error(e)
+	}
+}
+
+// Postgres starts from a backup, and hands out positions that the queue has
+// already. No row may be missing, whether the replica notices before or after
+// the positions passed the last one of the queue.
+func TestOlderDatabase(t *testing.T) {
+	for _, rows := range []int{15, 25} {
+		t.Run(fmt.Sprint(rows), func(t *testing.T) {
+			testkit.NATS(t)
+			pool, mq := database(t), queue(t)
+			stop := start(t, pool, mq, "public.t")
+			copiedAll(t, pool, 1)
+			var backup int64
+			exec(t, pool, `insert into t select g, 0 from generate_series(1, 10) g`)
+			if err := pool.QueryRow(t.Context(), `select last_value from cdc.change_log_pos_seq`).Scan(&backup); err != nil {
+				t.Fatal(err)
+			}
+			exec(t, pool, `insert into t select g, 0 from generate_series(11, 30) g`)
+			eventually(t, "30 rows", func() bool { return messages(t, mq) == 30 })
+			stop()
+			exec(t, pool, fmt.Sprintf(`alter table t disable trigger cdc_capture; delete from t where id > 10; alter table t enable trigger cdc_capture;
+				delete from cdc.change_log; update cdc.offsets set pos = %[1]d; select setval('cdc.change_log_pos_seq', %[1]d)`, backup))
+			exec(t, pool, fmt.Sprintf(`insert into t select g, 1 from generate_series(101, 100 + %d) g`, rows))
+			old := changes(t, mq)[29].Source.LSN
+			start(t, pool, mq, "public.t")
+			eventually(t, "every row above the old positions", func() bool {
+				if messages(t, mq) < uint64(30+10+rows) {
+					return false
+				}
+				found := map[string]bool{}
+				for _, c := range changes(t, mq)[30:] {
+					if c.Source.LSN <= old {
+						t.Fatalf("position %d is not above %d", c.Source.LSN, old)
+					}
+					found[string(c.After)] = true
+				}
+				return len(found) == 10+rows
+			})
+		})
+	}
+}
+
+// Only a new connection declares the streams, so the service has to end.
+func TestDeletedStream(t *testing.T) {
+	testkit.NATS(t)
+	pool, mq := database(t), queue(t)
+	exec(t, pool, `insert into t values (1, 1), (2, 2)`)
+	stop := start(t, pool, mq, "public.t")
+	eventually(t, "first copy", func() bool { return messages(t, mq) == 2 })
+	stop()
+	if err := mq.JS.DeleteStream(t.Context(), stream); err != nil {
+		t.Fatal(err)
+	}
+	ctx, cancel := context.WithTimeout(t.Context(), 20*time.Second)
+	defer cancel()
+	if err := replica(pool, mq, "public.t").run(ctx); !errors.Is(err, jetstream.ErrStreamNotFound) {
+		t.Fatal(err)
+	}
+	mq.NC.Close()
+	if err := replica(pool, mq, "public.t").run(ctx); !errors.Is(err, nats.ErrConnectionClosed) {
+		t.Fatal(err)
+	}
+	mq = queue(t)
+	start(t, pool, mq, "public.t")
+	eventually(t, "second copy", func() bool { return messages(t, mq) == 2 })
+}
+
+// The capture of the good tables must not start: nobody would read their log.
+func TestWrongTableEndsTheService(t *testing.T) {
+	testkit.Postgres(t)
+	pool, err := pgxx.Open(t.Context(), "test")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer pool.Close()
+	if _, err := migrate.Up(t.Context(), pool, db.Migrations); err != nil {
+		t.Fatal(err)
+	}
+	t.Setenv("CDC_TABLES", " payments.payments, payments.typo,")
+	if err := run(t.Context(), nil); err == nil || err.Error() != "CDC_TABLES: payments.typo: no such table with a primary key" {
+		t.Fatal(err)
+	}
+	var triggers int
+	if err := pool.QueryRow(t.Context(), `select count(*) from pg_trigger where tgname like 'cdc%'`).Scan(&triggers); err != nil || triggers != 0 {
+		t.Fatal(triggers, err)
+	}
+	t.Setenv("CDC_TABLES", " payments.payments, payments.transitions,")
+	if tables, err := configured(t.Context(), pool); err != nil || len(tables) != 2 {
+		t.Fatal(tables, err)
 	}
 }
 
