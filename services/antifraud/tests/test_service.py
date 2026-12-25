@@ -218,6 +218,8 @@ class ServiceTest(unittest.IsolatedAsyncioTestCase):
         p = await self.request(payment(method="card"), traceparent=f"00-{trace}-{parent}-01")
         await self.request(payment(amount=-1))
         await self.scored(p)
+        silent = "1" + trace[1:]
+        await self.scored(await self.request(payment(), traceparent=f"00-{silent}-{parent}-00"))
 
         async def buried() -> RawStreamMsg | None:
             try:
@@ -244,11 +246,15 @@ class ServiceTest(unittest.IsolatedAsyncioTestCase):
         # The alerts and panels of telemetry use these names.
         labels = '{messaging_consumer_group_name="antifraud",messaging_destination_name="payments.requested"}'
         counted = await self.ask(query(f"messaging_client_consumed_messages_total{labels}"), lambda a: len(a["data"]["result"]) == 2)
-        self.assertEqual({r["metric"]["outcome"]: r["value"][1] for r in counted["data"]["result"]}, {"ack": "1", "dead": "1"})
+        self.assertEqual({r["metric"]["outcome"]: r["value"][1] for r in counted["data"]["result"]}, {"ack": "2", "dead": "1"})
         slow = await self.ask(query(f"histogram_quantile(0.99, sum by (le) (messaging_process_duration_seconds_bucket{labels}))"), lambda a: a["data"]["result"])
         self.assertLess(float(slow["data"]["result"][0]["value"][1]), 10)
         logs = await self.ask("/api/logs?severity=error&service=antifraud", lambda a: a["logs"])
         self.assertEqual(logs["logs"][0]["body"], "message is dead")
+        # A traced payment has one line, and one that is not traced has none.
+        logs = await self.ask(f"/api/logs?trace_id={trace}", lambda a: a["logs"])
+        self.assertEqual([(line["body"], line["attributes"]["payment_id"]) for line in logs["logs"]], [("payment scored", p["payment_id"])])
+        self.assertEqual((await self.ask(f"/api/logs?trace_id={silent}", lambda a: "logs" in a))["logs"], [])
 
 
 if __name__ == "__main__":

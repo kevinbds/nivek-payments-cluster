@@ -130,6 +130,8 @@ class Service:
             span.set("antifraud.decision", score.decision)
             span.set("antifraud.reasons", score.reasons)
             span.set("antifraud.model", score.model)
+            if span.sampled:  # the same rule as payments.Log
+                log.info("payment scored", extra={"payment_id": payment.payment_id, "score": score.value, "decision": score.decision, "reasons": score.reasons, "model": score.model})
         return {"payment_id": payment.payment_id, "score": score.value, "decision": score.decision, "reasons": score.reasons, "model": score.model}
 
     async def _refresh(self, registry: Registry) -> None:

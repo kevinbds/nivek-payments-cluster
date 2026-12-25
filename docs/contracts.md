@@ -368,6 +368,9 @@ A table counts from its first version, so 200 with no rows means that there is n
   `/api/stream?service=&trace_id=` (spans and logs as they arrive).
 - Every consumer counts `messaging.client.consumed.messages` with `outcome` (`ack`, `retry`, `dead`) and records `messaging.process.duration` in seconds,
   in any language: the alert rules and the panels read these names.
+- Each service that decides something about a payment writes one line in its trace, with `payment_id`: `payment received` (`payments-api`),
+  `payment scored` (`antifraud`), `money moved` or `transfer refused` (`ledger`), `payment settled`, `payment declined` or `payment failed`
+  (`processor`). A payment that is not traced has none: an import traces the first of each batch.
 - Telemetry reads the queue from `NATS_MONITOR_URL`: `nats_consumer_pending`, `nats_stream_messages`, `nats_stream_bytes`, `nats_stream_limit_bytes`
   and `nats_stream_last_sequence`. The lag of the lake is `nats_stream_messages{stream="CDC"}`, because the writer purges what it committed.
 - A full store drops the oldest ordinary data first. Errors, slow traces and linked traces stay longer.

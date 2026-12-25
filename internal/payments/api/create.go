@@ -47,11 +47,14 @@ func (s *Server) createPayment(w http.ResponseWriter, r *http.Request) {
 		fail(w, r, http.StatusUnprocessableEntity, "idempotency-key-reused", "This Idempotency-Key already belongs to a payment with another body.")
 		return
 	}
+	pay, line := done[0].payment, "payment received"
 	if done[0].replayed {
 		w.Header().Set("Idempotent-Replayed", "true")
+		line = "repeated request, answered with the same payment"
 	}
-	w.Header().Set("Location", "/v1/payments/"+done[0].payment.ID)
-	answer(w, http.StatusAccepted, done[0].payment)
+	payments.Log(r.Context(), line, "payment_id", pay.ID, "amount", pay.Amount, "currency", pay.Currency)
+	w.Header().Set("Location", "/v1/payments/"+pay.ID)
+	answer(w, http.StatusAccepted, pay)
 }
 
 // order is a request to create a payment, from any route.

@@ -199,7 +199,9 @@ func (p *Processor) change(ctx context.Context, id string, f func(*outbox.Tx, *p
 		payments.Count(ctx, s, 1)
 	}
 	if pay.Status.Final() {
-		settling.Record(ctx, pay.UpdatedAt.Sub(pay.CreatedAt).Seconds(), metric.WithAttributes(attribute.String("payment.status", string(pay.Status))))
+		took := pay.UpdatedAt.Sub(pay.CreatedAt).Seconds()
+		settling.Record(ctx, took, metric.WithAttributes(attribute.String("payment.status", string(pay.Status))))
+		payments.Log(ctx, "payment "+string(pay.Status), "payment_id", pay.ID, "amount", pay.Amount, "currency", pay.Currency, "seconds", took)
 	}
 	return nil
 }

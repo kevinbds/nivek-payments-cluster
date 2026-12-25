@@ -8,6 +8,7 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"log/slog"
 	"math/rand/v2"
 	"net/http"
 	"net/http/httptest"
@@ -36,6 +37,7 @@ import (
 	sdkmetric "go.opentelemetry.io/otel/sdk/metric"
 	sdktrace "go.opentelemetry.io/otel/sdk/trace"
 	"go.opentelemetry.io/otel/sdk/trace/tracetest"
+	"go.opentelemetry.io/otel/trace"
 	"uuid"
 )
 
@@ -43,13 +45,38 @@ import (
 var (
 	spans   = tracetest.NewInMemoryExporter()
 	metrics = sdkmetric.NewManualReader()
+	said    = &lines{Handler: slog.DiscardHandler, byTrace: map[string][]string{}}
 )
+
+// lines keeps what the services log about each trace.
+type lines struct {
+	slog.Handler
+	mu      sync.Mutex
+	byTrace map[string][]string
+}
+
+func (l *lines) Enabled(context.Context, slog.Level) bool { return true }
+
+func (l *lines) Handle(ctx context.Context, r slog.Record) error {
+	l.mu.Lock()
+	defer l.mu.Unlock()
+	id := trace.SpanContextFromContext(ctx).TraceID().String()
+	l.byTrace[id] = append(l.byTrace[id], r.Message)
+	return nil
+}
+
+func (l *lines) of(id string) []string {
+	l.mu.Lock()
+	defer l.mu.Unlock()
+	return slices.Clone(l.byTrace[id])
+}
 
 func TestMain(m *testing.M) {
 	runAsPod() // see chaos_test.go
 	otel.SetTracerProvider(sdktrace.NewTracerProvider(sdktrace.WithSyncer(spans)))
 	otel.SetMeterProvider(sdkmetric.NewMeterProvider(sdkmetric.WithReader(metrics)))
 	otel.SetTextMapPropagator(propagation.TraceContext{})
+	slog.SetDefault(slog.New(slog.NewMultiHandler(slog.NewTextHandler(os.Stderr, &slog.HandlerOptions{Level: slog.LevelWarn}), said)))
 	os.Exit(m.Run())
 }
 
@@ -360,6 +387,32 @@ func TestFullPath(t *testing.T) {
 		if !slices.Contains(names, want) {
 			t.Errorf("the trace has no span %q: %v", want, names)
 		}
+	}
+
+	// And one line for each service that decided something.
+	for i, want := range map[int][]string{
+		0: {"payment received", "money moved", "payment settled"},
+		3: {"payment received", "payment declined"},
+		7: {"payment received", "transfer refused", "payment failed"},
+	} {
+		if err := p.pool.QueryRow(t.Context(), "select distinct trace_id from payments.transitions where payment_id = $1", ids[i]).Scan(&trace); err != nil {
+			t.Fatal(err)
+		}
+		if got := said.of(trace); !slices.Equal(got, want) {
+			t.Errorf("payment %d logged %q, want %q", i, got, want)
+		}
+	}
+}
+
+func TestLogKeepsToTracedPayments(t *testing.T) {
+	id := trace.TraceID(uuid.New())
+	with := func(flags trace.TraceFlags) context.Context {
+		return trace.ContextWithSpanContext(t.Context(), trace.NewSpanContext(trace.SpanContextConfig{TraceID: id, SpanID: trace.SpanID{1}, TraceFlags: flags}))
+	}
+	payments.Log(with(trace.FlagsSampled), "first of the batch")
+	payments.Log(with(0), "one of the others")
+	if got := said.of(id.String()); !slices.Equal(got, []string{"first of the batch"}) {
+		t.Error(got)
 	}
 }
 

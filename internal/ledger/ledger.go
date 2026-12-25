@@ -127,10 +127,12 @@ func (l *Ledger) OnApproved(ctx context.Context, m natsx.Message) (err error) {
 	}
 	start := time.Now()
 	err = l.post(ctx, t)
-	posting.Record(ctx, time.Since(start).Seconds(), l.attributes)
+	took := time.Since(start).Seconds()
+	posting.Record(ctx, took, l.attributes)
 	switch {
 	case err == nil:
 		count(ctx, "posted")
+		payments.Log(ctx, "money moved", "payment_id", p.PaymentID, "amount", p.Amount, "currency", p.Currency, "strategy", l.name, "seconds", took)
 	case errors.Is(err, errRepeated):
 		return nil
 	case errors.Is(err, errFunds):
@@ -218,6 +220,7 @@ func (l *Ledger) reject(ctx context.Context, t transfer, reason string) error {
 	}
 	if err == nil {
 		count(ctx, "rejected")
+		payments.Log(ctx, "transfer refused", "payment_id", t.paymentID, "reason", reason)
 	}
 	return err
 }
