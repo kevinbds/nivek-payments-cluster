@@ -5,9 +5,11 @@ import (
 	"encoding/json"
 	"log/slog"
 	"net/http"
+	"sync/atomic"
 	"time"
 
 	"github.com/jackc/pgx/v5/pgxpool"
+	"github.com/kevinbds/nivek-payments-cluster/internal/natsx"
 	"go.opentelemetry.io/otel"
 	"go.opentelemetry.io/otel/attribute"
 	"go.opentelemetry.io/otel/metric"
@@ -20,7 +22,7 @@ var (
 )
 
 // report says whether what must always be true is true. With every
-// protection on, violations is empty no matter what crashes.
+// protection on, violations is empty no matter what crashed, once it is back.
 type report struct {
 	OK         bool           `json:"ok"`
 	Violations []string       `json:"violations"`
@@ -30,8 +32,8 @@ type report struct {
 	DoublePostings int64 `json:"double_postings"`
 	// RepeatedKeys counts the payments beyond the first of an idempotency key.
 	RepeatedKeys int64 `json:"repeated_keys"`
-	// StuckPayments stopped before a final status long ago with no event of
-	// theirs in the outbox: the event was lost, or a consumer is down.
+	// StuckPayments stopped before a final status long ago, and no event will
+	// move them: see stuck.
 	StuckPayments int64     `json:"stuck_payments"`
 	At            time.Time `json:"at"`
 	TookMS        int64     `json:"took_ms"`
@@ -86,16 +88,68 @@ select (select coalesce(json_agg(p), '[]') from per_currency p)::text, (select c
 const paymentsQuery = `
 select
 	(select count(*) - count(distinct payment_id) from ledger.transfers where payment_id is not null and status = 'posted'),
-	(select count(*) - count(distinct idempotency_key) from payments.payments),
-	(select count(*) from payments.payments p
-	 where status in ('received', 'scored', 'approved') and updated_at < now() - interval '30 seconds'
-	   and not exists (select from payments.outbox o where o.aggregate_id = p.id::text and o.waiting)
-	   and not exists (select from ledger.outbox o where o.aggregate_id = p.id::text and o.waiting))`
+	(select count(*) - count(distinct idempotency_key) from payments.payments)`
 
-func check(ctx context.Context, pool *pgxpool.Pool) (*report, error) {
+// unfinishedQuery counts the payments without a final status that have no
+// event in an outbox: those that stopped long ago, and all of them.
+const unfinishedQuery = `
+select count(*) filter (where updated_at < now() - interval '30 seconds'), count(*) from payments.payments p
+where status in ('received', 'scored', 'approved')
+  and not exists (select from payments.outbox o where o.aggregate_id = p.id::text and o.waiting)
+  and not exists (select from ledger.outbox o where o.aggregate_id = p.id::text and o.waiting)`
+
+// stuck counts the payments that stopped long ago with no event left.
+//
+// An event leaves the outbox after the queue has it, and leaves the queue
+// after its effect is committed. So every unfinished payment without an event
+// in an outbox has a message in the queue, unless it was lost, and at least the
+// difference was lost. A message that was just handled can hide one: the number
+// is never too high, and it is exact once the queue is empty.
+//
+// While the queue does not answer, every old payment counts.
+func (a *auditor) stuck(ctx context.Context) (int64, error) {
+	var old, all int64
+	count := func() error { return a.pool.QueryRow(ctx, unfinishedQuery).Scan(&old, &all) }
+	q := a.queue.Load()
+	if err := count(); err != nil || old == 0 || q == nil || !q.NC.IsConnected() {
+		return old, err
+	}
+	waiting, sentBefore, err := inQueue(ctx, q)
+	if err != nil {
+		return old, ctx.Err()
+	}
+	if err := count(); err != nil {
+		return 0, err
+	}
+	_, sent, err := inQueue(ctx, q)
+	if err != nil {
+		return old, ctx.Err()
+	}
+	// What the queue had at the moment of the count was there before it, or
+	// was sent since.
+	return max(0, min(old, all-waiting-(sent-sentBefore))), nil
+}
+
+// inQueue tells how many messages wait to move a payment, and how many were
+// ever sent.
+func inQueue(ctx context.Context, q *natsx.Client) (waiting, sent int64, err error) {
+	ctx, cancel := context.WithTimeout(ctx, 2*time.Second)
+	defer cancel()
+	for _, name := range []string{"PAYMENTS", "SCORES", "LEDGER"} {
+		stream, err := q.JS.Stream(ctx, name)
+		if err != nil {
+			return 0, 0, err
+		}
+		state := stream.CachedInfo().State
+		waiting, sent = waiting+int64(state.Msgs), sent+int64(state.LastSeq)
+	}
+	return waiting, sent, nil
+}
+
+func (a *auditor) check(ctx context.Context) (*report, error) {
 	r := &report{Violations: []string{}, At: time.Now().UTC()}
 	var ledger, accounts string
-	if err := pool.QueryRow(ctx, ledgerQuery).Scan(&ledger, &accounts); err != nil {
+	if err := a.pool.QueryRow(ctx, ledgerQuery).Scan(&ledger, &accounts); err != nil {
 		return nil, err
 	}
 	if err := json.Unmarshal([]byte(ledger), &r.Ledger); err != nil {
@@ -104,7 +158,11 @@ func check(ctx context.Context, pool *pgxpool.Pool) (*report, error) {
 	if err := json.Unmarshal([]byte(accounts), &r.Accounts); err != nil {
 		return nil, err
 	}
-	if err := pool.QueryRow(ctx, paymentsQuery).Scan(&r.DoublePostings, &r.RepeatedKeys, &r.StuckPayments); err != nil {
+	if err := a.pool.QueryRow(ctx, paymentsQuery).Scan(&r.DoublePostings, &r.RepeatedKeys); err != nil {
+		return nil, err
+	}
+	var err error
+	if r.StuckPayments, err = a.stuck(ctx); err != nil {
 		return nil, err
 	}
 	r.TookMS = time.Since(r.At).Milliseconds()
@@ -143,7 +201,8 @@ const auditPause = 20
 
 // auditor shares one report between callers.
 type auditor struct {
-	pool *pgxpool.Pool
+	pool  *pgxpool.Pool
+	queue *atomic.Pointer[natsx.Client]
 
 	turn  chan struct{} // holds a value while somebody checks; it guards the rest
 	last  *report
@@ -163,7 +222,7 @@ func (a *auditor) get(ctx context.Context) (*report, error) {
 	ctx, cancel := context.WithTimeout(ctx, 30*time.Second)
 	defer cancel()
 	start := time.Now()
-	r, err := check(ctx, a.pool)
+	r, err := a.check(ctx)
 	if err != nil {
 		return nil, err
 	}

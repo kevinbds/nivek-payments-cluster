@@ -20,6 +20,7 @@ import (
 	"github.com/kevinbds/nivek-payments-cluster/db"
 	"github.com/kevinbds/nivek-payments-cluster/internal/migrate"
 	"github.com/kevinbds/nivek-payments-cluster/internal/natsx"
+	"github.com/kevinbds/nivek-payments-cluster/internal/outbox"
 	"github.com/kevinbds/nivek-payments-cluster/internal/payments"
 	"github.com/kevinbds/nivek-payments-cluster/internal/pgxx"
 	"github.com/kevinbds/nivek-payments-cluster/internal/testkit"
@@ -186,6 +187,54 @@ func TestConcurrentRequestsWithTheSameKey(t *testing.T) {
 	if r.OK || r.RepeatedKeys != 19 {
 		t.Fatalf("%+v", r)
 	}
+}
+
+// Payments that wait in the queue are late, not lost.
+func TestStuckPayments(t *testing.T) {
+	testkit.NATS(t)
+	f := start(t)
+	q, err := natsx.Connect(t.Context(), "test")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer q.Close()
+	relay := &outbox.Relay{Pool: f.pool, Queue: q, Table: outbox.Payments}
+	send := func(prefix string, n int) {
+		t.Helper()
+		for i := range n {
+			f.pay(fmt.Sprint(prefix, i), body("ana", 100))
+		}
+		if sent, err := relay.Round(t.Context()); err != nil || sent != n {
+			t.Fatal(sent, err)
+		}
+	}
+	check := func(want int64) {
+		t.Helper()
+		r, err := f.api.audit.check(t.Context())
+		if err != nil {
+			t.Fatal(err)
+		}
+		if r.StuckPayments != want || r.OK != (want == 0) {
+			t.Fatalf("%d payments are stuck, want %d: %+v", r.StuckPayments, want, r)
+		}
+	}
+	send("old", 20)
+	if _, err := f.pool.Exec(t.Context(), "update payments.payments set updated_at = now() - interval '1 minute'"); err != nil {
+		t.Fatal(err)
+	}
+	check(20) // nobody can ask the queue
+	f.api.Connect(q)
+	check(0)
+	stream, err := q.JS.Stream(t.Context(), "PAYMENTS")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := stream.DeleteMsg(t.Context(), 7); err != nil {
+		t.Fatal(err)
+	}
+	check(1)
+	send("new", 10) // their messages do not hide the lost one
+	check(1)
 }
 
 // Whoever asks for the report may leave, even while the database is blocked.

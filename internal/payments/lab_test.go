@@ -166,9 +166,8 @@ func TestDualWriteInTheLedger(t *testing.T) {
 				t.Fatal(err)
 			}
 			p.eventually("published events", 10*time.Second, func() bool { return p.count("select count(*) from payments.outbox where waiting") == 0 })
-			if r := p.invariants(); r.StuckPayments != 1 {
-				t.Fatalf("%+v", r)
-			}
+			// The message counts as waiting until the broker has the ack.
+			p.eventually("a stuck payment", 10*time.Second, func() bool { return p.invariants().StuckPayments == 1 })
 		})
 	}
 }
