@@ -51,7 +51,7 @@ func TestOutputHasALimitPerPod(t *testing.T) {
 	}
 	p.Append("noisy", time.Now(), "stdout", strings.Repeat("y", 100<<10))
 	lines, more := p.After("noisy", 10_000)
-	if len(lines) != 1 || len(lines[0].Text) > maxLine+20 {
+	if len(lines) != 1 || len(lines[0].Text) > MaxLine+20 {
 		t.Error("a long line must be cut")
 	}
 	p.Forget("noisy")

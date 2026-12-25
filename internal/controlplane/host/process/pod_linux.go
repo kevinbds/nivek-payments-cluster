@@ -11,6 +11,7 @@ import (
 	"time"
 
 	"github.com/kevinbds/nivek-payments-cluster/internal/controlplane/host"
+	"github.com/kevinbds/nivek-payments-cluster/internal/controlplane/journal"
 )
 
 const (
@@ -19,6 +20,10 @@ const (
 	settle         = 200 * time.Millisecond
 	// keepLog is how much output an adopted pod shows from before.
 	keepLog = 256 << 10
+	// maxRead is the most output that one look at a pod reads. A pod that writes
+	// more in a logInterval shows the last keepLog of it, as much as the journal
+	// keeps, because reading everything might never end.
+	maxRead = 4 << 20
 )
 
 // pod is one process.
@@ -120,44 +125,51 @@ type tail struct {
 	file   *os.File
 	offset int64
 	punch  int64 // bytes already given back to the disk
-	rest   []byte
-	skip   bool // drop the first line, it is cut
+	buf    []byte
+	rest   []byte // a line without its end
+	skip   bool   // drop everything up to the next line
 }
 
 func newTail(dir, stream string) *tail {
-	t := &tail{stream: stream}
+	t := &tail{stream: stream, buf: make([]byte, 64<<10)}
 	f, err := os.OpenFile(filepath.Join(dir, stream), os.O_RDWR, 0)
 	if err != nil {
 		return t
 	}
 	t.file = f
-	if info, err := f.Stat(); err == nil && info.Size() > keepLog {
-		t.offset, t.skip = info.Size()-keepLog, true
+	if size := t.size(); size > keepLog {
+		t.jump(size)
 	}
 	return t
 }
 
-// read delivers complete lines, and also an unfinished one when it is the last
-// call.
+func (t *tail) size() int64 {
+	info, err := t.file.Stat()
+	if err != nil {
+		return 0
+	}
+	return info.Size()
+}
+
+// jump leaves out everything but the last keepLog.
+func (t *tail) jump(size int64) {
+	t.offset, t.rest, t.skip = size-keepLog, nil, true
+}
+
+// read delivers the complete lines up to where the file ends now, and also an
+// unfinished one when it is the last call.
 func (t *tail) read(last bool, line func(string)) {
 	if t.file == nil {
 		return
 	}
-	buf := make([]byte, 64<<10)
-	for {
-		n, err := t.file.ReadAt(buf, t.offset)
+	size := t.size()
+	if size-t.offset > maxRead {
+		t.jump(size)
+	}
+	for t.offset < size {
+		n, err := t.file.ReadAt(t.buf[:min(int64(len(t.buf)), size-t.offset)], t.offset)
 		t.offset += int64(n)
-		t.rest = append(t.rest, buf[:n]...)
-		for {
-			head, tail, ok := bytes.Cut(t.rest, []byte("\n"))
-			if !ok {
-				break
-			}
-			if !t.skip {
-				line(string(head))
-			}
-			t.rest, t.skip = tail, false
-		}
+		t.split(t.buf[:n], line)
 		if n == 0 || err != nil {
 			break
 		}
@@ -172,6 +184,23 @@ func (t *tail) read(last bool, line func(string)) {
 		if syscall.Fallocate(int(t.file.Fd()), punchHole|keepSize, t.punch, done-t.punch) == nil {
 			t.punch = done
 		}
+	}
+}
+
+// split delivers the lines in b. A line that is longer than the journal keeps
+// is delivered without waiting for its end, which may never come.
+func (t *tail) split(b []byte, line func(string)) {
+	for len(b) > 0 {
+		head, next, complete := bytes.Cut(b, []byte("\n"))
+		if !t.skip {
+			t.rest = append(t.rest, head...)
+			if complete || len(t.rest) > journal.MaxLine {
+				line(string(t.rest))
+				t.rest, t.skip = t.rest[:0], true
+			}
+		}
+		t.skip = t.skip && !complete
+		b = next
 	}
 }
 

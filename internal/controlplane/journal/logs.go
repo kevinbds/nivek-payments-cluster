@@ -13,11 +13,11 @@ type Line struct {
 	Text   string
 }
 
-const (
-	maxLine = 8 << 10
-	// lineCost is what a line occupies besides its text.
-	lineCost = 64
-)
+// MaxLine is how much of one line is kept.
+const MaxLine = 8 << 10
+
+// lineCost is what a line occupies besides its text.
+const lineCost = 64
 
 // Pods keeps the output and the memory use of each pod.
 type Pods struct {
@@ -48,8 +48,8 @@ func (p *Pods) of(pod string) *output {
 
 // Append adds a line and drops the oldest ones over the limit.
 func (p *Pods) Append(pod string, at time.Time, stream, text string) {
-	if len(text) > maxLine {
-		text = text[:maxLine] + " [line cut]"
+	if len(text) > MaxLine {
+		text = text[:MaxLine] + " [line cut]"
 	}
 	p.mu.Lock()
 	defer p.mu.Unlock()

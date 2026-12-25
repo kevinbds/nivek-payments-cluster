@@ -22,6 +22,7 @@ type proxy struct {
 	next      int
 	listeners map[int]net.Listener
 	conns     map[net.Conn]bool
+	closed    bool
 	wg        sync.WaitGroup
 }
 
@@ -59,6 +60,7 @@ func (s *proxy) set(ports []int, pods []string) error {
 func (s *proxy) close() {
 	_ = s.set(nil, nil)
 	s.mu.Lock()
+	s.closed = true
 	for c := range s.conns {
 		_ = c.Close()
 	}
@@ -102,8 +104,16 @@ func (s *proxy) forward(client net.Conn, port int) {
 		return
 	}
 	s.mu.Lock()
-	s.conns[client], s.conns[pod] = true, true
+	closed := s.closed
+	if !closed {
+		s.conns[client], s.conns[pod] = true, true
+	}
 	s.mu.Unlock()
+	if closed { // while this was dialing, so nobody else would end them
+		_ = client.Close()
+		_ = pod.Close()
+		return
+	}
 	var both sync.WaitGroup
 	both.Go(func() { oneWay(pod, client) })
 	both.Go(func() { oneWay(client, pod) })
