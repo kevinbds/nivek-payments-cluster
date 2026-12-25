@@ -233,7 +233,9 @@ class ServiceTest(unittest.IsolatedAsyncioTestCase):
                 return False
 
         await until("the reason", answers)
+        await until("the cause", lambda: "Connect call failed" in pod.said())
         self.assertEqual(pod.stop(), 0, pod.said())
+        self.assertEqual(pod.said().count("queue error"), 1)
 
     async def test_dead_letter_and_telemetry(self) -> None:
         await self.start()

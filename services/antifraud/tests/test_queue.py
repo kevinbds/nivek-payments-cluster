@@ -4,18 +4,19 @@ import asyncio
 import logging
 import tempfile
 import unittest
-from unittest.mock import patch
+from unittest.mock import AsyncMock, patch
 from uuid import uuid4
 
 import nats
 from nats.aio.client import Client
 from nats.aio.msg import Msg
+from nats.errors import ConnectionClosedError
 from nats.js import JetStreamContext
 from nats.js.api import ConsumerConfig
-from nats.js.errors import NotFoundError
+from nats.js.errors import BadRequestError, NotFoundError, ServerError, ServiceUnavailableError
 
 from antifraud import queue
-from antifraud.queue import MAX_DELIVER, SUSPECT, Consumer, KvBucket, Permanent, Room, Worker, attach, backoff, message_id, short
+from antifraud.queue import MAX_DELIVER, SUSPECT, Consumer, KvBucket, Permanent, Room, Worker, attach, backoff, eventually, message_id, short
 from antifraud.telemetry import Telemetry
 from antifraud.velocity import Conflict
 from tests.support import Backend, until
@@ -32,6 +33,14 @@ class RulesTest(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(message_id({"Nats-Msg-Id": "a", "X-Dead-Id": "b"}), "b")
         self.assertEqual(message_id({}), "")
         self.assertEqual(short("two\r\nlines: " + "é" * 1000), "two lines: " + "é" * 506)
+
+    async def test_waits_only_for_what_can_change(self) -> None:
+        full = ServerError(code=500, err_code=10047, description="insufficient storage resources available")
+        attempt = AsyncMock(side_effect=[full, ServiceUnavailableError(), TimeoutError(), "done"])
+        self.assertEqual(await eventually("x", attempt), "done")
+        for final in (ServerError(code=500, err_code=10049), BadRequestError(code=400, err_code=10058), ConnectionClosedError()):
+            with self.subTest(repr(final)), self.assertRaises(type(final)):
+                await eventually("x", AsyncMock(side_effect=[final, "done"]))
 
     async def test_who_runs_alone_waits_for_all_and_is_not_overtaken(self) -> None:
         room, inside, most, order = Room(3), 0, 0, []
@@ -77,9 +86,10 @@ class WorkerTest(unittest.IsolatedAsyncioTestCase):
         self.addCleanup(logging.disable, logging.NOTSET)
         folder = tempfile.TemporaryDirectory()
         self.addCleanup(folder.cleanup)
-        backend = Backend(folder.name)
-        self.addCleanup(backend.stop)
-        self.nc: Client = await nats.connect(backend.addresses["nats"])
+        self.folder = folder.name
+        self.backend = Backend(self.folder)
+        self.addCleanup(lambda: self.backend.stop())
+        self.nc: Client = await nats.connect(self.backend.addresses["nats"], max_reconnect_attempts=-1, reconnect_time_wait=0.05)
         self.addAsyncCleanup(self.nc.close)
         self.js: JetStreamContext = self.nc.jetstream()
         self.stop = asyncio.Event()
@@ -201,6 +211,54 @@ class WorkerTest(unittest.IsolatedAsyncioTestCase):
         with self.assertRaises(ExceptionGroup) as caught:
             await asyncio.wait_for(task, 30)
         self.assertRegex(str(caught.exception.exceptions[0]), "consumer antifraud is gone")
+
+    async def test_ends_when_its_connection_is_closed_for_good(self) -> None:
+        await attach(self.js, SPEC)
+        handled = asyncio.Event()
+
+        async def handle(m: Msg) -> None:
+            handled.set()
+
+        task = self.start(handle)
+        await self.send()
+        await asyncio.wait_for(handled.wait(), 5)
+        # What the client does by itself when the broker refuses its login.
+        await self.nc.close()
+        with self.assertRaises(ExceptionGroup) as caught:
+            await asyncio.wait_for(task, 10)
+        self.assertRegex(str(caught.exception.exceptions[0]), "the connection to the queue is closed")
+
+    async def test_asks_for_nothing_while_the_broker_is_away(self) -> None:
+        await attach(self.js, SPEC)
+        running = 0
+
+        async def handle(m: Msg) -> None:
+            nonlocal running
+            running += 1
+            await self.stop.wait()
+
+        fetch = JetStreamContext.PullSubscription.fetch
+
+        async def impatient(sub: JetStreamContext.PullSubscription, n: int, timeout: float) -> list[Msg]:
+            return await fetch(sub, n, timeout=timeout / 25)
+
+        with patch.object(JetStreamContext.PullSubscription, "fetch", impatient):
+            self.start(handle)
+            port = self.backend.port
+            self.backend.stop()
+            # The messages arrive in the same streams, where the client of the worker does not see the broker.
+            self.backend = Backend(self.folder)
+            other = await nats.connect(self.backend.addresses["nats"])
+            for _ in range(50):
+                await other.jetstream().publish("payments.requested", b"{}")
+            await other.close()
+            # Time for a few requests of each handler, if they made any.
+            await asyncio.sleep(0.5)
+            self.backend.stop()
+            self.backend = Backend(self.folder, port)
+            await until("work for everybody", lambda: running == SPEC.concurrency)
+            info = await self.js.consumer_info(SPEC.stream, SPEC.name)
+            self.assertEqual(info.num_ack_pending, SPEC.concurrency)
 
     async def test_an_old_pod_leaves_the_settings_of_a_newer_one(self) -> None:
         for version, expected in (("1", 10.0), ("99", 77.0)):

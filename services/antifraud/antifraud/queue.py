@@ -15,6 +15,7 @@ from typing import Any
 import nats
 from nats.aio.client import Client
 from nats.aio.msg import Msg
+from nats.errors import ConnectionClosedError
 from nats.errors import Error as NatsError
 from nats.js import JetStreamContext
 from nats.js.api import AckPolicy, ConsumerConfig, DiscardPolicy, StorageType, StreamConfig
@@ -52,14 +53,20 @@ class Consumer:
 
 
 async def connect(url: str, name: str) -> Client:
+    said: set[str] = set()
+
     async def disconnected() -> None:
+        said.clear()
         log.warning("queue disconnected")
 
     async def reconnected() -> None:
         log.info("queue reconnected")
 
     async def failed(err: Exception) -> None:
-        log.debug("queue error", extra={"err": repr(err)})
+        # The client tries again every 250 ms, and each cause needs only one line. The limit is for texts that never repeat.
+        if repr(err) not in said and len(said) < 20:
+            said.add(repr(err))
+            log.warning("queue error", extra={"err": repr(err)})
 
     return await eventually(
         "queue",
@@ -77,8 +84,13 @@ async def eventually[T](what: str, attempt: Callable[[], Awaitable[T]]) -> T:
         try:
             async with asyncio.timeout(10):
                 return await attempt()
+        except ConnectionClosedError:
+            # Final: this client never connects again.
+            raise
         except (NatsError, OSError, TimeoutError) as err:
-            if isinstance(err, APIError) and not isinstance(err, (NotFoundError, ServiceUnavailableError)):
+            # 10047 is the lack of space, which may be momentary: while several pods create
+            # the same stream, the broker reserves its space once for each.
+            if isinstance(err, APIError) and not isinstance(err, (NotFoundError, ServiceUnavailableError)) and err.err_code != 10047:
                 raise
             if not said and time.monotonic() - since > 5:
                 said = True
@@ -124,7 +136,7 @@ class Worker:
         self._room = Room(spec.concurrency)
 
     async def run(self) -> None:
-        """Returns after `stop` is set and the messages in progress are done. Raises when the consumer is gone."""
+        """Returns after `stop` is set and the messages in progress are done. Raises when the consumer or the connection is gone for good."""
         async with asyncio.TaskGroup() as group:
             for _ in range(self._spec.concurrency):
                 group.create_task(self._pull())
@@ -134,6 +146,13 @@ class Worker:
         sub = await self._js.pull_subscribe_bind(self._spec.name, stream=self._spec.stream)
         failures = silent = 0
         while not self._stop.is_set():
+            if self._nc.is_closed:
+                # The client gives up for good after some errors of the broker, such as a refused login. Only a new process connects again.
+                raise RuntimeError("the connection to the queue is closed")
+            if not self._nc.is_connected:
+                # A request made now would wait in the client, and all of them would reach the broker together.
+                await self._sleep(0.25)
+                continue
             # When everything fails, a dependency is down. Slowing down keeps the
             # backlog in the stream instead of spending its attempts.
             if failures >= 3 and await self._sleep(backoff(failures)):
