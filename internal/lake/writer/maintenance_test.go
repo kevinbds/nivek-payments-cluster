@@ -100,7 +100,7 @@ func TestMaintenance(t *testing.T) {
 	}
 	const commits, more, rows, keep, grace = 60, 20, 5, 10, 300 * time.Millisecond
 	tender := func() *maintenance {
-		m := newMaintenance(catalog(url), grace, keep)
+		m := newMaintenance(catalog(url), nil, grace, keep)
 		m.compact.MinFiles, m.grace, m.sweep = 4, grace, 0
 		return m
 	}

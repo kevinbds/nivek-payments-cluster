@@ -21,8 +21,8 @@ const scope = "github.com/kevinbds/nivek-payments-cluster/internal/lake/writer"
 
 // maintenance keeps the tables from growing with every commit. It merges the
 // small files of bronze, drops old snapshots, and deletes the files that no
-// snapshot needs. Its handles are its own, so a batch never waits for it: the
-// two only meet when they publish, and then the one that loses tries again.
+// snapshot needs. Its handles are its own, so a batch waits only while merged
+// files are published. In the other steps the one that loses tries again.
 type maintenance struct {
 	catalog *iceberg.Catalog
 	compact iceberg.Compaction
@@ -42,11 +42,12 @@ type tended struct {
 	sweep     time.Time // when to look for lost files
 }
 
-func newMaintenance(catalog *iceberg.Catalog, maxAge time.Duration, keep int) *maintenance {
+// cut runs a function while no batch is being committed.
+func newMaintenance(catalog *iceberg.Catalog, cut func(func()), maxAge time.Duration, keep int) *maintenance {
 	steps, _ := otel.Meter(scope).Int64Counter("lake.maintenance", metric.WithDescription("Maintenance of a table that found something to do, by step and outcome"))
 	return &maintenance{catalog: catalog, maxAge: maxAge, keep: keep,
 		// Up to 15 small files stay in each day, and a run reads at most 4 MiB.
-		compact: iceberg.Compaction{MinFiles: 16, SmallBytes: 1 << 20, MaxBytes: 4 << 20},
+		compact: iceberg.Compaction{MinFiles: 16, SmallBytes: 1 << 20, MaxBytes: 4 << 20, Cut: cut},
 		// The longest query takes two minutes.
 		grace: 3 * time.Minute, orphans: time.Hour, sweep: time.Hour,
 		tables: map[string]*tended{}, steps: steps}

@@ -637,6 +637,53 @@ func TestLateCommit(t *testing.T) {
 	}
 }
 
+type slow struct{ http.RoundTripper }
+
+func (s slow) RoundTrip(r *http.Request) (*http.Response, error) {
+	time.Sleep(5 * time.Millisecond)
+	return s.RoundTripper.RoundTrip(r)
+}
+
+// Somebody commits without a pause, and a compaction needs longer than each of
+// those commits. It gets its turn.
+func TestCompactionAgainstABusyWriter(t *testing.T) {
+	url := laketest.Store(t, nil)
+	tb := create(t, catalog(url))
+	c := catalog(url)
+	c.S3.HTTP.Transport = slow{c.S3.HTTP.Transport}
+	other, err := c.Load(t.Context(), "bronze.t")
+	if err != nil {
+		t.Fatal(err)
+	}
+	var writing sync.Mutex
+	var stop atomic.Bool
+	var wg sync.WaitGroup
+	n := int64(0)
+	write := func() {
+		writing.Lock()
+		defer writing.Unlock()
+		appendRows(t, tb, n*10, 10, day0)
+		n++
+	}
+	write()
+	write()
+	wg.Go(func() {
+		for !stop.Load() {
+			write()
+		}
+	})
+	ctx, cancel := context.WithTimeout(t.Context(), 10*time.Second)
+	defer cancel()
+	merged, err := other.CompactTable(ctx, Compaction{MinFiles: 2, SmallBytes: 1 << 20, MaxBytes: 1 << 20,
+		Cut: func(f func()) { writing.Lock(); defer writing.Unlock(); f() }})
+	stop.Store(true)
+	wg.Wait()
+	if merged == 0 || err != nil {
+		t.Errorf("%d files were merged (%v)", merged, err)
+	}
+	checkIDs(t, ids(t, tb), n*10)
+}
+
 // A file has fewer rows than the table says. Merging it would hide that for ever.
 func TestCompactionCountsRows(t *testing.T) {
 	tb := create(t, catalog(laketest.Store(t, nil)))

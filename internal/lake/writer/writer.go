@@ -119,7 +119,7 @@ func Run(ctx context.Context, _ []string) error {
 	var background sync.WaitGroup
 	for _, loop := range []func(){
 		func() { runner.Loop(ctx, every) },
-		func() { newMaintenance(catalog, maxAge, keep).loop(ctx, tend) },
+		func() { newMaintenance(catalog, stream.Between, maxAge, keep).loop(ctx, tend) },
 	} {
 		background.Go(func() {
 			select {

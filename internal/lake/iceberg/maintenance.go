@@ -18,6 +18,11 @@ type Compaction struct {
 	MinFiles   int   // do nothing below this many small files in a partition
 	SmallBytes int64 // a file under this size is small
 	MaxBytes   int64 // compressed input of one run, which bounds its cost
+
+	// Cut runs f while this process commits nothing else to the table. In a
+	// table with thousands of files the commit of a compaction takes longer
+	// than the pause between two others, and would lose to them for ever.
+	Cut func(f func())
 }
 
 // CompactTable merges small files, one partition per commit. It returns how
@@ -40,6 +45,10 @@ func (t *Table) CompactTable(ctx context.Context, opt Compaction) (int, error) {
 			groups[key] = append(groups[key], f)
 		}
 	}
+	cut := opt.Cut
+	if cut == nil {
+		cut = func(f func()) { f() }
+	}
 	merged := 0
 	for _, group := range groups {
 		if len(group) < opt.MinFiles {
@@ -56,7 +65,12 @@ func (t *Table) CompactTable(ctx context.Context, opt Compaction) (int, error) {
 		if err != nil {
 			return merged, err
 		}
-		err = t.Commit(ctx, func(tx *Tx) error { return tx.Compact(group, []DataFile{file}, nil) })
+		cut(func() {
+			// The table went on during the merge, so the first attempt would be in vain.
+			if err = t.Refresh(ctx); err == nil {
+				err = t.Commit(ctx, func(tx *Tx) error { return tx.Compact(group, []DataFile{file}, nil) })
+			}
+		})
 		if errors.Is(err, errGone) {
 			// Another pod did it. Our file is most likely garbage, but after an
 			// unknown outcome it may be in the table: RemoveOrphans can tell.
