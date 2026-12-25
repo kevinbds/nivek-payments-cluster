@@ -488,7 +488,7 @@ describe('query with files and an object store that fail', () => {
   let pod: Pod;
   before(async () => {
     await cp(path.join(work, 'assets'), assets, { recursive: true });
-    pod = await Pod.start(['-rows', '12000', '-files', '12', '-days', '12'], { SHUTDOWN_DELAY: '0.5s500ms' }, assets);
+    pod = await Pod.start(['-rows', '12000', '-files', '12', '-days', '12'], { SHUTDOWN_DELAY: '1.5s500ms' }, assets);
   });
   after(() => pod?.close());
 
@@ -616,7 +616,7 @@ describe('what the builder of the models uses', () => {
       [{ partition_by: `(select count(*) from query_table('${TABLE}'))` }, 400, 'sql'],
       [{ partition_by: '(select count(*) from silver.none)' }, 404, 'not_found'],
       [{ sql: "copy (select 1) to 's3://lake/x.parquet'" }, 400, 'sql'],
-      [{ sql: `select id from ${TABLE}) union all (select 'x'` }, 400, 'sql'],
+      [{ sql: `select id from ${TABLE}) union all (select 'x', null` }, 400, 'sql'],
       [{ sql: 'select id from silver.none' }, 404, 'not_found'],
       [{ sources: { [TABLE]: { files: [{ path: 's3://lake/a.csv', bytes: 1 }] } } }, 400, 'bad_request'],
       [{ sources: { [TABLE]: { files: [], snapshot: '1' } } }, 400, 'bad_request'],

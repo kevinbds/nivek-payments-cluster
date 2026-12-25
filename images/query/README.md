@@ -55,6 +55,7 @@ Four things in DuckDB make this harder, and each has a workaround in `engine.ts`
   `XMLHttpRequest` that DuckDB uses is replaced.
 - Functions that take SQL or the name of a table as a text (`query`, `query_table`, `pragma_table_info`) cannot be called, because the pod has to
   see which tables a statement reads; `describe` works. The same goes for the ones that change the engine for everybody, such as `enable_logging`.
+- On Linux the body of a request has at most 4 MiB, room for a list of some 20,000 files.
 - An `ENUM` in a result has to be cast to `VARCHAR`, and in an Arrow answer an `INTERVAL` too.
 
 ## Run it on Linux
