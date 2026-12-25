@@ -96,7 +96,7 @@ Without a volume everything is in memory and ends with the pod. The log says so 
 
 A single user Postgres never checkpoints by itself, and its log would grow until the disk is full. The pod asks for a checkpoint after
 16 MiB of log (`CHECKPOINT_WAL_BYTES`), and every 30 s (`VACUUM_INTERVAL_MS`) vacuums and analyzes the tables that pass the thresholds
-of autovacuum. Both wait in the queue like any client.
+of autovacuum. Both wait in the queue like any client. A table where that fails shows up in the log each time, and the others go on.
 
 ## HTTP on 8080
 

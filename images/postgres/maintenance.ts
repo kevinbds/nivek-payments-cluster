@@ -1,7 +1,7 @@
 // What the checkpointer and autovacuum processes do in a normal server. Here
 // there is a single process, so somebody has to ask for it.
 
-import type { Engine } from './engine.ts';
+import { type Engine, EngineCrash } from './engine.ts';
 import type { PgData } from './pgdata.ts';
 import type { Pooler } from './pooler.ts';
 
@@ -76,12 +76,20 @@ export class Maintenance {
       await this.#engine.command('select pg_stat_force_next_flush()');
       tables = await this.#engine.command(NEEDY);
     });
+    const failed: Error[] = [];
     for (const [name = '', vacuum, analyze] of tables) {
-      if (vacuum === 't') await this.#step(`vacuum ${analyze === 't' ? '(analyze) ' : ''}${name}`);
-      else if (analyze === 't') await this.#step(`analyze ${name}`);
-      else continue;
-      this.stats.vacuums++;
+      try {
+        if (vacuum === 't') await this.#step(`vacuum ${analyze === 't' ? '(analyze) ' : ''}${name}`);
+        else if (analyze === 't') await this.#step(`analyze ${name}`);
+        else continue;
+        this.stats.vacuums++;
+      } catch (err) {
+        // One table with a broken index, or that was just dropped, is no reason to let the others grow.
+        if (err instanceof EngineCrash) throw err;
+        failed.push(err as Error);
+      }
     }
+    if (failed.length > 0) throw new AggregateError(failed, failed.map((err) => err.message).join('; '));
   }
 
   async #step(sql: string): Promise<void> {

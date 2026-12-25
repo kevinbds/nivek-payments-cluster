@@ -39,3 +39,20 @@ test('the disk stops growing, and without maintenance it does not', async () => 
   const without = await churn(false, 45);
   assert.ok(without > long * 1.5, `${without} bytes without maintenance, ${long} with it`);
 });
+
+test('a table that cannot be analyzed does not stop the others', async () => {
+  const { seed, blob } = await image;
+  const data = new PgData(Volume.memory(new MemoryDevice()));
+  data.create(seed, blob);
+  const engine = await Engine.start(data);
+  const pooler = new Pooler(engine, data);
+  const maintenance = new Maintenance(engine, data, pooler, { vacuumMs: 0 });
+  for (const name of ['first', 'broken', 'last']) await engine.command(`create table ${name} as select i from generate_series(1, 2000) i`);
+  await engine.command("create function f(i int) returns int immutable language plpgsql as 'begin return i; end'; create index on broken (f(i))");
+  await engine.command("create or replace function f(i int) returns int immutable language plpgsql as $$ begin raise 'no f anymore'; end $$");
+  await assert.rejects(maintenance.run(), /public\.broken: no f anymore$/);
+  const analyzed = await engine.command("select relname from pg_stat_user_tables where last_vacuum is not null and last_analyze is not null order by 1");
+  assert.deepEqual(analyzed, [['first'], ['last']]);
+  await pooler.close();
+  await engine.close();
+});
