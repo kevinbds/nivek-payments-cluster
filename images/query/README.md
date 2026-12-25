@@ -29,12 +29,14 @@ read, and files up to 256 KiB come whole. A file of the lake never changes, so a
 The price is that everything one query reads must fit in the cache at once (`QUERY_CACHE_MIB`, 64 by default), or it would never finish.
 Beyond that it gets `too_much_data`.
 
-Three things in DuckDB make this harder, and each has a workaround in `engine.ts`:
+Four things in DuckDB make this harder, and each has a workaround in `engine.ts` or `duckdb.ts`:
 
 - A read that fails leaves an empty page in the file buffer of DuckDB-Wasm, and the next read trusts it. The file is dropped before the query
   starts again.
 - DuckDB-Wasm reads files in pages of 16 KiB, and the Avro reader takes the first page for the whole file. The metadata of a table is registered
   to be read without pages, and dropped again when the next query starts.
+- An open that fails doubles a table inside DuckDB-Wasm, and 30 of them take all its memory. A file that is not in the cache opens with one byte
+  instead, and the read of it fails.
 - The iceberg extension calls `std::terminate` when it cannot open a manifest. The manifests are loaded before it runs, and calling its functions
   directly is refused.
 

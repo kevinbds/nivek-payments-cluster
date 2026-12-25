@@ -343,6 +343,16 @@ describe('query', () => {
     assert.deepEqual(seen, []);
   });
 
+  test('objects that are not there cost no memory', async () => {
+    const before = (await pod.get('/metrics.json')).body['memoryBytes'] as number;
+    for (let i = 0; i < 40; i++) {
+      const a = await pod.query(`select * from read_text('s3://lake/none/${i}')`);
+      assert.deepEqual([a.status, a.error?.code], [502, 'object_store'], JSON.stringify(a));
+    }
+    const after = (await pod.get('/metrics.json')).body['memoryBytes'] as number;
+    assert.ok(after - before < 32 << 20, `${before} to ${after}`);
+  });
+
   test('a bad request says which field is wrong', async () => {
     for (const [body, message] of [
       ['{', /JSON object/],

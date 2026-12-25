@@ -10,7 +10,7 @@
 import { DataType, RecordBatch, Table as ArrowTable, tableFromIPC, tableToIPC, type Field, type Schema } from 'apache-arrow';
 import { DuckDB, identifier, literal, SqlError, type Asset } from './duckdb.ts';
 import { columns, Lake, NAMESPACES, NoSuchTable, version, type Version } from './lake.ts';
-import { ObjectError, type Objects } from './objects.ts';
+import { inBucket, ObjectError, type Objects } from './objects.ts';
 import { Pages, TooMuchData } from './pages.ts';
 import { rowsWithin, UnsupportedType } from './result.ts';
 
@@ -165,8 +165,11 @@ export class Engine {
 
   static async start(options: Options): Promise<Engine> {
     const trace = { get: (): string | undefined => undefined };
-    const pages = new Pages((path, from, to, signal) => options.objects.range(path, from, to, signal, trace.get()), options.cacheMiB << 20);
-    const duck = await DuckDB.start({ pages, bucket: options.bucket, asset: options.asset, memoryMiB: options.memoryMiB, log: options.log });
+    const pages = new Pages((path, from, to, signal) => {
+      if (!inBucket(options.bucket, path)) throw new SqlError(`IO Error: cannot open ${path}: only s3:// objects of the lake`);
+      return options.objects.range(path, from, to, signal, trace.get());
+    }, options.cacheMiB << 20);
+    const duck = await DuckDB.start({ pages, asset: options.asset, memoryMiB: options.memoryMiB, log: options.log });
     return new Engine(options, duck, pages, trace);
   }
 
