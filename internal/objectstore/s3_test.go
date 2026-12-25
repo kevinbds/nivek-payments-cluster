@@ -237,6 +237,80 @@ func TestDamagedUpload(t *testing.T) {
 	}
 }
 
+// What a client says about its upload is true, or the upload is refused. What
+// the store cannot check or keep is refused too.
+func TestUploadIsWhatWasAnnounced(t *testing.T) {
+	const (
+		data    = "123456789"
+		nvme    = "rosUhgp5mIg=" // of the 9 digits, 0xae8b14860a799888 in every list of CRCs
+		sha1    = "98O8HYCOBHMq32eZZczDTKeuNEE="
+		crc32   = "y/Q5Jg=="
+		chunked = "9\r\n" + data + "\r\n0\r\n"
+	)
+	stream := func(size, trailer string) []string {
+		return []string{"X-Amz-Content-Sha256", "STREAMING-UNSIGNED-PAYLOAD-TRAILER", "X-Amz-Decoded-Content-Length", size, "X-Amz-Trailer", trailer}
+	}
+	h := Handler{Store: open(t, t.TempDir())}
+	for name, c := range map[string]struct {
+		body   string
+		header []string
+		want   error
+	}{
+		"checksums that match":                 {data, []string{"X-Amz-Checksum-Crc64nvme", nvme, "X-Amz-Checksum-Sha1", sha1, "X-Amz-Checksum-Type", "FULL_OBJECT"}, nil},
+		"another crc64nvme":                    {"987654321", []string{"X-Amz-Checksum-Crc64nvme", nvme}, ErrBadDigest},
+		"another sha1":                         {"987654321", []string{"X-Amz-Checksum-Sha1", sha1}, ErrBadDigest},
+		"checksum of a kind that is not known": {data, []string{"X-Amz-Checksum-Xxhash64", nvme}, errNotImplemented},
+
+		"chunks with a trailer":      {chunked + "x-amz-checksum-crc32:" + crc32 + "\r\nx-amz-trailer-signature:0\r\n\r\n", stream("9", "x-amz-checksum-crc32"), nil},
+		"no line feed at the end":    {chunked + "x-amz-checksum-crc32:" + crc32, stream("9", "x-amz-checksum-crc32"), nil},
+		"chunks without a checksum":  {chunked + "\r\n", []string{"X-Amz-Content-Sha256", "STREAMING-AWS4-HMAC-SHA256-PAYLOAD"}, nil},
+		"a trailer that is missing":  {chunked + "\r\n", stream("9", "x-amz-checksum-crc32"), ErrBadDigest},
+		"a trailer nobody announced": {chunked + "x-amz-checksum-crc32:" + crc32 + "\r\n\r\n", stream("9", ""), errInvalidArgument},
+		"a trailer of another kind":  {chunked + "\r\n", stream("9", "x-amz-checksum-xxhash64"), errNotImplemented},
+		"fewer bytes":                {chunked + "\r\n", stream("10", ""), errInvalidArgument},
+		"more bytes":                 {chunked + "\r\n", stream("8", ""), errInvalidArgument},
+		"a size that is no number":   {chunked + "\r\n", stream("-9", ""), errInvalidArgument},
+		"a line without an end":      {strings.Repeat("0", 1<<20), stream("9", ""), errInvalidArgument},
+		"the same in the trailer":    {chunked + strings.Repeat("x", 1<<20), stream("9", ""), errInvalidArgument},
+
+		"framing only": {chunked, append(stream("9", ""), "Content-Encoding", "aws-chunked"), nil},
+		"gzip":         {chunked, append(stream("9", ""), "Content-Encoding", "gzip, aws-chunked"), errNotImplemented},
+		"metadata":     {data, []string{"X-Amz-Meta-Owner", "me"}, errNotImplemented},
+		"encryption":   {data, []string{"X-Amz-Server-Side-Encryption", "AES256"}, errNotImplemented},
+		"a lock":       {data, []string{"X-Amz-Object-Lock-Mode", "COMPLIANCE"}, errNotImplemented},
+		"no effect":    {data, []string{"X-Amz-Acl", "private", "X-Amz-Storage-Class", "STANDARD"}, nil},
+	} {
+		w := send(t, h, "PUT", "/lake/k", c.body, c.header...)
+		if c.want != nil {
+			if w.Code != statusOf[c.want] || !strings.Contains(w.Body.String(), "<Code>"+c.want.Error()+"</Code>") {
+				t.Errorf("%s: %d %s", name, w.Code, w.Body)
+			}
+			if _, err := h.Store.Stat("lake", "k"); err == nil {
+				t.Errorf("%s: refused and stored", name)
+			}
+			continue
+		}
+		if w.Code != 200 || content(t, h.Store, "k") != data {
+			t.Errorf("%s: %d %s", name, w.Code, w.Body)
+		}
+		if err := h.Store.Delete("lake", "k", Condition{}); err != nil {
+			t.Fatal(err)
+		}
+	}
+	id, err := h.Store.CreateUpload("lake", "k", "")
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, x := range [][]string{
+		{"PUT", "&partNumber=1", "X-Amz-Copy-Source", "/lake/other"},
+		{"POST", "", "X-Amz-Checksum-Crc64nvme", nvme},
+	} {
+		if w := send(t, h, x[0], "/lake/k?uploadId="+id+x[1], "", x[2:]...); w.Code != 501 {
+			t.Errorf("%v: %d %s", x, w.Code, w.Body)
+		}
+	}
+}
+
 func client(t *testing.T, wrap func(http.Handler) http.Handler) *s3.Client {
 	url, cred := serve(t, wrap)
 	return &s3.Client{Endpoint: url, HTTP: &http.Client{Transport: &http.Transport{MaxIdleConnsPerHost: 16}}, Credentials: cred}

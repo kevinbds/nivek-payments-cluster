@@ -271,7 +271,8 @@ The browser has a single Postgres session. Transactions must be short, never wai
 - `lake-writer` builds `silver` and `gold`: it decides what to run, sends the SQL of the models in `lake/models/` to `query`, tests the result and
   commits it. `query` only computes: it never moves a pointer.
 - Object store API, path style: `PUT` (with `If-None-Match: *` and `If-Match`), `GET` with `Range`, `HEAD`, `DELETE`, `ListObjectsV2`, multipart
-  upload. Anything else gets `501 NotImplemented`. Keys arrive untouched, also with `//` or `..`.
+  upload. Anything else gets `501 NotImplemented`, also a write with metadata, tags, encryption or a `Content-Encoding`, which would be lost.
+  Keys arrive untouched, also with `//` or `..`, and must be UTF-8.
 - `Authorization` in the object store: with `AWS_ACCESS_KEY_ID` and `AWS_SECRET_ACCESS_KEY` set, every request needs an AWS signature version 4 made
   with them, or it gets 403. Without them the header is ignored and every client may do everything. The browser runs without: only pods of the
   same tab can connect. On Linux set them, and also in `lake-writer` and `query`. With only one of the two the store does not start.

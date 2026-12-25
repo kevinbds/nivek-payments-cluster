@@ -3,6 +3,7 @@ package objectstore
 import (
 	"bufio"
 	"crypto/md5"
+	"crypto/sha1"
 	"crypto/sha256"
 	"crypto/subtle"
 	"encoding/base64"
@@ -12,6 +13,7 @@ import (
 	"fmt"
 	"hash"
 	"hash/crc32"
+	"hash/crc64"
 	"io"
 	"log/slog"
 	"net/http"
@@ -261,6 +263,11 @@ func (h Handler) deleteMany(w http.ResponseWriter, r *http.Request, name string)
 }
 
 func (h Handler) object(w http.ResponseWriter, r *http.Request, bucketName, key string, q url.Values) error {
+	if r.Method == http.MethodPut || r.Method == http.MethodPost {
+		if err := storable(r.Header); err != nil {
+			return err
+		}
+	}
 	id := q.Get("uploadId")
 	switch {
 	case r.Method == http.MethodPost && q.Has("uploads"):
@@ -291,9 +298,6 @@ func (h Handler) object(w http.ResponseWriter, r *http.Request, bucketName, key 
 		if err != nil {
 			return err
 		}
-		if r.Header.Get("X-Amz-Copy-Source") != "" {
-			return fmt.Errorf("%w: CopyObject", errNotImplemented)
-		}
 		body, err := verifiedBody(r)
 		if err != nil {
 			return err
@@ -312,6 +316,28 @@ func (h Handler) object(w http.ResponseWriter, r *http.Request, bucketName, key 
 		return nil
 	}
 	return errNotImplemented
+}
+
+// storable refuses what this store would forget, when that changes what a client
+// reads later or a promise that it asked for.
+func storable(h http.Header) error {
+	if h.Get("X-Amz-Copy-Source") != "" {
+		return fmt.Errorf("%w: CopyObject", errNotImplemented)
+	}
+	for name := range h {
+		for _, prefix := range []string{"X-Amz-Meta-", "X-Amz-Object-Lock-", "X-Amz-Server-Side-Encryption", "X-Amz-Tagging", "X-Amz-Write-Offset-Bytes"} {
+			if strings.HasPrefix(name, prefix) {
+				return fmt.Errorf("%w: header %s", errNotImplemented, name)
+			}
+		}
+	}
+	for encoding := range strings.SplitSeq(strings.Join(h.Values("Content-Encoding"), ","), ",") {
+		// aws-chunked is only for the way here, see verifiedBody.
+		if encoding = strings.TrimSpace(encoding); encoding != "" && encoding != "aws-chunked" {
+			return fmt.Errorf("%w: Content-Encoding %s", errNotImplemented, encoding)
+		}
+	}
+	return nil
 }
 
 func (h Handler) get(w http.ResponseWriter, r *http.Request, bucketName, key string) error {
@@ -382,6 +408,12 @@ func (h Handler) multipart(w http.ResponseWriter, r *http.Request, bucketName, k
 		if err != nil {
 			return err
 		}
+		for name := range r.Header {
+			if isChecksum(name) {
+				// It is not about this body, it is about the object.
+				return fmt.Errorf("%w: %s of a whole upload", errNotImplemented, name)
+			}
+		}
 		var in struct {
 			Part []struct {
 				PartNumber int
@@ -440,20 +472,37 @@ func readXML(r *http.Request, v any) error {
 	return nil
 }
 
-// verifiedBody returns the payload without transport framing. Its last Read
-// fails with BadDigest when a checksum sent by the client does not match, so
-// a damaged upload never becomes an object.
-func verifiedBody(r *http.Request) (io.Reader, error) {
-	v := &verifier{r: r.Body, want: map[string][]byte{}, sums: map[string]hash.Hash{}}
-	if r.ContentLength > 0 {
-		v.left = r.ContentLength
+// isChecksum tells the headers that carry a checksum from those about one.
+func isChecksum(name string) bool {
+	switch name {
+	case "X-Amz-Checksum-Algorithm", "X-Amz-Checksum-Mode", "X-Amz-Checksum-Type":
+		return false
 	}
+	return strings.HasPrefix(name, "X-Amz-Checksum-")
+}
+
+// verifiedBody returns the payload without transport framing. Its last Read
+// fails with BadDigest when a checksum announced by the client does not match
+// or did not arrive, so a damaged upload never becomes an object.
+func verifiedBody(r *http.Request) (io.Reader, error) {
+	v := &verifier{r: r.Body, size: r.ContentLength, want: map[string][]byte{}, sums: map[string]hash.Hash{}}
 	declared := r.Header.Get("X-Amz-Content-Sha256")
 	if strings.HasPrefix(declared, "STREAMING-") {
 		v.r = &awsChunked{r: bufio.NewReaderSize(r.Body, 64<<10), trailer: v.expect}
-		v.left = 0
-		for _, name := range strings.Split(r.Header.Get("X-Amz-Trailer"), ",") {
-			v.track(strings.TrimSpace(name))
+		v.size = -1
+		if s := r.Header.Get("X-Amz-Decoded-Content-Length"); s != "" {
+			n, err := strconv.ParseInt(s, 10, 64)
+			if err != nil || n < 0 {
+				return nil, errInvalidArgument
+			}
+			v.size = n
+		}
+		for name := range strings.SplitSeq(r.Header.Get("X-Amz-Trailer"), ",") {
+			if name = strings.TrimSpace(name); name != "" {
+				if err := v.track(name); err != nil {
+					return nil, err
+				}
+			}
 		}
 	} else if len(declared) == 2*sha256.Size {
 		v.sums["sha256"] = sha256.New()
@@ -463,9 +512,11 @@ func verifiedBody(r *http.Request) (io.Reader, error) {
 		}
 		v.want["sha256"] = b
 	}
-	for _, name := range []string{"Content-MD5", "X-Amz-Checksum-Crc32", "X-Amz-Checksum-Crc32c", "X-Amz-Checksum-Sha256"} {
-		if value := r.Header.Get(name); value != "" {
-			v.track(name)
+	for name := range r.Header {
+		if value := r.Header.Get(name); value != "" && (isChecksum(name) || name == "Content-Md5") {
+			if err := v.track(name); err != nil {
+				return nil, err
+			}
 			if err := v.expect(name, value); err != nil {
 				return nil, err
 			}
@@ -476,30 +527,41 @@ func verifiedBody(r *http.Request) (io.Reader, error) {
 
 type verifier struct {
 	r    io.Reader
-	left int64 // bytes announced and not received
+	size int64 // as announced, -1 when it was not
+	got  int64
 	want map[string][]byte
 	sums map[string]hash.Hash
 }
 
-func (v *verifier) track(name string) {
-	switch strings.ToLower(name) {
+func (v *verifier) track(name string) error {
+	var h hash.Hash
+	switch name = strings.ToLower(name); name {
 	case "content-md5":
-		v.sums["content-md5"] = md5.New()
+		h = md5.New()
 	case "x-amz-checksum-crc32":
-		v.sums["x-amz-checksum-crc32"] = crc32.NewIEEE()
+		h = crc32.NewIEEE()
 	case "x-amz-checksum-crc32c":
-		v.sums["x-amz-checksum-crc32c"] = crc32.New(crc32.MakeTable(crc32.Castagnoli))
+		h = crc32.New(crc32.MakeTable(crc32.Castagnoli))
+	case "x-amz-checksum-crc64nvme":
+		h = crc64.New(crc64.MakeTable(0x9a6c9329ac4bc9b5))
+	case "x-amz-checksum-sha1":
+		h = sha1.New()
 	case "x-amz-checksum-sha256":
-		v.sums["x-amz-checksum-sha256"] = sha256.New()
+		h = sha256.New()
+	default:
+		return fmt.Errorf("%w: %s", errNotImplemented, name)
 	}
+	v.sums[name] = h
+	return nil
 }
 
 func (v *verifier) expect(name, value string) error {
+	name = strings.ToLower(name)
 	b, err := base64.StdEncoding.DecodeString(strings.TrimSpace(value))
-	if err != nil {
+	if err != nil || v.sums[name] == nil {
 		return errInvalidArgument
 	}
-	v.want[strings.ToLower(name)] = b
+	v.want[name] = b
 	return nil
 }
 
@@ -508,15 +570,15 @@ func (v *verifier) Read(p []byte) (int, error) {
 	for _, h := range v.sums {
 		h.Write(p[:n])
 	}
-	v.left -= int64(n)
+	v.got += int64(n)
 	if err != io.EOF {
 		return n, err
 	}
-	if v.left > 0 {
-		return n, io.ErrUnexpectedEOF
+	if v.size >= 0 && v.got != v.size {
+		return n, fmt.Errorf("%w: the body has %d bytes instead of %d", errInvalidArgument, v.got, v.size)
 	}
 	for name, h := range v.sums {
-		if want := v.want[name]; want != nil && subtle.ConstantTimeCompare(want, h.Sum(nil)) == 0 {
+		if subtle.ConstantTimeCompare(v.want[name], h.Sum(nil)) == 0 {
 			return n, fmt.Errorf("%w: %s", ErrBadDigest, name)
 		}
 	}
@@ -526,7 +588,9 @@ func (v *verifier) Read(p []byte) (int, error) {
 // awsChunked decodes the aws-chunked encoding, which AWS SDKs use to send a
 // checksum after the body: "<hex size>[;chunk-signature=...]\r\n<data>\r\n",
 // ended by a chunk of size 0 and trailer lines. The signature of each chunk is
-// not checked: the headers are signed and the checksum covers the bytes.
+// not checked: the headers are signed, and they say which checksum covers the
+// bytes. A client that sends none, as with STREAMING-AWS4-HMAC-SHA256-PAYLOAD,
+// has only its connection to protect them.
 type awsChunked struct {
 	r       *bufio.Reader
 	left    int64
@@ -535,12 +599,22 @@ type awsChunked struct {
 	trailer func(name, value string) error
 }
 
+// line reads up to a line feed. It has to fit in the buffer, or a body without
+// one would end up in memory.
 func (c *awsChunked) line() (string, error) {
-	s, err := c.r.ReadString('\n')
-	if err == io.EOF {
-		err = io.ErrUnexpectedEOF
+	s, err := c.r.ReadSlice('\n')
+	if err == bufio.ErrBufferFull {
+		err = fmt.Errorf("%w: line of a chunk", errInvalidArgument)
 	}
-	return strings.TrimRight(s, "\r\n"), err
+	return strings.TrimRight(string(s), "\r\n"), err
+}
+
+// early is for a body that ends where it may not.
+func early(err error) error {
+	if err == io.EOF {
+		return io.ErrUnexpectedEOF
+	}
+	return err
 }
 
 func (c *awsChunked) Read(p []byte) (int, error) {
@@ -550,13 +624,13 @@ func (c *awsChunked) Read(p []byte) (int, error) {
 	if c.left == 0 {
 		if c.started {
 			if _, err := c.line(); err != nil {
-				return 0, err
+				return 0, early(err)
 			}
 		}
 		c.started = true
 		head, err := c.line()
 		if err != nil {
-			return 0, err
+			return 0, early(err)
 		}
 		size, _, _ := strings.Cut(head, ";")
 		if c.left, err = strconv.ParseInt(size, 16, 64); err != nil || c.left < 0 {
@@ -565,24 +639,19 @@ func (c *awsChunked) Read(p []byte) (int, error) {
 		if c.left == 0 {
 			c.done = true
 			for {
-				s, err := c.r.ReadString('\n')
-				if name, value, ok := strings.Cut(strings.TrimRight(s, "\r\n"), ":"); ok {
+				s, err := c.line()
+				if name, value, ok := strings.Cut(s, ":"); ok {
 					if err := c.trailer(name, value); err != nil && !strings.HasPrefix(name, "x-amz-trailer") {
 						return 0, err
 					}
 				}
-				if err == io.EOF {
-					return 0, io.EOF
-				} else if err != nil {
-					return 0, err
+				if err != nil {
+					return 0, err // io.EOF when all is well
 				}
 			}
 		}
 	}
 	n, err := c.r.Read(p[:min(int64(len(p)), c.left)])
 	c.left -= int64(n)
-	if err == io.EOF {
-		err = io.ErrUnexpectedEOF
-	}
-	return n, err
+	return n, early(err)
 }
