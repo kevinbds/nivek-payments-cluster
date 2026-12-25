@@ -370,6 +370,45 @@ test('the journal is compacted and the file shrinks', () => {
   assert.deepEqual(again.usage(), { used: 0, total: 0 });
 });
 
+for (const step of ['written', 'flushed'] as const) {
+  test(`a write that is recorded succeeds even when a new journal cannot be ${step}`, () => {
+    let full = false;
+    let refused = 0;
+    const refuse = (when: boolean): void => {
+      if (!full || !when) return;
+      refused++;
+      throw new DOMException('full', 'QuotaExceededError');
+    };
+    const files = [new MemoryDevice(), new MemoryDevice(), new MemoryDevice()];
+    const devices = files.map((d, i): Device => ({
+      read: (b, o) => d.read(b, o),
+      getSize: () => d.getSize(),
+      truncate: (n) => d.truncate(n),
+      flush: () => refuse(step === 'flushed' && i > 0),
+      close: () => {},
+      write: (b, o) => {
+        refuse(step === 'written' && i > 0 && o.at === 0);
+        return d.write(b, o);
+      },
+    }));
+    const longest = () => Math.max(files[1]!.getSize(), files[2]!.getSize());
+    const fs = mounted(mount(devices, 1000));
+    const fd = fs.open('/data/log', O_RDWR | O_CREAT | O_APPEND);
+    const write = (times: number) => {
+      for (let i = 0; i < times; i++) fs.write(fd, text('0123456789'), null);
+    };
+    full = true;
+    write(200);
+    assert.equal(fs.fstat(fd).size, 2000);
+    assert.deepEqual(tree(mounted(mount(files.map(clone)))), tree(fs), 'as after a kill');
+    const long = longest();
+    assert.ok(refused > 1 && refused <= long / 1000, `${refused} attempts for ${long} bytes`);
+    full = false;
+    write(40);
+    assert.ok(longest() < long, 'a new journal starts when there is room again');
+  });
+}
+
 test('a journal nobody can read is an error, not an empty volume', () => {
   const files = [new MemoryDevice(), new MemoryDevice(), new MemoryDevice()];
   put(mounted(mount(files)), '/data/a', text('precious'));

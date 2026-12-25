@@ -124,6 +124,8 @@ export class Volume {
   #active = 0;
   #logSize = 0;
   #snapshotSize = 0;
+  /** Size of the journal that makes it worth trying again, after a new one did not fit on the disk. */
+  #retryAt = 0;
   #pending: string[] = [];
   /** The journal missed a change because the disk was full: only a new snapshot can fix it. */
   #behind = false;
@@ -540,8 +542,18 @@ export class Volume {
       return;
     }
     this.#commit();
-    if (this.#logSize > Math.max(this.#compactAt, 3 * this.#snapshotSize)) this.#compact();
+    if (this.#logSize > Math.max(this.#compactAt, 3 * this.#snapshotSize, this.#retryAt)) this.#tidy();
     else if (this.#freedBlocks > MAX_FREED) this.sync();
+  }
+
+  /** A full disk is no reason to fail here: the operation is recorded, and the long journal is as good as a new one. */
+  #tidy(): void {
+    try {
+      this.#compact();
+    } catch (err) {
+      if (!(err instanceof FsError) || err.code !== 'ENOSPC') throw err;
+      this.#retryAt = this.#logSize + this.#compactAt;
+    }
   }
 
   /** Writes the pending lines at once, so an operation is never half recorded. */
@@ -572,13 +584,20 @@ export class Volume {
       this.#dataDirty = false;
       log.truncate(0);
     });
-    writeAll(log, bytes, 0);
-    guard(() => log.flush());
+    try {
+      writeAll(log, bytes, 0);
+      guard(() => log.flush());
+    } catch (err) {
+      // Left here it could win at the next mount, over the journal that goes on taking the changes.
+      guard(() => log.truncate(0));
+      throw err;
+    }
     this.#logDirty = false;
     this.#touched.clear();
     this.#generation++;
     this.#active = target;
     this.#logSize = this.#snapshotSize = bytes.byteLength;
+    this.#retryAt = 0;
     this.#pending = [];
     this.#behind = false;
     this.#reuseFreed();
