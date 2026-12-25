@@ -5,6 +5,7 @@ import (
 	"slices"
 	"sort"
 	"sync"
+	"time"
 
 	"github.com/kevinbds/nivek-payments-cluster/internal/telemetry/model"
 )
@@ -24,7 +25,8 @@ const (
 // User is the caller of requests that arrive without a parent.
 const User = "user"
 
-// maxEdges bounds the map: service names come from outside.
+// maxEdges bounds the map: service names come from outside. A new edge takes the
+// place of one that nobody used for slowWindow.
 const maxEdges = 128
 
 // Bounds of the latency histograms, in seconds.
@@ -60,29 +62,30 @@ type Edge struct {
 	Failed   uint64
 	Duration Histogram // as the callee saw it
 	Wait     Histogram // from sending to processing, only for queues
+	used     time.Time
 }
 
 // Graph is the service map: who calls whom, how often, how well. Edges come
 // from pairs of spans, so a message that waited in a queue still connects both
 // sides.
 type Graph struct {
+	now   func() time.Time
 	mu    sync.Mutex
 	edges map[EdgeKey]*Edge
 }
 
-func newGraph() *Graph { return &Graph{edges: map[EdgeKey]*Edge{}} }
-
 func (g *Graph) add(k EdgeKey, failed bool, d model.Millis, wait *model.Millis) {
 	g.mu.Lock()
 	defer g.mu.Unlock()
-	e := g.edges[k]
+	e, now := g.edges[k], g.now()
 	if e == nil {
-		if len(g.edges) >= maxEdges {
+		if len(g.edges) >= maxEdges && !g.forgetIdle(now) {
 			return
 		}
 		e = &Edge{EdgeKey: k}
 		g.edges[k] = e
 	}
+	e.used = now
 	if failed {
 		e.Failed++
 	}
@@ -90,6 +93,20 @@ func (g *Graph) add(k EdgeKey, failed bool, d model.Millis, wait *model.Millis) 
 	if wait != nil {
 		e.Wait.observe(*wait)
 	}
+}
+
+func (g *Graph) forgetIdle(now time.Time) bool {
+	var idle *Edge
+	for _, e := range g.edges {
+		if idle == nil || e.used.Before(idle.used) {
+			idle = e
+		}
+	}
+	if now.Sub(idle.used) <= slowWindow {
+		return false
+	}
+	delete(g.edges, idle.EdgeKey)
+	return true
 }
 
 // Edges returns a copy, in a stable order.

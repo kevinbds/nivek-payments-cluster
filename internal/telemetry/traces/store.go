@@ -13,6 +13,7 @@ package traces
 import (
 	"cmp"
 	"container/list"
+	"maps"
 	"slices"
 	"sync"
 	"time"
@@ -114,7 +115,7 @@ func New(cfg Config, now func() time.Time) *Store {
 	cfg.MaxAge = cmp.Or(cfg.MaxAge, 2*time.Minute)
 	cfg.PerSecond = cmp.Or(cfg.PerSecond, 5)
 	cfg.SlowPerRoute = cmp.Or(cfg.SlowPerRoute, 5)
-	s := &Store{cfg: cfg, now: now, Graph: newGraph(), traces: map[trace.TraceID]*entry{}, backlinks: map[trace.TraceID][]backlink{}, services: map[string]map[*entry]struct{}{},
+	s := &Store{cfg: cfg, now: now, Graph: &Graph{now: now, edges: map[EdgeKey]*Edge{}}, traces: map[trace.TraceID]*entry{}, backlinks: map[trace.TraceID][]backlink{}, services: map[string]map[*entry]struct{}{},
 		open: list.New(), kept: map[string]*list.List{}, keptBytes: map[string]int64{}, consumers: map[string]time.Time{},
 		closed:  forgetful{known: map[trace.TraceID]struct{}{}},
 		sampler: sampler{perSecond: cfg.PerSecond, slowest: cfg.SlowPerRoute, routes: map[string][]slowTrace{}},
@@ -273,6 +274,7 @@ func (s *Store) Maintain() {
 		el = next
 	}
 	s.sampler.prune(now)
+	maps.DeleteFunc(s.consumers, func(_ string, seen time.Time) bool { return now.Sub(seen) >= slowWindow })
 	s.shrink(now)
 }
 
@@ -318,6 +320,7 @@ func (s *Store) decide(e *entry, now time.Time) {
 	}
 	s.stats.Decided[why]++
 	if displaced != nil && displaced.why == Slow && s.traces[displaced.id] == displaced {
+		displaced.ratio = 1 // it stays for certain, so it stands for no other
 		s.move(displaced, Sampled)
 	}
 	if why == dropped {

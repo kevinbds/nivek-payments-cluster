@@ -214,6 +214,26 @@ func TestSamplingKeepsErrorsAndSlowest(t *testing.T) {
 	}
 }
 
+// Whoever counts traces by their ratio must count this one once.
+func TestTraceThatWasSlowIsKeptForCertain(t *testing.T) {
+	l := newLab(Config{PerSecond: 0.001, SlowPerRoute: 1})
+	var list []trace.TraceID
+	for i := range 5 {
+		id := l.newID()
+		l.Add([]*model.Span{span(id, 1, 0, "api", model.KindServer, "GET /", 0, 100*(i+1))})
+		l.wait(6 * time.Second)
+		list = append(list, id)
+	}
+	for _, id := range list[:4] {
+		if got, _ := l.Get(id); got.KeptBy != Sampled || got.SampleRatio != 1 {
+			t.Errorf("kept by %q with ratio %v", got.KeptBy, got.SampleRatio)
+		}
+	}
+	if got, _ := l.Get(list[4]); got.KeptBy != Slow || got.SampleRatio != 0 {
+		t.Errorf("the slowest: kept by %q with ratio %v", got.KeptBy, got.SampleRatio)
+	}
+}
+
 func TestLowTrafficKeepsEverything(t *testing.T) {
 	l := newLab(Config{SlowPerRoute: 1})
 	for range 60 {
@@ -428,6 +448,42 @@ func TestGraphFailuresAndUninstrumentedPeers(t *testing.T) {
 	}
 	if want := map[string]uint64{"api>ledger ": 1, "api>object-store virtual_node": 0}; !reflect.DeepEqual(got, want) {
 		t.Errorf("%v", got)
+	}
+}
+
+// Names that nobody uses any more must not keep new ones away.
+func TestIdleNamesLeaveRoom(t *testing.T) {
+	l := newLab(Config{})
+	message := func(consumer, subject string) trace.TraceID {
+		id := l.newID()
+		l.Add([]*model.Span{
+			span(id, 1, 0, "api", model.KindProducer, "send", 0, 1, "messaging.destination.name", subject),
+			span(id, 2, 1, consumer, model.KindConsumer, "process", 1, 1, "messaging.destination.name", subject)})
+		return id
+	}
+	onMap := func(callee string) bool {
+		return slices.ContainsFunc(l.Graph.Edges(), func(e Edge) bool { return e.Callee == callee })
+	}
+	for i := range maxEdges {
+		l.wait(time.Second)
+		message(fmt.Sprint("old", i), fmt.Sprint("subject", i))
+	}
+	if message("early", "new"); onMap("early") {
+		t.Error("an edge that is still used lost its place")
+	}
+	l.wait(10 * time.Minute)
+	message("old5", "subject5")
+	message("ledger", "new")
+	if n := len(l.Graph.Edges()); n != maxEdges || !onMap("ledger") || !onMap("old5") || onMap("old0") {
+		t.Errorf("%d edges, new service on the map: %v", n, onMap("ledger"))
+	}
+
+	// The new subject has a reader, so a trace waits for it.
+	id := l.newID()
+	l.Add([]*model.Span{span(id, 1, 0, "api", model.KindProducer, "send", 0, 1, "messaging.destination.name", "new")})
+	l.wait(10 * time.Second)
+	if got, _ := l.Get(id); got.State != "open" {
+		t.Error("judged before the reader of a new subject answered")
 	}
 }
 
