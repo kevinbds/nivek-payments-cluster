@@ -133,5 +133,5 @@ func run(ctx context.Context, _ []string) error {
 		wg.Go(func() { s.audit.watch(ctx, interval) })
 	}
 	slog.Info("payments-api ready")
-	return service.ServeHTTP(ctx, platform.PortHTTP, s.Handler(), pool.Ping)
+	return service.ServeHTTP(ctx, platform.PortHTTP, s.Handler(), pgxx.Ready(pool))
 }

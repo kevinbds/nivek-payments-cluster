@@ -56,5 +56,5 @@ func run(ctx context.Context, _ []string) error {
 	return payments.Serve(ctx, func(ctx context.Context) error {
 		return queue.Consume(ctx, natsx.Consumer{Stream: "PAYMENTS", Name: "ledger", Subjects: []string{payments.SubjectApproved},
 			AckWait: ackWait, Concurrency: concurrency}, l.OnApproved)
-	}, pool.Ping)
+	}, pgxx.Ready(pool))
 }

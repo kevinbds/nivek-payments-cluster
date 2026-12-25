@@ -28,12 +28,17 @@ const scope = "github.com/kevinbds/nivek-payments-cluster/internal/pgxx"
 // session behind a pooler in transaction mode, the same constraint PgBouncer
 // imposes. In this mode a []byte goes as bytea, so pass JSON as a string or as
 // json.RawMessage.
+//
+// A pool has 4 connections, or as many as pool_max_conns in the URL says.
 func Open(ctx context.Context, service string) (*pgxpool.Pool, error) {
-	cfg, err := pgxpool.ParseConfig(platform.Env("DATABASE_URL", "postgres://postgres@postgres:5432/postgres?sslmode=disable"))
+	url := platform.Env("DATABASE_URL", "postgres://postgres@postgres:5432/postgres?sslmode=disable")
+	cfg, err := pgxpool.ParseConfig(url)
 	if err != nil {
 		return nil, err
 	}
-	cfg.MaxConns = 4
+	if !strings.Contains(url, "pool_max_conns") {
+		cfg.MaxConns = 4
+	}
 	cfg.ConnConfig.DefaultQueryExecMode = pgx.QueryExecModeExec
 	cfg.ConnConfig.DialFunc = func(ctx context.Context, _, addr string) (net.Conn, error) { return platform.DialAddr(ctx, addr) }
 	cfg.ConnConfig.LookupFunc = func(_ context.Context, host string) ([]string, error) { return []string{host}, nil }
@@ -55,6 +60,20 @@ func Open(ctx context.Context, service string) (*pgxpool.Pool, error) {
 func refused(err error) bool {
 	pg, ok := errors.AsType[*pgconn.PgError](err)
 	return ok && (strings.HasPrefix(pg.Code, "28") || strings.HasPrefix(pg.Code, "3D"))
+}
+
+// Ready is the readiness check of a service that cannot work without the
+// database. Only the log has the cause: anyone who reaches the port reads the
+// answer, and a connection error names the user, the database and its address.
+func Ready(pool *pgxpool.Pool) func(context.Context) error {
+	var warning platform.Warning
+	return func(ctx context.Context) error {
+		if err := pool.Ping(ctx); err != nil {
+			warning.Say(ctx, "not ready", err)
+			return errors.New("the database does not answer")
+		}
+		return nil
+	}
 }
 
 // InTx runs f in a transaction and retries when Postgres asks for it

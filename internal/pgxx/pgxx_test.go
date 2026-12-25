@@ -3,7 +3,12 @@
 package pgxx_test
 
 import (
+	"bytes"
 	"context"
+	"fmt"
+	"log/slog"
+	"os"
+	"strings"
 	"sync"
 	"testing"
 
@@ -66,6 +71,41 @@ func TestSpans(t *testing.T) {
 	}
 	if len(names) != 2 || names[0] != "postgres select" {
 		t.Fatalf("%q", names)
+	}
+}
+
+func TestReady(t *testing.T) {
+	testkit.Postgres(t)
+	cfg, err := pgxpool.ParseConfig(os.Getenv("DATABASE_URL"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	proxy := testkit.NewProxy(t, fmt.Sprintf("127.0.0.1:%d", cfg.ConnConfig.Port))
+	t.Setenv("DATABASE_URL", "postgres://postgres@"+proxy.Addr+"/postgres?sslmode=disable&pool_max_conns=7")
+	pool, err := pgxx.Open(t.Context(), "test")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer pool.Close()
+	if n := pool.Config().MaxConns; n != 7 {
+		t.Errorf("%d connections, the URL says 7", n)
+	}
+	ready := pgxx.Ready(pool)
+	if err := ready(t.Context()); err != nil {
+		t.Fatal(err)
+	}
+	var lines bytes.Buffer
+	before := slog.Default()
+	slog.SetDefault(slog.New(slog.NewTextHandler(&lines, nil)))
+	defer slog.SetDefault(before)
+	proxy.Cut()
+	for range 3 {
+		if err := ready(t.Context()); err == nil || err.Error() != "the database does not answer" {
+			t.Fatal(err)
+		}
+	}
+	if log := lines.String(); strings.Count(log, "\n") != 1 || !strings.Contains(log, "err=") {
+		t.Fatalf("want one line with the cause: %q", log)
 	}
 }
 

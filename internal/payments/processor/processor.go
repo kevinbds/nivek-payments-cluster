@@ -64,7 +64,7 @@ func run(ctx context.Context, _ []string) error {
 	defer queue.Close()
 	p := New(pool, queue)
 	slog.Info("processor ready")
-	return payments.Serve(ctx, func(ctx context.Context) error { return p.Consume(ctx, queue, concurrency) }, pool.Ping)
+	return payments.Serve(ctx, func(ctx context.Context) error { return p.Consume(ctx, queue, concurrency) }, pgxx.Ready(pool))
 }
 
 // Processor handles the messages.

@@ -77,7 +77,7 @@ func run(ctx context.Context, _ []string) error {
 	janitor := &Janitor{Pool: pool, Keep: keep, Vacuum: []string{Payments, Ledger, "payments.payments", "ledger.accounts"}}
 	wg.Go(func() { janitor.Run(ctx) })
 	slog.Info("outbox-relay ready")
-	err = service.ServeHTTP(ctx, platform.PortHTTP, nil, pool.Ping)
+	err = service.ServeHTTP(ctx, platform.PortHTTP, nil, pgxx.Ready(pool))
 	select {
 	case gone := <-failed:
 		return gone
