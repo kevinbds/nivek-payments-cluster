@@ -22,6 +22,7 @@ import (
 
 	"github.com/kevinbds/nivek-payments-cluster/internal/telemetry/model"
 	"github.com/kevinbds/nivek-payments-cluster/internal/telemetry/traces"
+	"github.com/prometheus/prometheus/promql/parser"
 	"go.opentelemetry.io/contrib/bridges/otelslog"
 	"go.opentelemetry.io/otel/attribute"
 	"go.opentelemetry.io/otel/codes"
@@ -342,12 +343,98 @@ func TestPrometheusAPI(t *testing.T) {
 		"/api/v1/query?query=1&time=yesterday":                  "bad_data",
 		"/api/v1/query_range?query=1&start=0&end=100000&step=1": "bad_data",
 		"/api/v1/query_range?query=1&start=0&end=1&step=0":      "bad_data",
+		"/api/v1/query_range?query=1&start=0&end=1&step=0.0005": "bad_data",
 		"/api/v1/series": "bad_data",
+		"/api/v1/query?query=" + strings.Repeat("-", maxExpression) + "1":                               "bad_data",
+		"/api/v1/query_range?start=0&end=1&step=1&query=" + strings.Repeat("(", maxExpression+1):        "bad_data",
+		"/api/v1/query_exemplars?query=" + strings.Repeat("a", maxExpression+1):                         "bad_data",
+		"/api/v1/labels?match[]=" + strings.Repeat("a", maxExpression+1):                                "bad_data",
 		"/api/v1/query?query=" + url.QueryEscape(`requests_total + on() group_left() {__name__=~".+"}`): "execution",
 	} {
 		a = promAnswer{}
 		if code := l.get(path, &a); code < 400 || a.Status != "error" || a.ErrorType != want {
 			t.Errorf("%s: %d %+v", path, code, a)
+		}
+	}
+}
+
+// A large answer leaves in pieces. Together they are what the generic encoder
+// writes at once.
+func TestAnswerInPieces(t *testing.T) {
+	now := time.Date(2026, 1, 1, 12, 0, 0, 0, time.UTC)
+	l := newLab(t, Config{Now: func() time.Time { return now }})
+	for i := range 50 {
+		now = now.Add(time.Second)
+		l.metrics(gauge("temperature", float64(i)/3, now, "room", fmt.Sprintf(`<%d> "é"`, i)))
+	}
+	type data struct {
+		Type   parser.ValueType `json:"resultType"`
+		Result parser.Value     `json:"result"`
+	}
+	for _, expr := range []string{`temperature`, `rate(temperature[10s])`, `nothing`} { // the second one has a note about the name
+		q, err := l.s.engine.NewRangeQuery(t.Context(), l.s.series, nil, expr, now.Add(-40*time.Second), now, 100*time.Millisecond)
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer q.Close()
+		res := q.Exec(t.Context())
+		if res.Err != nil {
+			t.Fatal(res.Err)
+		}
+		warnings, infos := res.Warnings.AsStrings(expr, 10, 10)
+		want, err := json.Marshal(struct {
+			Status   string   `json:"status"`
+			Data     data     `json:"data"`
+			Warnings []string `json:"warnings,omitempty"`
+			Infos    []string `json:"infos,omitempty"`
+		}{"success", data{res.Value.Type(), res.Value}, warnings, infos})
+		if err != nil {
+			t.Fatal(err)
+		}
+		w := httptest.NewRecorder()
+		l.s.API().ServeHTTP(w, httptest.NewRequest(http.MethodGet,
+			fmt.Sprintf("/api/v1/query_range?query=%s&start=%d&end=%d&step=0.1", url.QueryEscape(expr), now.Unix()-40, now.Unix()), nil))
+		if !bytes.Equal(w.Body.Bytes(), want) || expr == "temperature" && len(want) < 3*answerPiece {
+			t.Errorf("%s: %d and %d bytes\n got %.300s\nwant %.300s", expr, w.Body.Len(), len(want), w.Body, want)
+		}
+	}
+}
+
+// Every endpoint that reads series waits for its turn, no longer than a query
+// may take, and stops when nobody waits for the answer.
+func TestReadersOfSeriesTakeTurns(t *testing.T) {
+	l := newLab(t, Config{})
+	api := l.s.API()
+	ask := func(ctx context.Context, path string) *httptest.ResponseRecorder {
+		w := httptest.NewRecorder()
+		api.ServeHTTP(w, httptest.NewRequest(http.MethodGet, path, nil).WithContext(ctx))
+		return w
+	}
+	paths := []string{"/api/v1/query?query=up", "/api/v1/query_range?query=up&start=0&end=1&step=1", "/api/v1/query_exemplars?query=up",
+		"/api/v1/series?match[]=up", "/api/v1/labels", "/api/v1/label/job/values", "/api/graph"}
+	left, leave := context.WithCancel(t.Context())
+	leave()
+	for _, path := range paths[3:] {
+		for range 20 { // a slot is free, so whether one is taken is a matter of luck
+			if w := ask(left, path); w.Code == http.StatusOK {
+				t.Fatalf("%s went on for a client that left", path)
+			}
+		}
+	}
+	for range parallelQueries {
+		l.s.querying <- struct{}{}
+	}
+	for _, path := range paths {
+		ctx, cancel := context.WithTimeout(t.Context(), 10*time.Millisecond)
+		w := ask(ctx, path)
+		cancel()
+		if w.Code != http.StatusServiceUnavailable || path != "/api/graph" && !strings.Contains(w.Body.String(), `"errorType":"timeout"`) {
+			t.Errorf("%s: %d %s", path, w.Code, w.Body)
+		}
+	}
+	for _, path := range []string{"/api/v1/alerts", "/api/v1/rules", "/api/v1/metadata", "/api/logs"} {
+		if w := ask(t.Context(), path); w.Code != http.StatusOK {
+			t.Errorf("%s does not need a slot: %d %s", path, w.Code, w.Body)
 		}
 	}
 }

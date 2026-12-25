@@ -36,7 +36,8 @@ const (
 	decideEvery  = time.Second
 	collectEvery = 5 * time.Second
 
-	// One query may load this many samples, about 16 MiB.
+	// One query may load this many samples, 16 MiB. The engine also counts what
+	// it adds up on the way to a small answer.
 	maxQuerySamples = 1_000_000
 	queryTimeout    = 10 * time.Second
 	parallelQueries = 2
@@ -167,16 +168,16 @@ func (s *Server) API() http.Handler {
 	mux.HandleFunc("GET /healthz", ok)
 	mux.HandleFunc("GET /readyz", ok)
 	for _, method := range []string{"GET", "POST"} { // Grafana sends long queries with POST
-		mux.HandleFunc(method+" /api/v1/query", s.prometheus(s.instantQuery))
-		mux.HandleFunc(method+" /api/v1/query_range", s.prometheus(s.rangeQuery))
-		mux.HandleFunc(method+" /api/v1/query_exemplars", s.prometheus(s.exemplars))
-		mux.HandleFunc(method+" /api/v1/series", s.prometheus(s.seriesLabels))
-		mux.HandleFunc(method+" /api/v1/labels", s.prometheus(s.labelNames))
+		mux.Handle(method+" /api/v1/query", s.query(s.instantQuery))
+		mux.Handle(method+" /api/v1/query_range", s.query(s.rangeQuery))
+		mux.Handle(method+" /api/v1/query_exemplars", s.limited(prometheus(s.exemplars)))
+		mux.Handle(method+" /api/v1/series", s.limited(prometheus(s.seriesLabels)))
+		mux.Handle(method+" /api/v1/labels", s.limited(prometheus(s.labelNames)))
 	}
-	mux.HandleFunc("GET /api/v1/label/{name}/values", s.prometheus(s.labelValues))
-	mux.HandleFunc("GET /api/v1/metadata", s.prometheus(s.metadata))
-	mux.HandleFunc("GET /api/v1/alerts", s.prometheus(s.alerts))
-	mux.HandleFunc("GET /api/v1/rules", s.prometheus(s.ruleGroups))
+	mux.Handle("GET /api/v1/label/{name}/values", s.limited(prometheus(s.labelValues)))
+	mux.Handle("GET /api/v1/metadata", prometheus(s.metadata))
+	mux.Handle("GET /api/v1/alerts", prometheus(s.alerts))
+	mux.Handle("GET /api/v1/rules", prometheus(s.ruleGroups))
 	mux.HandleFunc("GET /api/traces", s.findTraces)
 	mux.HandleFunc("GET /api/traces/{id}", s.getTrace)
 	mux.HandleFunc("GET /api/logs", s.findLogs)

@@ -64,6 +64,9 @@ func (m *memSeries) first() int64 {
 	return m.openMin
 }
 
+// LabelsOnly is what storage.SelectHints.Func says when nobody will read samples.
+const LabelsOnly = "series"
+
 // Select copies the chunk list and the chunk being written, so the engine
 // reads without holding the lock.
 func (q *querier) Select(ctx context.Context, sorted bool, hints *storage.SelectHints, matchers ...*labels.Matcher) storage.SeriesSet {
@@ -76,6 +79,10 @@ func (q *querier) Select(ctx context.Context, sorted bool, hints *storage.Select
 	set := &seriesSet{at: -1, ctx: ctx, list: make([]storage.Series, 0, len(found))}
 	for _, m := range found {
 		if m.last < mint || m.first() > maxt {
+			continue
+		}
+		if hints != nil && hints.Func == LabelsOnly {
+			set.list = append(set.list, &storage.SeriesEntry{Lset: m.labels})
 			continue
 		}
 		var chunks []chunkenc.Iterable

@@ -378,6 +378,7 @@ A table counts from its first version, so 200 with no rows means that there is n
 
 - OTLP/HTTP protobuf to `telemetry:4318`. Semantic conventions of OpenTelemetry for names.
 - Compatible with Prometheus: `/api/v1/query`, `query_range`, `query_exemplars`, `series`, `labels`, `label/{name}/values`, `metadata`, `alerts`, `rules`.
+  Two requests that read series run at a time, `/api/graph` included, and each has 10 s with the wait: after that 503. An expression has at most 8 KiB.
 - `/api/traces?service=&min_duration_ms=&error=&limit=` and `/api/traces/{trace_id}`, whose `linked_from` lists the traces that point to it: this is
   how a payment leads to the lake commit that stored it.
 - `/api/logs?trace_id=&service=&severity=&limit=`, `/api/graph?window=` (calls between services, queues included) and

@@ -133,7 +133,13 @@ func (s *Server) graph(w http.ResponseWriter, r *http.Request) {
 		}
 		window = d
 	}
-	edges, err := s.edges(r.Context(), window)
+	ctx, done, err := s.admit(r.Context())
+	if err != nil {
+		fail(w, http.StatusServiceUnavailable, err)
+		return
+	}
+	defer done()
+	edges, err := s.edges(ctx, window)
 	if err != nil {
 		fail(w, http.StatusInternalServerError, err)
 		return

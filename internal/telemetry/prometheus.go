@@ -1,16 +1,19 @@
 package telemetry
 
 import (
+	"cmp"
 	"context"
 	"encoding/json"
 	"errors"
 	"fmt"
+	"io"
 	"math"
 	"net/http"
 	"slices"
 	"strconv"
 	"time"
 
+	"github.com/kevinbds/nivek-payments-cluster/internal/telemetry/series"
 	"github.com/prometheus/common/model"
 	"github.com/prometheus/prometheus/model/labels"
 	"github.com/prometheus/prometheus/promql"
@@ -20,8 +23,12 @@ import (
 )
 
 const (
-	maxPoints      = 11_000 // per series, the limit of Prometheus
-	maxForm        = 1 << 20
+	maxPoints = 11_000 // per series, the limit of Prometheus
+	maxForm   = 1 << 20
+	// Every operator puts the rest of an expression one level deeper, and the
+	// parser does not look at the clock on its way down.
+	maxExpression  = 8 << 10
+	answerPiece    = 64 << 10
 	clientLeftCode = 499
 )
 
@@ -47,30 +54,60 @@ func execError(err error) *apiError {
 	}
 }
 
-type notes struct{ warnings, infos []string }
+// endpoint writes its own answer when all goes well.
+type endpoint func(w http.ResponseWriter, r *http.Request) *apiError
+
+// ServeHTTP reads the parameters and gives an error the form of the API.
+func (h endpoint) ServeHTTP(w http.ResponseWriter, r *http.Request) {
+	r.Body = http.MaxBytesReader(w, r.Body, maxForm)
+	var fail *apiError
+	if err := r.ParseForm(); err != nil {
+		fail = badData(err)
+	} else {
+		fail = h(w, r)
+	}
+	if fail != nil {
+		writeJSON(w, fail.code, map[string]any{"status": "error", "errorType": fail.kind, "error": fail.err.Error()})
+	}
+}
 
 // prometheus wraps a handler in the envelope every answer of the API has.
-func (s *Server) prometheus(h func(r *http.Request) (any, notes, *apiError)) http.HandlerFunc {
-	return func(w http.ResponseWriter, r *http.Request) {
-		r.Body = http.MaxBytesReader(w, r.Body, maxForm)
-		var data any
-		var n notes
-		var fail *apiError
-		if err := r.ParseForm(); err != nil {
-			fail = badData(err)
-		} else {
-			data, n, fail = h(r)
+func prometheus(h func(r *http.Request) (any, *apiError)) endpoint {
+	return func(w http.ResponseWriter, r *http.Request) *apiError {
+		data, fail := h(r)
+		if fail == nil {
+			writeJSON(w, http.StatusOK, struct {
+				Status string `json:"status"`
+				Data   any    `json:"data"`
+			}{"success", data})
 		}
-		if fail != nil {
-			writeJSON(w, fail.code, map[string]any{"status": "error", "errorType": fail.kind, "error": fail.err.Error()})
-			return
+		return fail
+	}
+}
+
+// admit waits for a free slot and starts the clock of a query. Everything shares
+// one thread in the browser, and a burst of dashboards must not stop ingestion.
+func (s *Server) admit(ctx context.Context) (_ context.Context, done func(), err error) {
+	ctx, cancel := context.WithTimeout(ctx, queryTimeout)
+	select {
+	case s.querying <- struct{}{}:
+		return ctx, func() { <-s.querying; cancel() }, nil
+	case <-ctx.Done():
+		cancel()
+		return nil, nil, ctx.Err()
+	}
+}
+
+// limited is for the endpoints that read series. The slot is theirs until the
+// answer is written, because a waiting answer takes memory too.
+func (s *Server) limited(h endpoint) endpoint {
+	return func(w http.ResponseWriter, r *http.Request) *apiError {
+		ctx, done, err := s.admit(r.Context())
+		if err != nil {
+			return execError(err)
 		}
-		writeJSON(w, http.StatusOK, struct {
-			Status   string   `json:"status"`
-			Data     any      `json:"data"`
-			Warnings []string `json:"warnings,omitempty"`
-			Infos    []string `json:"infos,omitempty"`
-		}{"success", data, n.warnings, n.infos})
+		defer done()
+		return h(w, r.WithContext(ctx))
 	}
 }
 
@@ -116,78 +153,94 @@ func parseDuration(text string) (time.Duration, error) {
 	return time.Duration(d), err
 }
 
-// run executes a query when there is a free slot. Everything shares one thread
-// in the browser, and a burst of dashboards must not stop ingestion.
-func (s *Server) run(r *http.Request, build func(context.Context) (promql.Query, error)) (any, notes, *apiError) {
-	ctx, cancel := context.WithTimeout(r.Context(), queryTimeout)
-	defer cancel()
-	select {
-	case s.querying <- struct{}{}:
-		defer func() { <-s.querying }()
-	case <-ctx.Done():
-		return nil, notes{}, execError(ctx.Err())
-	}
-	q, err := build(ctx)
-	if err != nil {
-		return nil, notes{}, badData(err)
-	}
-	defer q.Close()
-	res := q.Exec(ctx)
-	if res.Err != nil {
-		return nil, notes{}, execError(res.Err)
-	}
-	n := describe(res.Warnings, r.FormValue("query"))
-	// The result is encoded here because Close recycles its memory.
-	return struct {
-		Type   parser.ValueType `json:"resultType"`
-		Result json.RawMessage  `json:"result"`
-	}{res.Value.Type(), encodeValue(res.Value)}, n, nil
-}
-
-func describe(a annotations.Annotations, query string) notes {
-	warnings, infos := a.AsStrings(query, 10, 10)
-	return notes{warnings, infos}
-}
-
-func (s *Server) instantQuery(r *http.Request) (any, notes, *apiError) {
-	at, err := timeParam(r, "time", s.cfg.Now())
-	if err != nil {
-		return nil, notes{}, badData(err)
-	}
-	return s.run(r, func(ctx context.Context) (promql.Query, error) {
-		return s.engine.NewInstantQuery(ctx, s.series, nil, r.FormValue("query"), at)
+// query answers with the result of the expression that build prepares.
+func (s *Server) query(build func(r *http.Request) (promql.Query, error)) endpoint {
+	return s.limited(func(w http.ResponseWriter, r *http.Request) *apiError {
+		q, err := build(r)
+		if err != nil {
+			return badData(err)
+		}
+		defer q.Close() // it recycles the memory of the result
+		res := q.Exec(r.Context())
+		if res.Err != nil {
+			return execError(res.Err)
+		}
+		writeResult(w, res, r.FormValue("query"))
+		return nil
 	})
 }
 
-func (s *Server) rangeQuery(r *http.Request) (any, notes, *apiError) {
+func expression(text string) (string, error) {
+	if len(text) > maxExpression {
+		return "", fmt.Errorf("the expression has %d bytes, at most %d are accepted", len(text), maxExpression)
+	}
+	return text, nil
+}
+
+func (s *Server) instantQuery(r *http.Request) (promql.Query, error) {
+	at, err := timeParam(r, "time", s.cfg.Now())
+	if err != nil {
+		return nil, err
+	}
+	expr, err := expression(r.FormValue("query"))
+	if err != nil {
+		return nil, err
+	}
+	return s.engine.NewInstantQuery(r.Context(), s.series, nil, expr, at)
+}
+
+func (s *Server) rangeQuery(r *http.Request) (promql.Query, error) {
 	start, err := parseTime(r.FormValue("start"))
 	if err != nil {
-		return nil, notes{}, badData(fmt.Errorf("invalid parameter \"start\": %w", err))
+		return nil, fmt.Errorf("invalid parameter \"start\": %w", err)
 	}
 	end, err := parseTime(r.FormValue("end"))
 	if err != nil {
-		return nil, notes{}, badData(fmt.Errorf("invalid parameter \"end\": %w", err))
+		return nil, fmt.Errorf("invalid parameter \"end\": %w", err)
 	}
 	step, err := parseDuration(r.FormValue("step"))
 	switch {
 	case err != nil:
-		return nil, notes{}, badData(fmt.Errorf("invalid parameter \"step\": %w", err))
+		return nil, fmt.Errorf("invalid parameter \"step\": %w", err)
 	case step <= 0:
-		return nil, notes{}, badData(errors.New("invalid parameter \"step\": must be positive"))
+		return nil, errors.New("invalid parameter \"step\": must be positive")
+	case step < time.Millisecond: // the engine would round it to zero
+		return nil, errors.New("invalid parameter \"step\": must be at least 1ms")
 	case end.Before(start):
-		return nil, notes{}, badData(errors.New("invalid parameter \"end\": before start"))
+		return nil, errors.New("invalid parameter \"end\": before start")
 	case end.Sub(start)/step > maxPoints:
-		return nil, notes{}, badData(fmt.Errorf("more than %d points per series: use a longer step", maxPoints))
+		return nil, fmt.Errorf("more than %d points per series: use a longer step", maxPoints)
 	}
-	return s.run(r, func(ctx context.Context) (promql.Query, error) {
-		return s.engine.NewRangeQuery(ctx, s.series, nil, r.FormValue("query"), start, end, step)
-	})
+	expr, err := expression(r.FormValue("query"))
+	if err != nil {
+		return nil, err
+	}
+	return s.engine.NewRangeQuery(r.Context(), s.series, nil, expr, start, end, step)
 }
 
-// encodeValue writes a result in the format of the API. The MarshalJSON methods
-// of promql give the same text, but call the generic encoder once per point.
-func encodeValue(v parser.Value) json.RawMessage {
-	b := []byte{}
+// writeResult sends a result in pieces. The whole text of a large one takes
+// several times the memory of its samples, and the pod has no room for that.
+func writeResult(w http.ResponseWriter, res *promql.Result, query string) {
+	w.Header().Set("Content-Type", "application/json")
+	b := fmt.Appendf(nil, `{"status":"success","data":{"resultType":%q,"result":`, res.Value.Type())
+	b = append(encodeValue(w, b, res.Value), '}')
+	warnings, infos := res.Warnings.AsStrings(query, 10, 10)
+	for _, n := range []struct {
+		name string
+		list []string
+	}{{"warnings", warnings}, {"infos", infos}} {
+		if len(n.list) > 0 {
+			text, _ := json.Marshal(n.list) // text always encodes
+			b = append(fmt.Appendf(b, `,%q:`, n.name), text...)
+		}
+	}
+	_, _ = w.Write(append(b, '}'))
+}
+
+// encodeValue appends a result to b in the format of the API, and moves what it
+// has to w from time to time. The MarshalJSON methods of promql give the same
+// text, but call the generic encoder once per point.
+func encodeValue(w io.Writer, b []byte, v parser.Value) []byte {
 	list := func(n int, each func(int)) {
 		b = append(b, '[')
 		for i := range n {
@@ -195,6 +248,10 @@ func encodeValue(v parser.Value) json.RawMessage {
 				b = append(b, ',')
 			}
 			each(i)
+			if len(b) >= answerPiece {
+				_, _ = w.Write(b)
+				b = b[:0]
+			}
 		}
 		b = append(b, ']')
 	}
@@ -221,7 +278,8 @@ func encodeValue(v parser.Value) json.RawMessage {
 	case promql.Scalar:
 		b = appendPoint(b, v.T, v.V)
 	case promql.String:
-		b, _ = json.Marshal(v)
+		text, _ := json.Marshal(v)
+		b = append(b, text...)
 	}
 	return b
 }
@@ -255,6 +313,10 @@ func (s *Server) scope(r *http.Request) (sc scope, err error) {
 		}
 	}
 	for _, text := range r.Form["match[]"] {
+		text, err := expression(text)
+		if err != nil {
+			return sc, err
+		}
 		m, err := s.parser.ParseMetricSelector(text)
 		if err != nil {
 			return sc, fmt.Errorf("invalid parameter \"match[]\": %w", err)
@@ -267,7 +329,7 @@ func (s *Server) scope(r *http.Request) (sc scope, err error) {
 
 // union merges the sorted results of one call per selector, or of a single
 // call without selectors.
-func (sc *scope) union(call func(m []*labels.Matcher) ([]string, annotations.Annotations, error)) (any, notes, *apiError) {
+func (sc *scope) union(ctx context.Context, call func(m []*labels.Matcher) ([]string, annotations.Annotations, error)) (any, *apiError) {
 	if len(sc.matchers) == 0 {
 		sc.matchers = [][]*labels.Matcher{nil}
 	}
@@ -275,8 +337,8 @@ func (sc *scope) union(call func(m []*labels.Matcher) ([]string, annotations.Ann
 	out := []string{}
 	for _, m := range sc.matchers {
 		list, _, err := call(m)
-		if err != nil {
-			return nil, notes{}, execError(err)
+		if err = cmp.Or(err, ctx.Err()); err != nil {
+			return nil, execError(err)
 		}
 		for _, v := range list {
 			if !seen[v] {
@@ -289,45 +351,45 @@ func (sc *scope) union(call func(m []*labels.Matcher) ([]string, annotations.Ann
 	if n := sc.hints.Limit; n > 0 && len(out) > n {
 		out = out[:n]
 	}
-	return out, notes{}, nil
+	return out, nil
 }
 
-func (s *Server) labelNames(r *http.Request) (any, notes, *apiError) {
+func (s *Server) labelNames(r *http.Request) (any, *apiError) {
 	sc, err := s.scope(r)
 	if err != nil {
-		return nil, notes{}, badData(err)
+		return nil, badData(err)
 	}
-	return sc.union(func(m []*labels.Matcher) ([]string, annotations.Annotations, error) {
+	return sc.union(r.Context(), func(m []*labels.Matcher) ([]string, annotations.Annotations, error) {
 		return sc.querier.LabelNames(r.Context(), &sc.hints, m...)
 	})
 }
 
-func (s *Server) labelValues(r *http.Request) (any, notes, *apiError) {
+func (s *Server) labelValues(r *http.Request) (any, *apiError) {
 	name := r.PathValue("name")
 	if !model.UTF8Validation.IsValidLabelName(name) {
-		return nil, notes{}, badData(fmt.Errorf("invalid label name: %q", name))
+		return nil, badData(fmt.Errorf("invalid label name: %q", name))
 	}
 	sc, err := s.scope(r)
 	if err != nil {
-		return nil, notes{}, badData(err)
+		return nil, badData(err)
 	}
-	return sc.union(func(m []*labels.Matcher) ([]string, annotations.Annotations, error) {
+	return sc.union(r.Context(), func(m []*labels.Matcher) ([]string, annotations.Annotations, error) {
 		return sc.querier.LabelValues(r.Context(), name, &sc.hints, m...)
 	})
 }
 
-func (s *Server) seriesLabels(r *http.Request) (any, notes, *apiError) {
+func (s *Server) seriesLabels(r *http.Request) (any, *apiError) {
 	sc, err := s.scope(r)
 	if err == nil && len(sc.matchers) == 0 {
 		err = errors.New("no match[] parameter provided")
 	}
 	if err != nil {
-		return nil, notes{}, badData(err)
+		return nil, badData(err)
 	}
 	out := []labels.Labels{}
 	seen := map[uint64]bool{}
 	for _, m := range sc.matchers {
-		set := sc.querier.Select(r.Context(), true, nil, m...)
+		set := sc.querier.Select(r.Context(), true, &storage.SelectHints{Start: sc.start.UnixMilli(), End: sc.end.UnixMilli(), Func: series.LabelsOnly}, m...)
 		for set.Next() {
 			if l := set.At().Labels(); !seen[l.Hash()] && (sc.hints.Limit == 0 || len(out) < sc.hints.Limit) {
 				seen[l.Hash()] = true
@@ -335,40 +397,44 @@ func (s *Server) seriesLabels(r *http.Request) (any, notes, *apiError) {
 			}
 		}
 		if set.Err() != nil {
-			return nil, notes{}, execError(set.Err())
+			return nil, execError(set.Err())
 		}
 	}
-	return out, notes{}, nil
+	return out, nil
 }
 
 // exemplars answers with traces that can still be opened, so a click on a
 // latency bucket never leads nowhere.
-func (s *Server) exemplars(r *http.Request) (any, notes, *apiError) {
+func (s *Server) exemplars(r *http.Request) (any, *apiError) {
 	sc, err := s.scope(r)
 	if err != nil {
-		return nil, notes{}, badData(err)
+		return nil, badData(err)
 	}
-	expr, err := s.parser.ParseExpr(r.FormValue("query"))
+	text, err := expression(r.FormValue("query"))
 	if err != nil {
-		return nil, notes{}, badData(err)
+		return nil, badData(err)
 	}
-	return s.series.Exemplars(sc.start.UnixMilli(), sc.end.UnixMilli(), s.traces.Has, parser.ExtractSelectors(expr)...), notes{}, nil
+	expr, err := s.parser.ParseExpr(text)
+	if err != nil {
+		return nil, badData(err)
+	}
+	return s.series.Exemplars(sc.start.UnixMilli(), sc.end.UnixMilli(), s.traces.Has, parser.ExtractSelectors(expr)...), nil
 }
 
-func (s *Server) metadata(r *http.Request) (any, notes, *apiError) {
+func (s *Server) metadata(r *http.Request) (any, *apiError) {
 	out := map[string]any{}
 	for name, m := range s.writer.Metadata() {
 		if want := r.FormValue("metric"); want == "" || want == name {
 			out[name] = []any{m}
 		}
 	}
-	return out, notes{}, nil
+	return out, nil
 }
 
-func (s *Server) alerts(*http.Request) (any, notes, *apiError) {
-	return map[string]any{"alerts": s.rules.Alerts()}, notes{}, nil
+func (s *Server) alerts(*http.Request) (any, *apiError) {
+	return map[string]any{"alerts": s.rules.Alerts()}, nil
 }
 
-func (s *Server) ruleGroups(*http.Request) (any, notes, *apiError) {
-	return map[string]any{"groups": s.rules.Status()}, notes{}, nil
+func (s *Server) ruleGroups(*http.Request) (any, *apiError) {
+	return map[string]any{"groups": s.rules.Status()}, nil
 }
