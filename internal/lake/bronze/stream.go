@@ -8,8 +8,8 @@ import (
 	"sync"
 	"sync/atomic"
 	"time"
+	"uuid"
 
-	"github.com/google/uuid"
 	"github.com/kevinbds/nivek-payments-cluster/internal/lake/iceberg"
 	"github.com/kevinbds/nivek-payments-cluster/internal/natsx"
 	"github.com/nats-io/nats.go/jetstream"
@@ -99,7 +99,7 @@ func (s *Stream) read(ctx context.Context) error {
 	}
 	// In memory, so it dies with the broker: after a restart the stream may
 	// have lost its end, and the positions must be checked again.
-	cons, err := st.CreateConsumer(ctx, jetstream.ConsumerConfig{Name: consumerName + "-" + uuid.NewString()[:8], FilterSubject: "cdc.>",
+	cons, err := st.CreateConsumer(ctx, jetstream.ConsumerConfig{Name: consumerName + "-" + uuid.NewV4().String()[:8], FilterSubject: "cdc.>",
 		DeliverPolicy: jetstream.DeliverAllPolicy, AckPolicy: jetstream.AckNonePolicy, MemoryStorage: true, InactiveThreshold: time.Minute})
 	if err != nil {
 		return err

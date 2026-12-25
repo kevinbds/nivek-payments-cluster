@@ -10,8 +10,8 @@ import (
 	"strings"
 	"sync/atomic"
 	"time"
+	"uuid"
 
-	"github.com/google/uuid"
 	"github.com/jackc/pgx/v5/pgxpool"
 	"github.com/kevinbds/nivek-payments-cluster/internal/migrate"
 	"github.com/kevinbds/nivek-payments-cluster/internal/natsx"
@@ -151,7 +151,7 @@ const batch = 500
 
 // lead reads and publishes while this replica holds the lease.
 func (r *reader) lead(ctx context.Context) error {
-	l := &lease{pool: r.pool, name: "queue", holder: platform.PodName() + "/" + uuid.NewString()[:8], ttl: r.ttl}
+	l := &lease{pool: r.pool, name: "queue", holder: platform.PodName() + "/" + uuid.NewV4().String()[:8], ttl: r.ttl}
 	pos, err := l.acquire(ctx)
 	if err != nil {
 		return err

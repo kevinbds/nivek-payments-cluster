@@ -10,12 +10,12 @@ import (
 	"net/http"
 	"slices"
 	"time"
+	"uuid"
 
 	"github.com/jackc/pgx/v5"
 	"github.com/kevinbds/nivek-payments-cluster/internal/outbox"
 	"github.com/kevinbds/nivek-payments-cluster/internal/payments"
 	"github.com/kevinbds/nivek-payments-cluster/internal/payments/httpjson"
-	"uuid"
 )
 
 const maxPaymentBody = 16 << 10

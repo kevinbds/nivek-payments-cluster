@@ -10,8 +10,8 @@ import (
 	"strings"
 	"sync"
 	"time"
+	"uuid"
 
-	"github.com/google/uuid"
 	"github.com/kevinbds/nivek-payments-cluster/internal/objectstore/s3"
 	"go.opentelemetry.io/otel"
 	"go.opentelemetry.io/otel/attribute"
@@ -91,7 +91,7 @@ func (c *Catalog) List(ctx context.Context) ([]string, error) {
 func (c *Catalog) Create(ctx context.Context, name string, fields []Field, partitions []PartitionField, properties map[string]string) (*Table, error) {
 	t := c.table(name)
 	now := time.Now().UnixMilli()
-	m := &Metadata{FormatVersion: 2, UUID: uuid.NewString(), Location: "s3://" + c.Bucket + "/" + strings.TrimSuffix(t.prefix, "/"), LastUpdatedMS: now,
+	m := &Metadata{FormatVersion: 2, UUID: uuid.New().String(), Location: "s3://" + c.Bucket + "/" + strings.TrimSuffix(t.prefix, "/"), LastUpdatedMS: now,
 		Schemas: []Schema{{Type: "struct", Fields: slices.Clone(fields)}}, Specs: []Spec{{Fields: slices.Clone(partitions)}}, LastPartitionID: 999,
 		SortOrders: []sortOrder{{Fields: []any{}}}, Properties: map[string]string{}, Refs: map[string]ref{}, Snapshots: []Snapshot{}, SnapshotLog: []snapshotLog{}, MetadataLog: []metadataLog{}}
 	for k, v := range properties {
@@ -109,7 +109,7 @@ func (c *Catalog) Create(ctx context.Context, name string, fields []Field, parti
 		m.LastPartitionID++
 		p.SourceID, p.ID = m.Schemas[0].Fields[p.SourceID].ID, m.LastPartitionID
 	}
-	file := "00000-" + uuid.NewString()
+	file := "00000-" + uuid.New().String()
 	if err := t.putMetadata(ctx, file, m); err != nil {
 		return nil, err
 	}

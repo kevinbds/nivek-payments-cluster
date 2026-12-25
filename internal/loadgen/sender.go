@@ -12,9 +12,9 @@ import (
 	"slices"
 	"sync"
 	"time"
+	"uuid"
 
 	"github.com/kevinbds/nivek-payments-cluster/internal/payments"
-	"uuid"
 )
 
 // Stats is what happened since the load last changed.

@@ -22,8 +22,8 @@ import (
 	"strings"
 	"sync"
 	"time"
+	"uuid"
 
-	"github.com/google/uuid"
 	"github.com/kevinbds/nivek-payments-cluster/internal/natsx"
 	"github.com/kevinbds/nivek-payments-cluster/internal/payments"
 	"go.opentelemetry.io/otel"
@@ -67,7 +67,7 @@ func flow(ctx context.Context, args []string) error {
 	traces, order := map[string]string{}, []string{}
 	start := time.Now()
 	for i := range n + tests {
-		ev := payments.RequestedEvent{PaymentID: uuid.NewString(), CreatedAt: time.Now(), Request: payments.Request{MerchantID: "shop.1",
+		ev := payments.RequestedEvent{PaymentID: uuid.New().String(), CreatedAt: time.Now(), Request: payments.Request{MerchantID: "shop.1",
 			CustomerID: fmt.Sprintf("cust.%d", i), Amount: 5000, Currency: "BRL", Method: "pix", Country: "BR", DeviceID: fmt.Sprintf("phone.%d", i)}}
 		if i >= n {
 			ev.Method, ev.DeviceID, ev.Amount, ev.Country = "card", "stolen", 150, "RU"
@@ -151,7 +151,7 @@ func repeat(ctx context.Context, args []string) error {
 		return err
 	}
 	for i := range n {
-		ev := payments.RequestedEvent{PaymentID: uuid.NewString(), CreatedAt: time.Now(), Request: payments.Request{MerchantID: "shop.1",
+		ev := payments.RequestedEvent{PaymentID: uuid.New().String(), CreatedAt: time.Now(), Request: payments.Request{MerchantID: "shop.1",
 			CustomerID: "again", Amount: 7700, Currency: "BRL", Method: "pix", Country: "BR", DeviceID: "again"}}
 		if err := q.PublishJSON(ctx, payments.SubjectRequested, ev.PaymentID, ev); err != nil {
 			return err
@@ -198,7 +198,7 @@ func load(ctx context.Context, args []string) error {
 		events := make([][]any, size)
 		for i := range events {
 			at := float64(time.Now().Add(-time.Duration(size-i)*time.Hour).UnixMilli()) / 1000
-			events[i] = []any{at, uuid.NewString(), customer, device, "BR", 5000 + i, "BRL"}
+			events[i] = []any{at, uuid.New().String(), customer, device, "BR", 5000 + i, "BRL"}
 		}
 		b, _ := json.Marshal(events)
 		return b
@@ -215,7 +215,7 @@ func load(ctx context.Context, args []string) error {
 
 	start := time.Now()
 	for i := range n {
-		ev := payments.RequestedEvent{PaymentID: uuid.NewString(), CreatedAt: time.Now(), Request: payments.Request{MerchantID: "shop.1", Amount: 5000,
+		ev := payments.RequestedEvent{PaymentID: uuid.New().String(), CreatedAt: time.Now(), Request: payments.Request{MerchantID: "shop.1", Amount: 5000,
 			CustomerID: fmt.Sprintf("load-%d", i%customers), DeviceID: fmt.Sprintf("device-%d", i%customers), Currency: "BRL", Method: "card", Country: "BR"}}
 		if err := q.PublishJSON(ctx, payments.SubjectRequested, ev.PaymentID, ev); err != nil {
 			return err

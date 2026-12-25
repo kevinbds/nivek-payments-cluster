@@ -10,9 +10,9 @@ import (
 	"sync"
 	"testing"
 	"time"
+	"uuid"
 
 	"github.com/kevinbds/nivek-payments-cluster/internal/payments"
-	"uuid"
 )
 
 func TestTrafficIsRepeatableAndLooksReal(t *testing.T) {

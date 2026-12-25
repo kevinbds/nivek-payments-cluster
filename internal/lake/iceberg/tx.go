@@ -10,8 +10,8 @@ import (
 	"strconv"
 	"strings"
 	"time"
+	"uuid"
 
-	"github.com/google/uuid"
 	"github.com/kevinbds/nivek-payments-cluster/internal/lake/parquet"
 	"github.com/kevinbds/nivek-payments-cluster/internal/objectstore/s3"
 )
@@ -266,7 +266,7 @@ func (tx *Tx) putManifests(snapshot int64, fill func(add func(entry) error) erro
 			return err
 		}
 		w = nil
-		key := tx.t.prefix + "metadata/" + uuid.NewString() + "-m0.avro"
+		key := tx.t.prefix + "metadata/" + uuid.New().String() + "-m0.avro"
 		m.path = tx.t.uri(key)
 		out = append(out, m)
 		return tx.put(key, b)
@@ -341,7 +341,7 @@ func (tx *Tx) snapshot(id int64, op string, list []manifest, plus, minus []DataF
 	if err != nil {
 		return err
 	}
-	key := fmt.Sprintf("%smetadata/snap-%d-%s.avro", tx.t.prefix, id, uuid.NewString())
+	key := fmt.Sprintf("%smetadata/snap-%d-%s.avro", tx.t.prefix, id, uuid.New().String())
 	if err := tx.put(key, b); err != nil {
 		return err
 	}
@@ -368,7 +368,7 @@ func (tx *Tx) publish() (file, etag string, err error) {
 		tx.removed = append(tx.removed, t.key(m.MetadataLog[0].File))
 		m.MetadataLog = m.MetadataLog[1:]
 	}
-	file = fmt.Sprintf("%05d-%s", versionOf(tx.base.file)+1, uuid.NewString())
+	file = fmt.Sprintf("%05d-%s", versionOf(tx.base.file)+1, uuid.New().String())
 	tx.written = append(tx.written, t.metadataKey(file))
 	if err := t.putMetadata(tx.ctx, file, m); err != nil {
 		return "", "", err // the pointer was not touched
@@ -411,7 +411,7 @@ func (t *Table) NewFile(ctx context.Context, partition []any, groupBytes int) (*
 	for i, f := range m.Spec().Fields {
 		path += f.Name + "=" + partitionText(partition[i]) + "/"
 	}
-	key := t.prefix + "data/" + path + uuid.NewString() + ".parquet"
+	key := t.prefix + "data/" + path + uuid.New().String() + ".parquet"
 	up := t.c.S3.Create(ctx, t.c.Bucket, key)
 	w, err := parquet.NewWriter(up, m.Schema().Columns(), groupBytes)
 	if err != nil {
