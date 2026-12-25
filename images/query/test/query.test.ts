@@ -286,6 +286,30 @@ describe('query', () => {
     assert.deepEqual(await pod.rows('select 1'), [[1]]);
   });
 
+  test('functions that hide SQL or change the engine are refused', async () => {
+    for (const call of [
+      `query('select * from ${TABLE}')`,
+      `query_table('${TABLE}')`,
+      "json_execute_serialized_sql(json_serialize_sql('select 1'))",
+      "enable_logging('QueryLog')",
+      'disable_logging()',
+      'truncate_duckdb_logs()',
+      'enable_profiling()',
+      'disable_profiling()',
+      'checkpoint()',
+      'force_checkpoint()',
+      "iceberg_scan('s3://lake/x')",
+      "set_iceberg_schema_properties('x', map {})",
+      `system.main."QUERY_table"('${TABLE}')`,
+    ]) {
+      for (const sql of [`select * from ${call}`, `with t as (select 1 where exists (select * from ${call})) select * from t`]) {
+        const a = await pod.query(sql);
+        assert.deepEqual([a.status, a.error?.code], [400, 'sql'], sql);
+        assert.match(a.error?.message ?? '', /cannot be called/, sql);
+      }
+    }
+  });
+
   test('nothing outside of the lake can be read', async () => {
     const seen: string[] = [];
     pod.fault = (req) => (seen.push(req.url ?? ''), false);
@@ -510,7 +534,10 @@ describe('what the builder of the models uses', () => {
       [{ field_ids: {} }, 400, 'bad_request'],
       [{ field_ids: { other: 1 } }, 400, 'sql'],
       [{ partition_by: '1) as x from y; drop table z; --' }, 400, 'sql'],
+      [{ partition_by: `(select count(*) from query_table('${TABLE}'))` }, 400, 'sql'],
+      [{ partition_by: '(select count(*) from silver.none)' }, 404, 'not_found'],
       [{ sql: "copy (select 1) to 's3://lake/x.parquet'" }, 400, 'sql'],
+      [{ sql: `select id from ${TABLE}) union all (select 'x'` }, 400, 'sql'],
       [{ sql: 'select id from silver.none' }, 404, 'not_found'],
       [{ sources: { [TABLE]: { files: [{ path: 's3://lake/a.csv', bytes: 1 }] } } }, 400, 'bad_request'],
       [{ sources: { [TABLE]: { files: [], snapshot: '1' } } }, 400, 'bad_request'],

@@ -124,6 +124,20 @@ const KNOWN_SNAPSHOTS = 32;
 /** A table that has the columns that the request declares and no rows. */
 const PLANS = 'plans';
 
+/** Functions that run SQL from a text, whose tables nobody would see, and functions that change the engine for the next query. */
+const REFUSED = new Set([
+  'query',
+  'query_table',
+  'json_execute_serialized_sql',
+  'enable_logging',
+  'disable_logging',
+  'truncate_duckdb_logs',
+  'enable_profiling',
+  'disable_profiling',
+  'checkpoint',
+  'force_checkpoint',
+]);
+
 export class Engine {
   readonly lake: Lake;
   readonly #duck: DuckDB;
@@ -188,12 +202,13 @@ export class Engine {
   /** Runs one SELECT and writes what it returns. The files belong to no table until somebody commits them. */
   build(b: Build): Promise<Built> {
     return this.#turn(b, async (signal) => {
-      await this.#prepare(b, signal);
       const columns = Object.keys(b.fieldIds).map(identifier).join(', ');
       const ids = Object.entries(b.fieldIds).map(([name, id]) => `${identifier(name)}: ${id}`);
       const partition = b.partitionBy === undefined ? 'null' : `(${b.partitionBy}\n)`;
       const rows = `select *, ${partition} as partition from (${b.sql}\n)`;
-      if (b.partitionBy !== undefined) this.#check(rows);
+      // Alone first, or it could end the parentheses that it is in.
+      this.#check(b.sql);
+      await this.#prepare({ ...b, sql: rows }, signal);
       try {
         await this.#select(`create or replace table ${PLANS}.built as ${rows}`, 1, signal);
         const files: Built['files'] = [];
@@ -331,7 +346,8 @@ export class Engine {
         const { type, schema_name: schema, table_name: table, function_name: fn } = node as Record<string, unknown>;
         if (type === 'BASE_TABLE' && typeof schema === 'string' && NAMESPACES.includes(schema.toLowerCase())) names.add(`${schema}.${String(table)}`.toLowerCase());
         // Called directly they would open files that are not loaded, in a place where the engine cannot fail.
-        if (typeof fn === 'string' && /^iceberg_/i.test(fn)) throw new BadStatement(`${fn} cannot be called: name the table, and use as_of or snapshots for its history`);
+        if (typeof fn === 'string' && /iceberg_/i.test(fn)) throw new BadStatement(`${fn} cannot be called: name the table, and use as_of or snapshots for its history`);
+        if (typeof fn === 'string' && REFUSED.has(fn.toLowerCase())) throw new BadStatement(`${fn} cannot be called here`);
       }
       for (const child of Object.values(node)) visit(child);
     };
