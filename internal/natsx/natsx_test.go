@@ -7,6 +7,7 @@ import (
 	"errors"
 	"fmt"
 	"log/slog"
+	"net"
 	"slices"
 	"strings"
 	"sync"
@@ -17,6 +18,7 @@ import (
 	"github.com/kevinbds/nivek-payments-cluster/internal/natsx"
 	"github.com/kevinbds/nivek-payments-cluster/internal/pgxx"
 	"github.com/kevinbds/nivek-payments-cluster/internal/testkit"
+	"github.com/nats-io/nats-server/v2/server"
 	"github.com/nats-io/nats.go"
 	"github.com/nats-io/nats.go/jetstream"
 	"go.opentelemetry.io/otel"
@@ -502,6 +504,79 @@ func TestFailedBurialLogsTheCause(t *testing.T) {
 type lineWriter chan<- string
 
 func (w lineWriter) Write(b []byte) (int, error) { w <- string(b); return len(b), nil }
+
+func TestClosedConnectionEndsTheConsumer(t *testing.T) {
+	testkit.NATS(t)
+	ctx, c := connect(t)
+	if err := c.Publish(ctx, "payments.requested", "1", []byte("{}")); err != nil {
+		t.Fatal(err)
+	}
+	spec := requests
+	spec.Concurrency = 1
+	// Closed between two pulls, because one in progress runs until its deadline.
+	if err := c.Consume(ctx, spec, func(context.Context, natsx.Message) error { c.NC.Close(); return nil }); !errors.Is(err, nats.ErrConnectionClosed) {
+		t.Fatal(err)
+	}
+}
+
+// A broker that refuses the login for a while, as when its users are loaded
+// again, does not end the connection.
+func TestRefusedLogin(t *testing.T) {
+	dir, port := t.TempDir(), server.RANDOM_PORT
+	broker := func(password string) *server.Server {
+		s, err := server.NewServer(&server.Options{Host: "127.0.0.1", Port: port, NoSigs: true, NoLog: true, JetStream: true, StoreDir: dir,
+			JetStreamMaxStore: 256 << 20, Username: "u", Password: password})
+		if err != nil {
+			t.Fatal(err)
+		}
+		s.Start()
+		if !s.ReadyForConnections(10 * time.Second) {
+			t.Fatal("nats did not start")
+		}
+		port = s.Addr().(*net.TCPAddr).Port
+		return s
+	}
+	stop := func(s *server.Server) { s.Shutdown(); s.WaitForShutdown() }
+	s := broker("right")
+	t.Setenv("NATS_URL", fmt.Sprintf("nats://u:right@127.0.0.1:%d", port))
+	ctx, c := connect(t)
+	var refusals atomic.Int32
+	c.NC.SetErrorHandler(func(_ *nats.Conn, _ *nats.Subscription, err error) {
+		if errors.Is(err, nats.ErrAuthorization) {
+			refusals.Add(1)
+		}
+	})
+	stop(s)
+	s = broker("another")
+	eventually(t, "three refusals", func() bool { return refusals.Load() >= 3 || c.NC.IsClosed() })
+	stop(s)
+	s = broker("right")
+	defer func() { stop(s) }()
+	eventually(t, "a message", func() bool { return c.Publish(ctx, "payments.requested", "1", []byte("{}")) == nil })
+}
+
+// What failed because the connection was away must not leave later, behind
+// newer events.
+func TestNothingLeavesAfterItFailed(t *testing.T) {
+	s := testkit.NATS(t)
+	proxy := testkit.NewProxy(t, s.Addr().String())
+	t.Setenv("NATS_URL", "nats://"+proxy.Addr)
+	ctx, c := connect(t)
+	proxy.Cut()
+	eventually(t, "a lost connection", func() bool { return !c.NC.IsConnected() })
+	start := time.Now()
+	if err := c.Publish(ctx, "payments.requested", "late", []byte("{}")); !errors.Is(err, nats.ErrDisconnected) || time.Since(start) > time.Second {
+		t.Fatal(time.Since(start), err)
+	}
+	proxy.Mend()
+	eventually(t, "a new connection", c.NC.IsConnected)
+	if err := c.Publish(ctx, "payments.requested", "next", []byte("{}")); err != nil {
+		t.Fatal(err)
+	}
+	if n := stored(t, c, "PAYMENTS"); n != 1 {
+		t.Fatalf("the stream holds %d messages, want 1", n)
+	}
+}
 
 func TestPermanentNil(t *testing.T) {
 	if natsx.Permanent(nil) != nil {

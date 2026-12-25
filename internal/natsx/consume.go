@@ -139,8 +139,10 @@ func (w worker) run(ctx context.Context) error {
 			} else {
 				failures++
 			}
-		case ctx.Err() != nil, errors.Is(err, nats.ErrTimeout), errors.Is(err, context.DeadlineExceeded):
-		case errors.Is(err, jetstream.ErrConsumerDeleted):
+		case errors.Is(err, nats.ErrTimeout): // the broker answered that nothing waits
+			silent = 0
+		case ctx.Err() != nil, errors.Is(err, context.DeadlineExceeded):
+		case errors.Is(err, jetstream.ErrConsumerDeleted), errors.Is(err, nats.ErrConnectionClosed):
 			return fmt.Errorf("consumer %s: %w", w.spec.Name, err)
 		default:
 			slog.WarnContext(ctx, "cannot read the queue", "consumer", w.spec.Name, "err", err)

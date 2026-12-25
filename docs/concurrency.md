@@ -159,7 +159,8 @@ connection and keep vacuum from cleaning. So `internal/outbox/relay.go` works in
 | The stream does not exist any more | The service ends with an error, and its next life declares the streams |
 
 The order holds per payment, up to the queue. A retry in a consumer can still change it, so the processor accepts any order: a message that
-arrives too early fails and comes back later, and one that arrives late is ignored.
+arrives too early fails and comes back later, and one that arrives late is ignored. The same goes for a second copy of an event, which may have
+been on its way when the connection of a relay broke.
 
 ## What appears only on Linux
 

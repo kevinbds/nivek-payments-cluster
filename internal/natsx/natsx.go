@@ -77,12 +77,14 @@ type Client struct {
 	duration metric.Float64Histogram
 }
 
-// Connect waits for the broker and makes sure every stream exists.
+// Connect waits for the broker and makes sure every stream exists. After that
+// the client connects again for as long as it takes, also to a broker that
+// refuses the login for a while.
 func Connect(ctx context.Context, name string) (*Client, error) {
 	nc, err := nats.Connect(platform.Env("NATS_URL", "nats://nats:4222"),
 		nats.Name(name+"/"+platform.PodName()), nats.SetCustomDialer(dialer{}), nats.SkipHostLookup(),
 		nats.RetryOnFailedConnect(true), nats.MaxReconnects(-1), nats.ReconnectWait(250*time.Millisecond),
-		nats.PingInterval(10*time.Second), nats.FlusherTimeout(10*time.Second),
+		nats.IgnoreAuthErrorAbort(), nats.PingInterval(10*time.Second), nats.FlusherTimeout(10*time.Second),
 		nats.DisconnectErrHandler(func(_ *nats.Conn, err error) { slog.Warn("queue disconnected", "err", err) }),
 		nats.ReconnectHandler(func(*nats.Conn) { slog.Info("queue reconnected") }))
 	if err != nil {
@@ -142,7 +144,7 @@ func newer(metadata map[string]string) bool {
 // stream, the broker reserves its space once for each.
 func refused(err error) bool {
 	var api *jetstream.APIError
-	return errors.As(err, &api) && api.Code != 503 && api.ErrorCode != 10047
+	return errors.Is(err, nats.ErrConnectionClosed) || errors.As(err, &api) && api.Code != 503 && api.ErrorCode != 10047
 }
 
 // Close sends what is still in the buffer, acks included, and disconnects.
@@ -158,12 +160,19 @@ const headroom = 8 << 10
 // Publish stores an event and returns only after the broker confirmed it.
 // Publishing the same id again within two minutes has no effect, but a work
 // queue forgets the ids when the broker restarts: consumers are idempotent.
+// Without a connection it fails at once.
 func (c *Client) Publish(ctx context.Context, subject, id string, data []byte) error {
 	_, err := c.publish(ctx, &nats.Msg{Subject: subject, Data: data, Header: nats.Header{jetstream.MsgIDHeader: {id}}})
 	return err
 }
 
 func (c *Client) publish(ctx context.Context, msg *nats.Msg) (ack *jetstream.PubAck, err error) {
+	// The client would keep the message and send it when the connection is
+	// back: after the deadline of ctx, and maybe behind newer events of the same
+	// payment.
+	if !c.NC.IsConnected() && !c.NC.IsClosed() {
+		return nil, nats.ErrDisconnected
+	}
 	ctx, span := c.tracer.Start(ctx, "publish "+msg.Subject, trace.WithSpanKind(trace.SpanKindProducer), trace.WithAttributes(
 		attribute.String("messaging.system", "nats"), attribute.String("messaging.destination.name", msg.Subject),
 		attribute.String("messaging.message.id", msg.Header.Get(jetstream.MsgIDHeader))))

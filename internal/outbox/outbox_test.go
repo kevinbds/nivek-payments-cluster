@@ -20,6 +20,7 @@ import (
 	"github.com/kevinbds/nivek-payments-cluster/internal/natsx"
 	"github.com/kevinbds/nivek-payments-cluster/internal/pgxx"
 	"github.com/kevinbds/nivek-payments-cluster/internal/testkit"
+	"github.com/nats-io/nats.go"
 	"github.com/nats-io/nats.go/jetstream"
 )
 
@@ -244,6 +245,13 @@ func TestRunEndsWhenTheStreamIsGone(t *testing.T) {
 	}
 	if n := waitingEvents(t, pool); n != 1 {
 		t.Fatalf("%d events left, want the one that could not leave", n)
+	}
+	queue.NC.Close()
+	if _, err := pool.Exec(ctx, "update payments.outbox set locked_until = null"); err != nil {
+		t.Fatal(err)
+	}
+	if err := (&Relay{Pool: pool, Queue: queue, Table: Payments}).Run(ctx); !errors.Is(err, nats.ErrConnectionClosed) {
+		t.Fatal(err)
 	}
 }
 

@@ -11,6 +11,7 @@ import (
 
 	"github.com/jackc/pgx/v5"
 	"github.com/jackc/pgx/v5/pgxpool"
+	"github.com/nats-io/nats.go"
 	"github.com/nats-io/nats.go/jetstream"
 	"go.opentelemetry.io/otel"
 	"go.opentelemetry.io/otel/attribute"
@@ -79,7 +80,8 @@ const (
 )
 
 // Run publishes until ctx ends. It returns an error when the broker answers
-// but the stream is gone; a new Connect creates it again.
+// but the stream is gone, or when the client closed its connection for good. A
+// new Connect repairs both.
 func (r *Relay) Run(ctx context.Context) error {
 	idle, lost := minPoll, 0
 	for ctx.Err() == nil {
@@ -89,7 +91,8 @@ func (r *Relay) Run(ctx context.Context) error {
 			idle = maxPoll
 			if lost++; !errors.Is(err, jetstream.ErrNoStreamResponse) {
 				lost = 0
-			} else if lost == 5 {
+			}
+			if lost == 5 || errors.Is(err, nats.ErrConnectionClosed) {
 				return fmt.Errorf("outbox %s: %w", r.Table, err)
 			}
 		}
