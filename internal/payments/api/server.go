@@ -58,7 +58,7 @@ func New(pool *pgxpool.Pool) (*Server, error) {
 	}
 	s := &Server{pool: pool, box: outbox.NewBox(outbox.Payments), maxPending: maxPending, patience: 5 * time.Minute,
 		idempotent: platform.Env("LAB_DISABLE_IDEMPOTENCY", "false") != "true"}
-	s.audit.pool = pool
+	s.audit = auditor{pool: pool, turn: make(chan struct{}, 1)}
 	if !s.idempotent {
 		slog.Warn("lab: idempotency is off, a repeated request creates another payment")
 	}

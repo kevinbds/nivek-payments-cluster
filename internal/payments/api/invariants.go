@@ -5,7 +5,6 @@ import (
 	"encoding/json"
 	"log/slog"
 	"net/http"
-	"sync"
 	"time"
 
 	"github.com/jackc/pgx/v5/pgxpool"
@@ -137,29 +136,38 @@ func check(ctx context.Context, pool *pgxpool.Pool) (*report, error) {
 	return r, nil
 }
 
-// auditor shares one report between callers. The check reads every entry, and
-// in the browser everybody else waits for it, so it may use at most a tenth
-// of the time.
+// auditPause is how long nobody checks again, in multiples of what the check
+// took. It reads every entry, and in the browser everybody else waits for it:
+// the two replicas of deploy/base together may use a tenth of the time.
+const auditPause = 20
+
+// auditor shares one report between callers.
 type auditor struct {
 	pool *pgxpool.Pool
 
-	mu    sync.Mutex
+	turn  chan struct{} // holds a value while somebody checks; it guards the rest
 	last  *report
 	until time.Time
 }
 
 func (a *auditor) get(ctx context.Context) (*report, error) {
-	a.mu.Lock()
-	defer a.mu.Unlock()
+	select {
+	case a.turn <- struct{}{}:
+		defer func() { <-a.turn }()
+	case <-ctx.Done():
+		return nil, ctx.Err()
+	}
 	if a.last != nil && time.Now().Before(a.until) {
 		return a.last, nil
 	}
+	ctx, cancel := context.WithTimeout(ctx, 30*time.Second)
+	defer cancel()
 	start := time.Now()
 	r, err := check(ctx, a.pool)
 	if err != nil {
 		return nil, err
 	}
-	a.last, a.until = r, time.Now().Add(10*time.Since(start))
+	a.last, a.until = r, time.Now().Add(auditPause*time.Since(start))
 	var debits, credits int64
 	for _, l := range r.Ledger {
 		debits, credits = debits+l.LostDebits, credits+l.LostCredits
@@ -170,19 +178,20 @@ func (a *auditor) get(ctx context.Context) (*report, error) {
 	return r, nil
 }
 
-// watch keeps the metrics fresh when nobody asks for the report.
+// watch keeps the metrics fresh when nobody asks for the report. The pause
+// also follows a check that failed, because it may have been as long.
 func (a *auditor) watch(ctx context.Context, every time.Duration) {
-	tick := time.NewTicker(every)
-	defer tick.Stop()
-	for {
+	for wait := every; ; {
 		select {
 		case <-ctx.Done():
 			return
-		case <-tick.C:
-			if _, err := a.get(ctx); err != nil && ctx.Err() == nil {
-				slog.Warn("invariants not checked", "err", err)
-			}
+		case <-time.After(wait):
 		}
+		start := time.Now()
+		if _, err := a.get(ctx); err != nil && ctx.Err() == nil {
+			slog.Warn("invariants not checked", "err", err)
+		}
+		wait = max(every, auditPause*time.Since(start))
 	}
 }
 

@@ -188,6 +188,39 @@ func TestConcurrentRequestsWithTheSameKey(t *testing.T) {
 	}
 }
 
+// Whoever asks for the report may leave, even while the database is blocked.
+func TestInvariantsDoNotHoldTheCaller(t *testing.T) {
+	f := start(t)
+	tx, err := f.pool.Begin(t.Context())
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer func() { _ = tx.Rollback(context.Background()) }()
+	if _, err := tx.Exec(t.Context(), "lock table ledger.entries in access exclusive mode"); err != nil {
+		t.Fatal(err)
+	}
+	ctx, cancel := context.WithCancel(t.Context())
+	var wg sync.WaitGroup
+	defer wg.Wait()
+	defer cancel()
+	wg.Go(func() { _, _ = f.api.audit.get(ctx) })
+	for len(f.api.audit.turn) == 0 {
+		time.Sleep(time.Millisecond)
+	}
+	impatient, leave := context.WithTimeout(t.Context(), 50*time.Millisecond)
+	defer leave()
+	left := make(chan error, 1)
+	go func() { _, err := f.api.audit.get(impatient); left <- err }()
+	select {
+	case err := <-left:
+		if !errors.Is(err, context.DeadlineExceeded) {
+			t.Fatal(err)
+		}
+	case <-time.After(5 * time.Second):
+		t.Fatal("the caller still waits for the check of somebody else")
+	}
+}
+
 func TestBadRequests(t *testing.T) {
 	f := start(t)
 	good := body("ana", 100)
