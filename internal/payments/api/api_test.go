@@ -422,6 +422,27 @@ func TestImportWithBadRows(t *testing.T) {
 	}
 }
 
+// Whatever the sort of the database does with equal keys, the first row of a
+// file is the one that counts.
+func TestImportKeepsTheFirstRowOfAKey(t *testing.T) {
+	f := start(t)
+	file := []byte("merchant_id,customer_id,amount,currency,method,country,device_id,idempotency_key\n")
+	const keys = importBatch / 2 // everything in one batch
+	for amount := 1; amount <= 2; amount++ {
+		for key := range keys {
+			file = fmt.Appendf(file, "shop,ana,%d,BRL,pix,BR,d1,%d\n", amount, key)
+		}
+	}
+	var p progress
+	f.call("POST", "/v1/payments:import", "twice", "text/csv", bytes.NewReader(file)).decode(t, &p)
+	if p.Accepted != keys || p.Rejected != keys {
+		t.Fatalf("%+v", p)
+	}
+	if n := f.count("select count(*) from payments.payments where amount = 1"); n != keys {
+		t.Fatalf("the first row won %d times of %d", n, keys)
+	}
+}
+
 // rows makes an endless CSV without holding it.
 type rows struct {
 	left    int

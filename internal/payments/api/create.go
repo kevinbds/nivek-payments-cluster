@@ -139,8 +139,9 @@ func (s *Server) reserve(ctx context.Context, tx pgx.Tx, orders []order, ids []s
 			keys[i], hashes[i] = o.key, o.hash()
 		}
 		// Sorted, so two batches that share keys wait instead of deadlocking.
+		// Of two orders with the same key the first one gets it.
 		sql = `insert into payments.idempotency_keys (key, request_hash, payment_id)
-			select * from unnest($1::text[], $2::bytea[], $3::uuid[]) as t (key, hash, id) order by key
+			select key, hash, id from unnest($1::text[], $2::bytea[], $3::uuid[]) with ordinality as t (key, hash, id, n) order by key, n
 			on conflict do nothing returning payment_id::text, created_at`
 		args = []any{keys, hashes, ids}
 	}
