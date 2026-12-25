@@ -61,6 +61,7 @@ class HttpTest(unittest.IsolatedAsyncioTestCase):
             b"GET / HTTP/1.1\r\nbad header\r\n\r\n": 400,
             b"GET / HTTP/1.1\r\nname : v\r\n\r\n": 400,
             b"POST / HTTP/1.1\r\ncontent-length: -1\r\n\r\n": 400,
+            b"POST / HTTP/1.1\r\ncontent-length: " + b"1" * 5000 + b"\r\n\r\n": 400,
             b"POST / HTTP/1.1\r\ncontent-length: 3\r\ntransfer-encoding: chunked\r\n\r\nabc": 400,
             b"POST / HTTP/1.1\r\ntransfer-encoding: chunked\r\n\r\nzz\r\n": 400,
             b"POST / HTTP/1.1\r\ntransfer-encoding: chunked\r\n\r\n-5\r\n": 400,

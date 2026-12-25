@@ -150,7 +150,8 @@ async def _body(reader: asyncio.StreamReader, headers: dict[str, str]) -> bytes:
     if encoding is None:
         if length is None:
             return b""
-        if not length.isascii() or not length.isdigit():
+        # int() refuses more than some thousand digits with an error of its own.
+        if not length.isascii() or not length.isdigit() or len(length) > 20:
             raise BadMessage("bad content-length")
         return await reader.readexactly(_allowed(int(length)))
     if length is not None or encoding.lower() != "chunked":
