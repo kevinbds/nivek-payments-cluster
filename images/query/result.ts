@@ -31,7 +31,7 @@ export function appendRows(rows: unknown[][], columns: Vector[], count: number):
 }
 
 const UNITS = [1n, 1_000n, 1_000_000n, 1_000_000_000n];
-const DAY_MS = 86_400_000;
+const DAY_S = 86_400n;
 
 function sqlName(field: Field, column: string): string {
   const { type } = field;
@@ -64,34 +64,37 @@ function reader(v: Vector): Read {
   if (DataType.isInt(type)) return valid((i) => integer(BigInt(v.get(i) as number | bigint)));
   if (DataType.isFloat(type)) return valid((i) => finite(v.get(i) as number));
   if (DataType.isDecimal(type)) return valid((i) => decimal(values as Uint32Array, i, type.scale));
-  if (DataType.isDate(type)) return valid((i) => new Date(((values as Int32Array)[i] ?? 0) * DAY_MS).toISOString().slice(0, 10).replace(/^\+?0*(?=\d{4})/, ''));
+  if (DataType.isDate(type)) return valid((i) => date((values as Int32Array)[i] ?? 0));
   if (DataType.isTime(type)) return valid((i) => timeOfDay(BigInt((values as BigInt64Array | Int32Array)[i] ?? 0), UNITS[type.unit] ?? 1n));
   if (DataType.isTimestamp(type)) return valid((i) => timestamp((values as BigInt64Array)[i] ?? 0n, UNITS[type.unit] ?? 1n, type.timezone ? 'Z' : ''));
   if (DataType.isInterval(type)) return valid((i) => interval(values as Int32Array, i));
   if (DataType.isBinary(type)) return valid((i) => base64(v.get(i) as Uint8Array));
-  if (DataType.isList(type)) return valid((i) => list(v.get(i) as Vector));
+  if (DataType.isList(type)) return valid(elements(v, reader(v.getChildAt(0) as Vector)));
   if (DataType.isStruct(type)) {
     const names = type.children.map((f: Field) => f.name);
     const children = names.map((_: string, k: number) => reader(v.getChildAt(k) as Vector));
     return valid((i) => Object.fromEntries(names.map((name: string, k: number) => [name, children[k]?.(i)])));
   }
-  if (DataType.isMap(type)) return valid((i) => Object.fromEntries([...(v.get(i) as Iterable<[unknown, unknown]>)].map(([k, x]) => [String(k), plain(x)])));
+  if (DataType.isMap(type)) {
+    const entries = v.getChildAt(0) as Vector;
+    const [key, value] = [reader(entries.getChildAt(0) as Vector), reader(entries.getChildAt(1) as Vector)];
+    const read = elements(v, (j) => [fieldName(key(j)), value(j)] as const);
+    return valid((i) => Object.fromEntries(read(i)));
+  }
   return valid((i) => v.get(i) as unknown);
 }
 
-function list(v: Vector): unknown[] {
-  // A row of a list is a slice of the child, where the values may not start at the first row.
-  const read = v.data[0]?.offset === 0 ? reader(v) : (i: number) => plain(v.get(i));
-  return Array.from({ length: v.length }, (_, i) => read(i));
+/** The elements of a row, which are neighbours in the child of the column. */
+function elements<T>(v: Vector, read: (row: number) => T): (row: number) => T[] {
+  const at = v.data[0]?.valueOffsets as Int32Array;
+  return (i) => {
+    const from = at[i] ?? 0;
+    return Array.from({ length: (at[i + 1] ?? from) - from }, (_, k) => read(from + k));
+  };
 }
 
-/** Values whose Arrow accessor is already right, or close to it. */
-function plain(x: unknown): unknown {
-  if (typeof x === 'bigint') return integer(x);
-  if (typeof x === 'number') return finite(x);
-  if (x instanceof Uint8Array) return base64(x);
-  return x;
-}
+/** The key of a map as the name of a field. */
+const fieldName = (key: unknown): string => (typeof key === 'object' ? JSON.stringify(key) : String(key));
 
 const integer = (n: bigint): number | string => (n >= Number.MIN_SAFE_INTEGER && n <= Number.MAX_SAFE_INTEGER ? Number(n) : String(n));
 const finite = (n: number): number | string => (Number.isFinite(n) ? n : String(n));
@@ -121,13 +124,20 @@ function timestamp(value: bigint, unit: bigint, zone: string): string {
   return new Date(ms).toISOString().slice(0, -'.000Z'.length) + fraction(rest, unit) + zone;
 }
 
+function date(days: number): string {
+  const text = timestamp(BigInt(days) * DAY_S, 1n, '').split('T')[0] ?? '';
+  // A year of more than four digits comes with a sign and zeros in front.
+  return text.replace(/^\+0*/, '');
+}
+
 function timeOfDay(value: bigint, unit: bigint): string {
   return new Date(Number(value / unit) * 1000).toISOString().slice(11, 19) + fraction(value % unit, unit);
 }
 
 /** ISO 8601, for example P1M2DT3.5S. */
 function interval(words: Int32Array, row: number): string {
-  const [months = 0, days = 0] = words.subarray(row * 4);
+  // From the buffer: apache-arrow counts 3 words for a row, not 4, so in a batch that was cut `words` ends too early.
+  const [months = 0, days = 0] = new Int32Array(words.buffer, words.byteOffset + row * 16, 2);
   const ns = new BigInt64Array(words.buffer, words.byteOffset + row * 16 + 8, 1)[0] ?? 0n;
   const abs = ns < 0n ? -ns : ns;
   const seconds = `${ns < 0n ? '-' : ''}${abs / 1_000_000_000n}${fraction(abs % 1_000_000_000n, 1_000_000_000n)}`;

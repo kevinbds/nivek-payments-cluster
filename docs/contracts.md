@@ -321,6 +321,7 @@ The browser has a single Postgres session. Transactions must be short, never wai
   (always UTC), `TIME` is `10:00:00`, `INTERVAL` is ISO 8601, `BLOB` is base64. Lists are arrays, structs and maps are objects. `NaN` and
   infinities are text.
 - With `Accept: application/vnd.apache.arrow.stream` the body is the Arrow IPC stream, and the header `X-Query` has the rest as JSON.
+  An `INTERVAL` has to be cast to `VARCHAR` there.
 - `DELETE /v1/query/{id}` cancels, 204, or 404 when it is not there. A client that disconnects cancels too.
 - `GET /v1/tables` gives `{"tables": [...]}`, each with `name`, `columns` (`name`, `type`, `doc`), `partitioning` (`["day(_ts)"]`), `rows`, `files`,
   `bytes`, `snapshot_id`, `updated_at`. `GET /v1/tables/{namespace}.{name}` gives one, plus `snapshots` from the newest: `id`, `at`, `operation`,

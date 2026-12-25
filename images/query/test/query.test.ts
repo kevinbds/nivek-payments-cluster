@@ -185,6 +185,39 @@ describe('query', () => {
     );
   });
 
+  test('values inside lists and maps arrive exact in every row', async () => {
+    const rows = await pod.rows(`select
+      [1.50::decimal(9,2) + i, null], [date '2026-01-01' + i::int], [timestamp '2026-01-01 10:00:00.123456' + interval (i) hour], [interval (i) day],
+      [{d: date '2024-02-03' + i::int, n: 9007199254740993 + i}], [[i], [i + 0.5]], list_value('x'::blob, null), if(i = 1, null, range(i)),
+      map {'k': 1.5::decimal(9,2) + i}, map {date '2024-02-03' + i::int: [1.5::decimal(9,2)]}, {l: [0.05::decimal(4,2) * i]}
+      from range(3) t(i) order by i`);
+    assert.deepEqual(rows, [0, 1, 2].map((i) => [
+      [`${1 + i}.50`, null], [`2026-01-0${1 + i}`], [`2026-01-01T1${i}:00:00.123456`], [i ? `P${i}D` : 'PT0S'],
+      [{ d: `2024-02-0${3 + i}`, n: String(9007199254740993n + BigInt(i)) }], [[`${i}.0`], [`${i}.5`]], ['eA==', null], [[], null, [0, 1]][i],
+      { k: `${1 + i}.50` }, { [`2024-02-0${3 + i}`]: ['1.50'] }, { l: [['0.00', '0.05', '0.10'][i]] },
+    ]));
+    const [[one, two]] = (await pod.rows('select list(x order by x), list({v: x} order by x) from (select (i / 4)::decimal(9,2) as x from range(6) t(i))')) as [unknown[][]];
+    const values = ['0.00', '0.25', '0.50', '0.75', '1.00', '1.25'];
+    assert.deepEqual([one, two], [values, values.map((v) => ({ v }))]);
+  });
+
+  test('dates outside of four digit years', async () => {
+    assert.deepEqual(await pod.rows(`select 'infinity'::date, '-infinity'::date, date '10000-01-01', date '0044-03-15 (BC)', date '0099-01-02'`), [
+      ['infinity', '-infinity', '10000-01-01', '-000043-03-15', '0099-01-02'],
+    ]);
+  });
+
+  test('intervals are right after the cut, and refused in Arrow', async () => {
+    const cut = await pod.rows('select interval (i) day, {s: interval (i) second} from range(1500) t(i)', { max_rows: 1000 });
+    assert.deepEqual(cut, Array.from({ length: 1000 }, (_, i) => [i ? `P${i}D` : 'PT0S', { s: `PT${i}S` }]));
+    for (const sql of ['select interval 1 day as i', 'select [{i: interval 1 day}] as i']) {
+      const res = await fetch(`${pod.url}/v1/query`, { method: 'POST', headers: { accept: 'application/vnd.apache.arrow.stream' }, body: JSON.stringify({ sql }) });
+      const { error } = (await res.json()) as Answer;
+      assert.deepEqual([res.status, error?.code], [400, 'sql']);
+      assert.match(error?.message ?? '', /column i: INTERVAL .*VARCHAR/);
+    }
+  });
+
   test('the history of a table can be read by time and by snapshot', async () => {
     const { body } = await pod.get(`/v1/tables/${TABLE}`);
     assert.equal(body['snapshots'].length, 8);

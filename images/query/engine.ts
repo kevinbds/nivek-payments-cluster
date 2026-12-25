@@ -7,11 +7,12 @@
 // is loaded and the query starts again (see pages.ts). What it already read is
 // in memory then, so the repeated part is short.
 
-import { RecordBatch, Table as ArrowTable, tableFromIPC, tableToIPC, type Schema } from 'apache-arrow';
+import { DataType, RecordBatch, Table as ArrowTable, tableFromIPC, tableToIPC, type Field, type Schema } from 'apache-arrow';
 import { DuckDB, identifier, literal, SqlError, type Asset } from './duckdb.ts';
 import { columns, Lake, NAMESPACES, NoSuchTable, version, type Version } from './lake.ts';
 import { ObjectError, type Objects } from './objects.ts';
 import { Pages, TooMuchData } from './pages.ts';
+import { UnsupportedType } from './result.ts';
 
 /** A data file of a table. */
 export interface File {
@@ -498,6 +499,12 @@ export class Engine {
 
 /** The whole result as an Arrow IPC stream. */
 export function toArrow({ schema, batches }: Result): Uint8Array {
+  // apache-arrow writes 3 of the 4 words of each interval, and nobody could read them.
+  const check = (column: string, { type }: Field): void => {
+    if (DataType.isInterval(type)) throw new UnsupportedType(column, 'INTERVAL');
+    for (const child of (type as DataType).children ?? []) check(column, child);
+  };
+  for (const field of schema.fields) check(field.name, field);
   return tableToIPC(new ArrowTable(schema, batches), 'stream');
 }
 
