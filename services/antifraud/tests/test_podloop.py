@@ -8,7 +8,8 @@ from types import ModuleType, SimpleNamespace
 from typing import Any
 from unittest.mock import Mock, patch
 
-from antifraud.http import post
+from antifraud import http
+from antifraud.http import Request, Response, post, serve
 from tests.support import SERVICE
 
 
@@ -60,6 +61,25 @@ class TransportTest(unittest.IsolatedAsyncioTestCase):
         self.transport.abort()
         await asyncio.wait_for(self.writer.wait_closed(), 5)
         self.assert_ended()
+
+    async def test_an_answer_that_nobody_reads_does_not_keep_the_connection(self) -> None:
+        async def app(r: Request) -> Response:
+            # The network takes the body, and not the few bytes of the head.
+            return Response(200, b"x" * podloop.WINDOW)
+
+        net, conn, ended = Mock(), Mock(), asyncio.Event()
+        net.listen.return_value = None
+        conn.close.side_effect = ended.set
+        loop = asyncio.get_running_loop()
+        with patch.object(loop, "create_connection"), patch.object(loop, "create_server"), patch.object(http, "IDLE", 0.1):
+            podloop.install(net)
+            await serve(app, None, 8080)
+            _, accept = net.listen.call_args.args
+            accept(conn, "peer")
+            receive, _, end = conn.bind.call_args.args
+            receive(Mock(to_bytes=lambda: b"GET / HTTP/1.1\r\n\r\n"))
+            end(False)
+            await asyncio.wait_for(ended.wait(), 5)
 
     async def test_there_is_no_tls(self) -> None:
         net = Mock()

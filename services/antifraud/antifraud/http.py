@@ -53,6 +53,8 @@ class BadMessage(ValueError):
 
 async def serve(app: App, host: str | None, port: int) -> asyncio.Server:
     async def connected(reader: asyncio.StreamReader, writer: asyncio.StreamWriter) -> None:
+        # drain() then waits for all of an answer. What is left when a client ends its side would stay until it reads.
+        writer.transport.set_write_buffer_limits(0)
         try:
             while await _exchange(app, reader, writer):
                 pass
