@@ -166,8 +166,8 @@ async function buildJs(images, name, dir, contents) {
 
 /**
  * Runs build.ts of an image, unless its inputs are the same as the last time.
- * Running it always would not be safer: some give other bytes for the same
- * input, and every build would publish a new asset. What it may read is
+ * Running it always would not be safer: the first database of Postgres has other bytes
+ * each time, and every build would publish a new asset. What it may read is
  * exactly what counts as input, so a forgotten one breaks the build instead of
  * shipping an old asset.
  */

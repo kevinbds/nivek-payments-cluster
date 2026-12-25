@@ -32,11 +32,11 @@ flowchart LR
 | Part | What does it | Where |
 |---|---|---|
 | Services | Go 1.27, pgx, nats.go | [`internal/`](internal) |
-| Queue | the official `nats-server` 2.15 with JetStream, on a disk that survives a crash | [`cmd/broker`](cmd/broker) |
+| Queue | the official `nats-server` 2.15 with JetStream, on a disk that survives a crash (a power cut may lose the last quarter of a second) | [`cmd/broker`](cmd/broker) |
 | Database | PostgreSQL 19 as built by PGlite, behind a pooler that speaks the Postgres protocol | [`images/postgres`](images/postgres) |
 | Fraud model | CPython 3.14 (Pyodide) and nats-py | [`services/antifraud`](services/antifraud) |
 | Change data capture | triggers that write the change log in the same transaction | [`internal/cdc`](internal/cdc) |
-| Lake | Iceberg v2 tables, Parquet files, bronze, silver and gold | [`internal/lake`](internal/lake), [`lake/models`](lake/models) |
+| Lake | Iceberg v2 tables, Parquet files, bronze, silver and gold, compaction and expiry of old snapshots | [`internal/lake`](internal/lake), [`lake/models`](lake/models) |
 | SQL over the lake | DuckDB 1.5 with its Iceberg extension | [`images/query`](images/query) |
 | Traces, metrics and logs | the OpenTelemetry SDK, the Prometheus query engine | [`internal/otelx`](internal/otelx), [`internal/telemetry`](internal/telemetry) |
 | Orchestration | a control plane that reads Kubernetes manifests | [`internal/controlplane`](internal/controlplane), [`deploy/base`](deploy/base) |
@@ -126,7 +126,15 @@ adds up. They need the Postgres binaries on the machine and are skipped without 
 
 ## Not done yet
 
-The manifests are written to apply to a real Kubernetes as well, with `kubectl apply -k deploy`. The container images for it are not published yet.
+The manifests are written to apply to a real Kubernetes as well, with `kubectl apply -k deploy`, in a namespace of its own. The
+container images for it are not published yet.
+
+The HTTP APIs have no authentication. In a browser only the page reaches them. On a network they belong behind a gateway: see
+[docs/contracts.md](docs/contracts.md#payments-api-payments-api8080).
+
+## Contributing
+
+[CONTRIBUTING.md](CONTRIBUTING.md) has the rules and the checks, and [SECURITY.md](SECURITY.md) says how to report a vulnerability in private.
 
 ## License
 

@@ -32,11 +32,11 @@ flowchart LR
 | Parte | Quem faz | Onde |
 |---|---|---|
 | Serviços | Go 1.27, pgx, nats.go | [`internal/`](internal) |
-| Fila | o `nats-server` 2.15 oficial com JetStream, num disco que sobrevive a uma queda | [`cmd/broker`](cmd/broker) |
+| Fila | o `nats-server` 2.15 oficial com JetStream, num disco que sobrevive a uma queda (uma falta de energia pode perder o último quarto de segundo) | [`cmd/broker`](cmd/broker) |
 | Banco | o PostgreSQL 19 compilado pelo PGlite, atrás de um pooler que fala o protocolo do Postgres | [`images/postgres`](images/postgres) |
 | Antifraude | CPython 3.14 (Pyodide) e nats-py | [`services/antifraud`](services/antifraud) |
 | Captura de mudanças (CDC) | triggers que gravam cada mudança na mesma transação | [`internal/cdc`](internal/cdc) |
-| Lake | tabelas Iceberg v2, arquivos Parquet, bronze, silver e gold | [`internal/lake`](internal/lake), [`lake/models`](lake/models) |
+| Lake | tabelas Iceberg v2, arquivos Parquet, bronze, silver e gold, compactação e expiração de snapshots antigos | [`internal/lake`](internal/lake), [`lake/models`](lake/models) |
 | SQL sobre o lake | DuckDB 1.5 com a extensão de Iceberg | [`images/query`](images/query) |
 | Traces, métricas e logs | o SDK do OpenTelemetry, o motor de consulta do Prometheus | [`internal/otelx`](internal/otelx), [`internal/telemetry`](internal/telemetry) |
 | Orquestração | um plano de controle que lê manifestos do Kubernetes | [`internal/controlplane`](internal/controlplane), [`deploy/base`](deploy/base) |
@@ -95,8 +95,16 @@ fecha. Eles precisam dos programas do Postgres instalados e são pulados sem ele
 
 ## O que falta
 
-Os manifestos foram escritos para valer também num Kubernetes comum, com `kubectl apply -k deploy`. As imagens de contêiner para isso ainda não
-foram publicadas.
+Os manifestos foram escritos para valer também num Kubernetes comum, com `kubectl apply -k deploy`, num namespace só dele.
+As imagens de contêiner para isso ainda não foram publicadas.
+
+As APIs HTTP não têm autenticação. No navegador só a página chega até elas. Numa rede, elas precisam ficar atrás de um gateway: veja
+[docs/contracts.md](docs/contracts.md#payments-api-payments-api8080).
+
+## Como contribuir
+
+O [CONTRIBUTING.md](CONTRIBUTING.md) (em inglês) tem as regras e as verificações, e o [SECURITY.md](SECURITY.md) diz como relatar uma
+vulnerabilidade em particular.
 
 ## Licença
 

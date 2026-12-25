@@ -32,7 +32,8 @@ Everything two parts of the system must agree on. Change this file and the code 
 | `query` | JS (DuckDB) | | 8080 | SQL over the lake |
 
 Every Go service is `service.Register("<name>", run)` in its own package under `internal/`, blank-imported by
-`cmd/payments-cluster/services.go` (one import line per service). Every pod serves `/healthz` and `/readyz` on 8080. The stock
+`cmd/payments-cluster/services.go` (one import line per service). `broker`, `telemetry` and `lake-writer` are programs of their own under
+`cmd/`, because their libraries would make the image of all the others larger. Every pod serves `/healthz` and `/readyz` on 8080. The stock
 images of a real Kubernetes do not all have them, so manifests probe `/healthz` for `nats` and the TCP port for `postgres`.
 
 A service that uses the database is not ready, and does not consume, until the schema is at least the one it was built with
@@ -44,7 +45,8 @@ under their own deadline and requests in progress get ten seconds. Then telemetr
 grace period the pod is killed. Nothing may depend on this: a pod can always die without notice.
 
 Configuration comes from environment variables: `POD_NAME`, `NATS_URL`, `DATABASE_URL`, `OTLP_ENDPOINT`, `OTEL_SDK_DISABLED`,
-`SERVICE_VERSION`, `SHUTDOWN_DELAY`, plus what each service documents at the top of its package.
+`SERVICE_VERSION`, `SHUTDOWN_DELAY`, plus what each service documents where it starts. A number or a duration that is not valid ends the
+service with an error that names the variable.
 
 ## Browser runtime (`runtime/`)
 
@@ -120,7 +122,7 @@ class Cluster extends EventTarget {
 
 - `pod` is a `CustomEvent` whose `detail` is a `PodEvent`, the same that `onpod` receives. `error` is an `ErrorEvent`: the kernel
   worker broke, and nothing else announces it.
-- `fetch` uses `method`, `headers`, `body` and `signal` of its `init` and ignores the rest. It never follows a redirect. A `ReadableStream`
+- `fetch` goes to port 8080 of the service. Another port is part of the name: `fetch('telemetry:4318', ...)`. It uses `method`, `headers`, `body` and `signal` of its `init` and ignores the rest. It never follows a redirect. A `ReadableStream`
   and a `Blob` are sent as they are read. Read or cancel the body of every answer: a large one holds back the pod that sends it until then.
 - `stop` ends the control plane, then the pods without a volume, then the others. Each of the three groups has `graceMs` to end by itself.
 - The types are in `client.d.ts`, next to `client.js`.
@@ -137,15 +139,32 @@ of the old one. `nats`, `postgres` and `object-store` refer to each other's data
 |---|---|
 | `POST /v1/payments` | needs `Idempotency-Key`; answers 202 as soon as the payment and its event are committed, also with the queue down |
 | `GET /v1/payments`, `GET /v1/payments/{id}` | the second includes the history, with the trace of each step |
-| `POST /v1/payments:import`, `GET /v1/imports/{id}`, `GET /v1/imports/{id}/errors` | CSV of any size, read as a stream; the same key resumes it |
+| `POST /v1/payments:import`, `GET /v1/imports/{id}`, `GET /v1/imports/{id}/errors` | a file of any size, read as a stream; the same key resumes it |
 | `GET /v1/accounts`, `GET /v1/invariants` | balances, and whether the money adds up |
 | `GET /v1/dead-letters`, `POST /v1/dead-letters/{seq}/replay` | 404 when it is gone, 422 when it cannot be replayed |
+
+**There is no authentication.** Whoever reaches the port can read every payment and balance and replay dead letters, `merchant_id` is what the
+request says, and all callers share one space of idempotency keys. In a browser only the page can connect. Anywhere else, put a gateway in front
+that authenticates and lets only the payment and import routes through.
+
+An import is `text/csv` with a header line, or one JSON object per line (`application/x-ndjson`, `application/jsonl` or
+`application/x-jsonlines`), with the fields of `POST /v1/payments`.
 
 An idempotency key lives as long as its payment. A row of an import without its own `idempotency_key` takes `<import>:<line>`, so do not use that
 form for other payments. One request reads an import at a time: another one with the same key gets 409, and an upload that sends nothing for a
 minute ends with 408 and can be continued.
 
-`loadgen:8080` has `GET` and `PUT /v1/load`. The switches that turn a protection off (`LEDGER_STRATEGY`, `LAB_DISABLE_IDEMPOTENCY`,
+An error is a problem (RFC 9457) with the media type `application/problem+json`. Programs decide by `type`, which ends in the kind; `detail` is for
+people. `errors` is there when fields are wrong:
+
+```json
+{
+  "type": "urn:payments-cluster:problem:invalid-payment", "title": "Bad Request", "status": 400, "detail": "Some fields are not valid.",
+  "instance": "/v1/payments", "errors": [{ "field": "amount", "detail": "must be a whole number of minor units between 1 and 1000000000000" }]
+}
+```
+
+`loadgen:8080` has `GET` and `PUT /v1/load`, and the same errors. The switches that turn a protection off (`LEDGER_STRATEGY`, `LAB_DISABLE_IDEMPOTENCY`,
 `LAB_DISABLE_DEDUP`, `LAB_DISABLE_OUTBOX`, `LAB_SHUFFLE_LOCKS`) are explained in [concurrency.md](concurrency.md).
 
 ## Control plane API (`control-plane:8080`)
@@ -161,6 +180,9 @@ minute ends with 408 and can be continued.
 | `GET /api/pods`, `DELETE /api/pods/{name}` | `memory.usedBytes` is missing when unknown |
 | `GET /api/pods/{name}/logs?follow=&tailLines=&timestamps=` | |
 | `GET /api/events?follow=1` | newline-delimited JSON |
+
+This API has no authentication either, and it starts and ends pods. On Linux it listens on `127.0.0.1` and refuses requests to any other host
+name. `LISTEN_HOST` opens it to a network: then only a firewall protects it.
 
 Lists are `{"items": []}`. Errors are `{"error", "problems": [{"document", "object", "line", "path", "message"}]}`.
 
@@ -258,7 +280,7 @@ the `migrate` service command under an advisory lock, one transaction per file.
 - `payments`: `payments`, `transitions` (each change of status, with its trace), `outbox`, `idempotency_keys`, `imports`, `import_errors`
   (owner: payments).
 - `ledger`: `accounts`, `transfers`, `entries`, `outbox` (owner: ledger).
-- `cdc`: `change_log`, `offsets` (owner: cdc). Triggers record changes in the same transaction. Logical decoding is not used
+- `cdc`: `change_log`, `offsets`, `tables` (owner: cdc). Triggers record changes in the same transaction. Logical decoding is not used
   because reading a slot kills the session in PGlite 0.6.3; the reader advances only past the oldest running transaction, so changes may
   arrive out of the order of `pos`. When the queue is new, or the database went back to a backup, `cdc` copies the tables again with
   positions above all others.
@@ -374,7 +396,6 @@ table that will exist, built or not, so a page decides like this:
 - Any other name: there is no such table.
 
 A table counts from its first version, so 200 with no rows means that there is no data: the first build also runs when there are no payments.
-
 
 - `GET /v1/status`: `committed_rows` since the pod started and `position`, the last sequence of `CDC` in the lake.
 - `GET /v1/models`: `{"models": [...]}` in the order in which they are built, each with `name`, `description`, `materialized` (`merge` or `table`),
