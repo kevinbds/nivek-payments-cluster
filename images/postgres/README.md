@@ -1,6 +1,6 @@
 # postgres
 
-PostgreSQL 19 for the browser: [PGlite](https://pglite.dev) 0.6.3 on port 5432 of the pod network. Any client that speaks the
+PostgreSQL 19 for the browser: [PGlite](https://pglite.dev) 0.6.4 on port 5432 of the pod network. Any client that speaks the
 protocol works; the services use pgx. On Linux the same manifests run the official image, and nothing here is used.
 
 PGlite is one Postgres process in single user mode. That gives this image one session, no background processes and no way to

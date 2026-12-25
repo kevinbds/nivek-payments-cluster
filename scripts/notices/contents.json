@@ -87,7 +87,7 @@
       ]
     },
     "@electric-sql/pglite": {
-      "version": "0.6.3",
+      "version": "0.6.4",
       "contains": [
         {"name": "PostgreSQL", "version": "19.0", "source": "https://github.com/electric-sql/postgres-pglite", "texts": ["postgresql"]},
         {"name": "ICU", "version": "76.1", "texts": ["icu-76"]},

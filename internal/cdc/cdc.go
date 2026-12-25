@@ -34,7 +34,7 @@
 // between publishing and saving repeats nothing.
 //
 // Logical decoding would do the first part for free, but reading a pgoutput
-// slot kills the session in PGlite 0.6.3. Source is the seam where a WAL
+// slot kills the session in PGlite 0.6.4. Source is the seam where a WAL
 // reader fits on a regular Postgres. There is none in this repository: it
 // would be a second implementation that the browser cannot exercise.
 //
