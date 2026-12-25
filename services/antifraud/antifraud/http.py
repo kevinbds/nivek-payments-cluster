@@ -3,6 +3,7 @@
 import asyncio
 import json
 import logging
+import re
 from collections.abc import Awaitable, Callable
 from dataclasses import dataclass, field
 from http import HTTPStatus
@@ -13,7 +14,7 @@ log = logging.getLogger(__name__)
 
 MAX_BODY = 1 << 20
 IDLE = 60
-"""Seconds a connection may wait for its next request, or for the rest of one."""
+"""Seconds a connection may wait for its next request, for the rest of one, or for the other side to read an answer."""
 
 
 @dataclass(frozen=True, slots=True)
@@ -55,8 +56,11 @@ async def serve(app: App, host: str | None, port: int) -> asyncio.Server:
         try:
             while await _exchange(app, reader, writer):
                 pass
-        except (OSError, EOFError, TimeoutError, asyncio.LimitOverrunError):
-            pass  # The other side is gone or silent.
+        except TimeoutError:
+            # The other side is silent. close() alone would wait until it has read the rest of the answer.
+            writer.transport.abort()
+        except (OSError, EOFError, asyncio.LimitOverrunError):
+            pass  # The other side is gone.
         finally:
             writer.close()
 
@@ -78,7 +82,7 @@ async def _exchange(app: App, reader: asyncio.StreamReader, writer: asyncio.Stre
         keep, response = False, Response.text(str(err), err.status)
     else:
         try:
-            response = await app(Request(method, urlsplit(target).path, body))
+            response = await app(Request(method, target.partition("?")[0], body))
         except Exception:
             log.exception("request failed", extra={"method": method, "target": target})
             response = Response.text("internal error", 500)
@@ -87,7 +91,8 @@ async def _exchange(app: App, reader: asyncio.StreamReader, writer: asyncio.Stre
     if not keep:
         head.append("connection: close")
     writer.write("\r\n".join([*head, "", ""]).encode() + (b"" if method == "HEAD" else response.body))
-    await writer.drain()
+    async with asyncio.timeout(IDLE):
+        await writer.drain()
     return keep
 
 
@@ -118,7 +123,10 @@ async def _head(reader: asyncio.StreamReader) -> tuple[str, dict[str, str]]:
         name, colon, value = line.partition(":")
         if not colon or not name or name != name.strip():
             raise BadMessage("bad header")
-        headers[name.lower()] = value.strip()
+        name = name.lower()
+        if name in headers and name in ("content-length", "transfer-encoding"):
+            raise BadMessage(f"more than one {name}")
+        headers[name] = value.strip()
     return start, headers
 
 
@@ -127,6 +135,9 @@ def _request_line(line: str) -> tuple[str, str, str]:
     if len(parts) != 3 or not parts[1].startswith("/") or parts[2] not in ("HTTP/1.1", "HTTP/1.0"):
         raise BadMessage("bad request line")
     return parts[0], parts[1], parts[2]
+
+
+_HEX = re.compile(rb"[0-9A-Fa-f]+")
 
 
 async def _body(reader: asyncio.StreamReader, headers: dict[str, str]) -> bytes:
@@ -139,19 +150,22 @@ async def _body(reader: asyncio.StreamReader, headers: dict[str, str]) -> bytes:
         return await reader.readexactly(_allowed(int(length)))
     if length is not None or encoding.lower() != "chunked":
         raise BadMessage("bad transfer-encoding")
-    body = b""
+    body = bytearray()
     while True:
-        line = (await reader.readuntil(b"\r\n")).split(b";")[0].strip()
-        try:
-            size = int(line, 16)
-        except ValueError:
-            raise BadMessage("bad chunk") from None
+        digits = (await reader.readuntil(b"\r\n"))[:-2].partition(b";")[0].rstrip(b" \t")
+        # int() alone would also take 0x3, 1_0 and +5.
+        if not _HEX.fullmatch(digits):
+            raise BadMessage("bad chunk")
+        size = int(digits, 16)
         if size == 0:
             while await reader.readuntil(b"\r\n") != b"\r\n":
                 pass
-            return body
+            return bytes(body)
         _allowed(len(body) + size)
-        body += (await reader.readexactly(size + 2))[:-2]
+        chunk = await reader.readexactly(size + 2)
+        if not chunk.endswith(b"\r\n"):
+            raise BadMessage("bad chunk")
+        body += chunk[:-2]
 
 
 def _allowed(size: int) -> int:

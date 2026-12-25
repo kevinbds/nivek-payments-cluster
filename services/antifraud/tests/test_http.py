@@ -2,9 +2,13 @@
 
 import asyncio
 import logging
+import time
 import unittest
+from unittest.mock import patch
 
+from antifraud import http
 from antifraud.http import MAX_BODY, Request, Response, post, serve
+from tests.support import until
 
 
 class HttpTest(unittest.IsolatedAsyncioTestCase):
@@ -17,11 +21,13 @@ class HttpTest(unittest.IsolatedAsyncioTestCase):
             self.seen.append(r)
             if r.path == "/broken":
                 raise RuntimeError("boom")
+            if r.path == "/big":
+                return Response(200, b"x" * (16 << 20))
             return Response.text(f"{r.method} {r.path} {len(r.body)}")
 
-        server = await serve(app, "127.0.0.1", 0)
-        self.addCleanup(server.close)
-        self.port = server.sockets[0].getsockname()[1]
+        self.server = await serve(app, "127.0.0.1", 0)
+        self.addCleanup(self.server.close)
+        self.port = self.server.sockets[0].getsockname()[1]
 
     async def exchange(self, *parts: bytes) -> bytes:
         """Sends the parts, one packet each, and reads until the server closes."""
@@ -57,7 +63,11 @@ class HttpTest(unittest.IsolatedAsyncioTestCase):
             b"POST / HTTP/1.1\r\ncontent-length: -1\r\n\r\n": 400,
             b"POST / HTTP/1.1\r\ncontent-length: 3\r\ntransfer-encoding: chunked\r\n\r\nabc": 400,
             b"POST / HTTP/1.1\r\ntransfer-encoding: chunked\r\n\r\nzz\r\n": 400,
-            b"POST / HTTP/1.1\r\ntransfer-encoding: chunked\r\n\r\n-5\r\n": 413,
+            b"POST / HTTP/1.1\r\ntransfer-encoding: chunked\r\n\r\n-5\r\n": 400,
+            b"POST / HTTP/1.1\r\ntransfer-encoding: chunked\r\n\r\n0x3\r\nabc\r\n0\r\n\r\n": 400,
+            b"POST / HTTP/1.1\r\ntransfer-encoding: chunked\r\n\r\n3\r\nabcXX0\r\n\r\n": 400,
+            b"POST / HTTP/1.1\r\ncontent-length: 1\r\nContent-Length: 3\r\n\r\nabc": 400,
+            b"POST / HTTP/1.1\r\ntransfer-encoding: identity\r\ntransfer-encoding: chunked\r\n\r\n0\r\n\r\n": 400,
             b"POST / HTTP/1.1\r\ncontent-length: %d\r\n\r\n" % (MAX_BODY + 1): 413,
             b"POST / HTTP/1.1\r\ntransfer-encoding: chunked\r\n\r\n%x\r\n" % (MAX_BODY + 1): 413,
             b"GET / HTTP/1.1\r\nx: " + b"y" * 70_000 + b"\r\n\r\n": 431,
@@ -78,6 +88,20 @@ class HttpTest(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(await self.exchange(b"POST / HTTP/1.1\r\ncontent-length: 10\r\n\r\nabc"), b"")
         self.assertEqual(self.seen, [])
 
+    async def test_a_client_that_does_not_read_the_answer(self) -> None:
+        with patch.object(http, "IDLE", 0.2):
+            _, writer = await asyncio.open_connection("127.0.0.1", self.port)
+            self.addCleanup(writer.close)
+            writer.write(b"GET /big HTTP/1.1\r\n\r\n")
+            await until("the request", lambda: self.seen)
+            self.server.close()
+            # Returns when the last connection has ended.
+            await asyncio.wait_for(self.server.wait_closed(), 5)
+
+    async def test_a_target_is_only_a_path(self) -> None:
+        await self.exchange(b"GET //[?x=//] HTTP/1.1\r\n\r\n")
+        self.assertEqual([r.path for r in self.seen], ["//["])
+
     async def test_waits_for_permission_to_send_a_body(self) -> None:
         reader, writer = await asyncio.open_connection("127.0.0.1", self.port)
         self.addCleanup(writer.close)
@@ -89,6 +113,20 @@ class HttpTest(unittest.IsolatedAsyncioTestCase):
     async def test_post(self) -> None:
         self.assertEqual(await post(f"http://127.0.0.1:{self.port}/v1/traces", b"x" * 100_000, "application/x-protobuf"), 200)
         self.assertEqual((self.seen[0].path, len(self.seen[0].body)), ("/v1/traces", 100_000))
+
+
+class BodyTest(unittest.TestCase):
+    def test_the_work_for_tiny_chunks_grows_with_the_body(self) -> None:
+        async def read(chunks: int) -> float:
+            reader = asyncio.StreamReader()
+            reader.feed_data(b"1\r\nx\r\n" * chunks + b"0\r\n\r\n")
+            start = time.process_time()
+            self.assertEqual(await http._body(reader, {"transfer-encoding": "chunked"}), b"x" * chunks)
+            return time.process_time() - start
+
+        # Copying the body for each chunk makes it four times as much here.
+        small = min(asyncio.run(read(50_000)) for _ in range(3))
+        self.assertLess(asyncio.run(read(500_000)), 10 * small * 2.5)
 
 
 if __name__ == "__main__":
