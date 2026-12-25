@@ -104,7 +104,7 @@ function problem(status: number, code: string, message: string, headers: Record<
 function failure(err: unknown): Response {
   const message = err instanceof Error ? err.message : String(err);
   if (err instanceof MethodNotAllowed) return problem(405, 'method_not_allowed', `use ${message}`, { allow: message });
-  if (err instanceof BadRequest) return problem(400, 'bad_request', message);
+  if (err instanceof BadRequest || err instanceof URIError) return problem(400, 'bad_request', message);
   if (err instanceof BadStatement) return problem(400, 'sql', message, {}, err.position === undefined ? {} : { position: err.position });
   if (err instanceof UnsupportedType) return problem(400, 'sql', message);
   if (err instanceof NoSuchTable) return problem(404, 'not_found', message, {}, err.table === undefined ? {} : { table: err.table });

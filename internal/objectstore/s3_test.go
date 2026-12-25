@@ -173,6 +173,49 @@ func TestAWSMultipart(t *testing.T) {
 	}
 }
 
+// send is a client without the manners of an SDK.
+func send(t *testing.T, h http.Handler, method, target, body string, header ...string) *httptest.ResponseRecorder {
+	t.Helper()
+	r := httptest.NewRequest(method, target, strings.NewReader(body))
+	for i := 0; i < len(header); i += 2 {
+		r.Header.Set(header[i], header[i+1])
+	}
+	w := httptest.NewRecorder()
+	h.ServeHTTP(w, r)
+	return w
+}
+
+// The journal is JSON, which turns every byte that is not UTF-8 into the same
+// character: after a restart such keys would be one object.
+func TestKeysAreText(t *testing.T) {
+	dir := t.TempDir()
+	h := Handler{Store: open(t, dir)}
+	const good = "/lake/%EF%BF%BD" // the character that JSON puts there
+	if w := send(t, h, "PUT", good, "x", "Content-Type", "text/\xff"); w.Code != 200 {
+		t.Fatal(w.Code, w.Body)
+	}
+	before := send(t, h, "GET", good, "").Header().Get("Content-Type")
+	for method, target := range map[string]string{"PUT": "/lake/%FF", "DELETE": "/lake/caf%E9", "POST": "/lake/%FE?uploads"} {
+		if w := send(t, h, method, target, "y"); w.Code != 400 || !strings.Contains(w.Body.String(), "<Code>InvalidArgument</Code>") {
+			t.Errorf("%s %s: %d %s", method, target, w.Code, w.Body)
+		}
+	}
+	_ = h.Store.Close()
+	h.Store = open(t, dir)
+	w := send(t, h, "GET", good, "")
+	if w.Body.String() != "x" || w.Header().Get("Content-Type") != before || blobs(t, dir) != 1 {
+		t.Errorf("after a restart: %q of type %q, before %q, %d blobs", w.Body, w.Header().Get("Content-Type"), before, blobs(t, dir))
+	}
+}
+
+// A 500 would make the client try again.
+func TestWrongToken(t *testing.T) {
+	h := Handler{Store: open(t, t.TempDir())}
+	if w := send(t, h, "GET", "/lake?list-type=2&continuation-token=!", ""); w.Code != 400 {
+		t.Errorf("%d %s", w.Code, w.Body)
+	}
+}
+
 // A body that does not match its checksum must not become an object.
 func TestDamagedUpload(t *testing.T) {
 	url, _ := serve(t, func(h http.Handler) http.Handler {

@@ -270,6 +270,8 @@ describe('query', () => {
       assert.match(error?.message ?? '', message);
     }
     assert.equal((await fetch(`${pod.url}/v1/query`)).status, 405);
+    assert.equal((await fetch(`${pod.url}/v1/query/%`, { method: 'DELETE' })).status, 400);
+    assert.equal((await pod.get('/v1/tables/%zz')).body['error'].code, 'bad_request');
   });
 
   test('a result stops at max_rows and says so', async () => {

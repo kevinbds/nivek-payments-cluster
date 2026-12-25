@@ -17,6 +17,7 @@ import (
 	"strings"
 	"sync"
 	"time"
+	"unicode/utf8"
 )
 
 // Object is the metadata of one stored version. It never changes: replacing an
@@ -372,6 +373,9 @@ func (s *Store) dropUnnamed(b blob, failure error) {
 	}
 }
 
+// validText is what the journal gives back after a restart.
+func validText(s string) string { return strings.ToValidUTF8(s, "\uFFFD") }
+
 type ctxReader struct {
 	ctx context.Context
 	io.Reader
@@ -397,6 +401,10 @@ type Condition struct {
 }
 
 func (s *Store) check(bucketName, key string, c Condition) error {
+	if !utf8.ValidString(key) {
+		// The JSON of the journal would hold another key.
+		return fmt.Errorf("%w: the key is not UTF-8", errInvalidArgument)
+	}
 	s.mu.RLock()
 	defer s.mu.RUnlock()
 	b := s.buckets[bucketName]
@@ -462,7 +470,7 @@ func (s *Store) Put(ctx context.Context, bucketName, key, contentType string, bo
 	if err != nil {
 		return nil, err
 	}
-	o := &Object{Key: key, Size: b.Size, ETag: hex.EncodeToString(sum), Modified: time.Now().UnixMilli(), Type: contentType, Blobs: []blob{b}}
+	o := &Object{Key: key, Size: b.Size, ETag: hex.EncodeToString(sum), Modified: time.Now().UnixMilli(), Type: validText(contentType), Blobs: []blob{b}}
 	if err := s.commitRecord(record{Bucket: bucketName, Put: o}, func() error { return s.check(bucketName, key, c) }); err != nil {
 		s.dropUnnamed(b, err)
 		return nil, err
@@ -628,7 +636,7 @@ func (s *Store) List(bucketName, prefix, delimiter, after, token string, limit i
 	if token != "" {
 		raw, err := base64.RawURLEncoding.DecodeString(token)
 		if err != nil || len(raw) == 0 {
-			return p, os.ErrInvalid
+			return p, fmt.Errorf("%w: continuation-token", errInvalidArgument)
 		}
 		if last := string(raw[1:]); raw[0] == 'p' {
 			i = past(last)
@@ -659,7 +667,7 @@ func (s *Store) List(bucketName, prefix, delimiter, after, token string, limit i
 
 // CreateUpload starts a multipart upload, which survives a restart.
 func (s *Store) CreateUpload(bucketName, key, contentType string) (string, error) {
-	u := &upload{ID: randomID(), Bucket: bucketName, Key: key, Type: contentType, Started: time.Now().UnixMilli()}
+	u := &upload{ID: randomID(), Bucket: bucketName, Key: key, Type: validText(contentType), Started: time.Now().UnixMilli()}
 	return u.ID, s.commitRecord(record{Upload: u}, func() error { return s.check(bucketName, key, Condition{}) })
 }
 
