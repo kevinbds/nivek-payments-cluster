@@ -10,7 +10,7 @@ from typing import Any
 
 from antifraud.model import signals
 from antifraud.payment import InvalidPayment, Payment
-from antifraud.registry import MAX_EARLIER, ModelError, NothingToRollBack, Registry, builtin, deadline, explained, test_set, validate
+from antifraud.registry import MAX_EARLIER, Model, ModelError, NothingToRollBack, Registry, builtin, deadline, explained, test_set, validate
 from antifraud.velocity import CUSTOMER_EVENTS, Velocity, VelocityStore, event, features, key_part
 from tests.support import MemoryBucket, payment
 
@@ -97,6 +97,11 @@ class ModelTest(unittest.TestCase):
         self.assertEqual(model.score(calm, Velocity(device_customers_1h=5)).reasons[0], "card_testing")
         self.assertEqual(model.score(calm, Velocity(customer_repeats_10m=5)).reasons.count("repeated_payment"), 1)
 
+    def test_the_decision_is_about_the_score_in_the_event(self) -> None:
+        for value, expected in ((0.49996, (0.5, "decline")), (0.49994, (0.4999, "approve"))):
+            score = Model(f"def score(p, v): return {value}, []").score(parsed(), Velocity())
+            self.assertEqual((score.value, score.decision), expected)
+
     def test_more_suspicion_never_lowers_the_score(self) -> None:
         for case in test_set()[::20]:
             before = signals(case.payment, case.velocity)
@@ -167,6 +172,30 @@ class RegistryTest(unittest.IsolatedAsyncioTestCase):
         await other.refresh()
         self.assertTrue(other.is_builtin)
 
+    async def test_the_same_model_again_changes_nothing(self) -> None:
+        other = Registry(self.bucket)
+        await self.registry.activate(GOOD)
+        await other.refresh()
+        newer = GOOD.replace("mine", "newer")
+        for _ in range(MAX_EARLIER + 1):
+            await self.registry.activate(newer)
+        # The other one still has the model that is asked for, and does not know that it was replaced.
+        await other.activate(GOOD)
+        await self.registry.refresh()
+        self.assertTrue(self.registry.active.id.startswith("mine@"))
+        for name in ("newer", "mine"):
+            await self.registry.rollback("test")
+            self.assertTrue(self.registry.active.id.startswith(f"{name}@"))
+
+    async def test_the_way_back_from_the_model_of_the_image(self) -> None:
+        other = Registry(self.bucket)
+        await self.registry.activate(GOOD)
+        await self.registry.activate(builtin().source)
+        self.assertTrue(self.registry.is_builtin)
+        # The other one has not seen any of this yet.
+        await other.rollback("test")
+        self.assertTrue(other.active.id.startswith("mine@"))
+
     async def test_a_model_that_fails_with_a_real_payment_is_replaced(self) -> None:
         other = Registry(self.bucket)
         await self.registry.activate(GOOD)
@@ -190,6 +219,23 @@ class RegistryTest(unittest.IsolatedAsyncioTestCase):
         for _ in range(MAX_EARLIER + 1):
             await self.registry.rollback("test")
         self.assertTrue(self.registry.is_builtin)
+
+    async def test_large_sources_fit_in_a_message(self) -> None:
+        for i in range(MAX_EARLIER + 1):
+            await self.registry.activate(GOOD.replace("mine", f"m{i}") + "#" + "é" * 32_000)
+        value, _ = self.bucket.keys["model"]
+        self.assertLess(len(value), 1 << 20)
+
+    async def test_a_stored_value_of_another_format(self) -> None:
+        for revision, value in enumerate((b"not json", b"[]", b'{"active": null}', b'{"active": {"source": "x"}, "earlier": []}', b'{"active": "x", "earlier": [1]}'), 1):
+            with self.subTest(value):
+                self.bucket.keys["model"] = value, revision
+                fresh = Registry(self.bucket)
+                await fresh.refresh()
+                self.assertTrue(fresh.is_builtin)
+        await fresh.activate(GOOD)
+        await self.registry.refresh()
+        self.assertTrue(self.registry.active.id.startswith("mine@"))
 
     async def test_a_stored_model_that_does_not_load_here(self) -> None:
         await self.registry.activate(GOOD)

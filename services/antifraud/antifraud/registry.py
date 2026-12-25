@@ -55,7 +55,7 @@ class ModelError(Exception):
 
 
 class NothingToRollBack(Exception):
-    """The model of the image is in use."""
+    """The model of the image is in use, and nothing was before it."""
 
 
 @dataclass(frozen=True, slots=True)
@@ -107,8 +107,10 @@ class Model:
             if not isinstance(reasons, (list, tuple)) or len(reasons) > 10 or not all(isinstance(r, str) and 0 < len(r) <= 60 for r in reasons):
                 raise ModelError("the reasons must be a list of up to 10 short texts")
             reasons = list(reasons)
+        # Rounded first, so the event never says a score and a decision that contradict each other.
+        value = round(float(value), 4)
         decision = "decline" if value >= self.threshold else "approve"
-        return Score(round(float(value), 4), decision, reasons, self.id)
+        return Score(value, decision, reasons, self.id)
 
 
 def validate(source: str) -> tuple[Model, dict[str, Any]]:
@@ -242,19 +244,23 @@ class Registry:
         """Raises ModelError, and changes nothing, when the source is not good enough."""
         model, report = validate(source)
         async with self._changing:
-            await self._write(lambda: (model.source, [self._current(), *self._earlier][:MAX_EARLIER]))
-        log.info("model activated", extra={"model": self.active.id})
+            # What is active may have changed on another replica.
+            await self._load()
+            # The same model once more would only push the earlier ones out.
+            if await self._write(lambda: None if model.source == self.active.source else (model.source, [self._current(), *self._earlier][:MAX_EARLIER])):
+                log.info("model activated", extra={"model": self.active.id})
         return report
 
     async def rollback(self, why: str, bad: Model | None = None) -> None:
         """Goes back to the model before. With `bad`, only if that one is still in use."""
         async with self._changing:
+            await self._load()
             before = self.active
 
             def previous() -> tuple[str | None, list[str | None]] | None:
                 if bad is not None and self.active is not bad:
                     return None
-                if self.is_builtin:
+                if self.is_builtin and not self._earlier:
                     raise NothingToRollBack
                 source, *earlier = self._earlier or [None]
                 return source, earlier
@@ -280,7 +286,8 @@ class Registry:
         """Applies the change to the newest state, also when another replica was faster. None changes nothing."""
         while wanted := change():
             active, earlier = wanted
-            value = json.dumps({"active": active, "earlier": earlier}).encode()
+            # Escapes would triple other alphabets, and a message of the broker holds 1 MiB.
+            value = json.dumps({"active": active, "earlier": earlier}, ensure_ascii=False).encode()
             try:
                 revision = await self._bucket.put(KEY, value, self._revision)
             except Conflict:
@@ -295,8 +302,16 @@ class Registry:
         if found is None:
             self._use(None, [], 0)
         elif found[1] != self._revision:
-            state = json.loads(found[0])
-            self._use(state["active"], state["earlier"], found[1])
+            try:
+                state = json.loads(found[0])
+                sources = [state["active"], *state["earlier"]]
+                if not all(s is None or isinstance(s, str) for s in sources):
+                    raise ValueError("a source is not text")
+            except (ValueError, KeyError, TypeError) as err:
+                # Another release may use another format. The pod must still start, and the next PUT replaces the value.
+                log.error("the stored model cannot be read, using the one of the image", extra={"err": repr(err)})
+                sources = [None]
+            self._use(sources[0], sources[1:], found[1])
 
     def _use(self, active: str | None, earlier: list[str | None], revision: int) -> None:
         if active != self._current():
