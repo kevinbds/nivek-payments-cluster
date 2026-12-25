@@ -401,9 +401,11 @@ func TestTelemetryDown(t *testing.T) {
 	c.answer.Store(nil) // it comes back
 	eventually(t, "spans that waited", func() bool { return len(c.all("/v1/traces")) > 0 })
 	eventually(t, "the good news", func() bool { return out.count("sending telemetry again") == 1 })
-	_, s := tracer.Start(t.Context(), "after the outage")
-	s.End()
+	// The queue may still be full at the instant the news arrives, and a full
+	// queue drops what comes next. A service goes on working, so this does too.
 	eventually(t, "a new span", func() bool {
+		_, s := tracer.Start(t.Context(), "after the outage")
+		s.End()
 		for _, b := range c.all("/v1/traces") {
 			if bytes.Contains(b, []byte("after the outage")) {
 				return true
