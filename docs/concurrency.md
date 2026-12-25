@@ -36,8 +36,9 @@ GET payments-api:8080/v1/invariants
 The count of lost updates is exact. Each update writes the version it read plus one, so an account with 300 entries and version 65 had 235
 updates erased.
 
-`stuck_payments` is exact once the queues are empty. Before that a message that was just handled can hide a lost one, so the number may be too
-low. While `nats` does not answer, it also counts the payments that wait there.
+`stuck_payments` counts a payment once everything that was in the queues with it is gone, which takes a few checks under load. While a consumer
+is away nothing leaves its queue, so what was lost since then shows after it returns. While `nats` is down, the payments that wait there count
+too.
 
 Metrics (OpenTelemetry names): `ledger.updates.lost`, `invariants.violated`, `ledger.retries` by `ledger.strategy` and `reason`,
 `ledger.post.duration`, `outbox.pending`, `outbox.lag`, `payments.settlement.duration`.

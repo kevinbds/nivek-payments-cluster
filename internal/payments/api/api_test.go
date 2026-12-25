@@ -190,7 +190,8 @@ func TestConcurrentRequestsWithTheSameKey(t *testing.T) {
 	}
 }
 
-// Payments that wait in the queue are late, not lost.
+// Payments that wait in the queue are late, not lost. One that lost its message
+// shows although others keep coming.
 func TestStuckPayments(t *testing.T) {
 	testkit.NATS(t)
 	f := start(t)
@@ -199,14 +200,34 @@ func TestStuckPayments(t *testing.T) {
 		t.Fatal(err)
 	}
 	defer q.Close()
+	stream, err := q.JS.Stream(t.Context(), "PAYMENTS")
+	if err != nil {
+		t.Fatal(err)
+	}
 	relay := &outbox.Relay{Pool: f.pool, Queue: q, Table: outbox.Payments}
+	// send accepts payments, a minute ago, and publishes their events now.
 	send := func(prefix string, n int) {
 		t.Helper()
 		for i := range n {
 			f.pay(fmt.Sprint(prefix, i), body("ana", 100))
 		}
+		if _, err := f.pool.Exec(t.Context(), "update payments.payments set updated_at = now() - interval '1 minute'"); err != nil {
+			t.Fatal(err)
+		}
 		if sent, err := relay.Round(t.Context()); err != nil || sent != n {
 			t.Fatal(sent, err)
+		}
+	}
+	// handle is what the consumers do with everything that waits.
+	handle := func(prefix string) {
+		t.Helper()
+		for _, status := range []string{"scored", "declined"} {
+			if _, err := f.pool.Exec(t.Context(), "update payments.payments set status = $1 where idempotency_key like $2 || '%'", status, prefix); err != nil {
+				t.Fatal(err)
+			}
+		}
+		if err := stream.Purge(t.Context()); err != nil {
+			t.Fatal(err)
 		}
 	}
 	check := func(want int64) {
@@ -219,23 +240,40 @@ func TestStuckPayments(t *testing.T) {
 			t.Fatalf("%d payments are stuck, want %d: %+v", r.StuckPayments, want, r)
 		}
 	}
-	send("old", 20)
-	if _, err := f.pool.Exec(t.Context(), "update payments.payments set updated_at = now() - interval '1 minute'"); err != nil {
-		t.Fatal(err)
-	}
-	check(20) // nobody can ask the queue
+	send("lost", 1)
+	send("a", 10)
+	check(11) // nobody can ask the queue
 	f.api.Connect(q)
 	check(0)
-	stream, err := q.JS.Stream(t.Context(), "PAYMENTS")
+	handle("a")
+	send("b", 10)
+	check(0) // its score may wait, for all the queue tells
+	handle("b")
+	send("c", 10)
+	check(1)
+	check(1) // c still waits
+	handle("c")
+	check(1)
+	handle("lost")
+	check(0)
+
+	// The broker comes back without its data, and its numbers start again.
+	send("d", 10)
+	check(0)
+	if err := q.JS.DeleteStream(t.Context(), "PAYMENTS"); err != nil {
+		t.Fatal(err)
+	}
+	again, err := natsx.Connect(t.Context(), "test")
 	if err != nil {
 		t.Fatal(err)
 	}
-	if err := stream.DeleteMsg(t.Context(), 7); err != nil {
-		t.Fatal(err)
+	defer again.Close()
+	for i, stuck := range []int64{0, 0, 10} {
+		prefix := string(rune('e' + i))
+		send(prefix, 2)
+		check(stuck)
+		handle(prefix)
 	}
-	check(1)
-	send("new", 10) // their messages do not hide the lost one
-	check(1)
 }
 
 // Whoever asks for the report may leave, even while the database is blocked.

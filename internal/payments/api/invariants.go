@@ -88,62 +88,76 @@ select (select coalesce(json_agg(p), '[]') from per_currency p)::text, (select c
 const paymentsQuery = `
 select
 	(select count(*) - count(distinct payment_id) from ledger.transfers where payment_id is not null and status = 'posted'),
-	(select count(*) - count(distinct idempotency_key) from payments.payments)`
+	(select count(*) - count(distinct idempotency_key) from payments.payments),
+	now()`
 
-// unfinishedQuery counts the payments without a final status that have no
-// event in an outbox: those that stopped long ago, and all of them.
-const unfinishedQuery = `
-select count(*) filter (where updated_at < now() - interval '30 seconds'), count(*) from payments.payments p
-where status in ('received', 'scored', 'approved')
-  and not exists (select from payments.outbox o where o.aggregate_id = p.id::text and o.waiting)
-  and not exists (select from ledger.outbox o where o.aggregate_id = p.id::text and o.waiting)`
+// stuckQuery counts the payments without a final status that stopped long ago
+// and whose last event was published before a moment.
+const stuckQuery = `
+with events as (
+	select aggregate_id from payments.outbox where waiting
+	union all select aggregate_id from payments.outbox where not waiting and published_at >= $1
+	union all select aggregate_id from ledger.outbox where waiting
+	union all select aggregate_id from ledger.outbox where not waiting and published_at >= $1)
+select count(*) from payments.payments p
+where status in ('received', 'scored', 'approved') and updated_at < least(now() - interval '30 seconds', $1)
+  and not exists (select from events e where e.aggregate_id = p.id::text)`
 
-// stuck counts the payments that stopped long ago with no event left.
-//
-// An event leaves the outbox after the queue has it, and leaves the queue
-// after its effect is committed. So every unfinished payment without an event
-// in an outbox has a message in the queue, unless it was lost, and at least the
-// difference was lost. A message that was just handled can hide one: the number
-// is never too high, and it is exact once the queue is empty.
-//
-// While the queue does not answer, every old payment counts.
-func (a *auditor) stuck(ctx context.Context) (int64, error) {
-	var old, all int64
-	count := func() error { return a.pool.QueryRow(ctx, unfinishedQuery).Scan(&old, &all) }
-	q := a.queue.Load()
-	if err := count(); err != nil || old == 0 || q == nil || !q.NC.IsConnected() {
-		return old, err
+// stuck counts the payments that stopped long ago with no event left. Without
+// a connection to the queue, those that wait there count too.
+func (a *auditor) stuck(ctx context.Context, now time.Time) (n int64, err error) {
+	handled := now
+	if q := a.queue.Load(); q != nil && q.NC.IsConnected() {
+		if err := a.look(ctx, q, now); err != nil {
+			slog.WarnContext(ctx, "cannot ask the queue what waits", "err", err)
+		}
+		handled = a.handled // without an answer, what it was before is still true
 	}
-	waiting, sentBefore, err := inQueue(ctx, q)
-	if err != nil {
-		return old, ctx.Err()
+	if handled.IsZero() {
+		return 0, ctx.Err()
 	}
-	if err := count(); err != nil {
-		return 0, err
-	}
-	_, sent, err := inQueue(ctx, q)
-	if err != nil {
-		return old, ctx.Err()
-	}
-	// What the queue had at the moment of the count was there before it, or
-	// was sent since.
-	return max(0, min(old, all-waiting-(sent-sentBefore))), nil
+	err = a.pool.QueryRow(ctx, stuckQuery, handled).Scan(&n)
+	return n, err
 }
 
-// inQueue tells how many messages wait to move a payment, and how many were
-// ever sent.
-func inQueue(ctx context.Context, q *natsx.Client) (waiting, sent int64, err error) {
+// stages are the streams with the messages that move a payment. PAYMENTS comes
+// first: whoever reads a request there writes the score before the ack.
+var stages = [...]string{"PAYMENTS", "SCORES", "LEDGER"}
+
+// look moves handled forward: every event published before it had its effect.
+//
+// An event leaves the outbox after the queue has it, and a message leaves the
+// queue after its effect is committed. The effect of a request is one more
+// message, its score, and any other changes a table. So once everything in the
+// queue was replaced twice, nothing is left of what was there at first.
+func (a *auditor) look(ctx context.Context, q *natsx.Client, now time.Time) error {
 	ctx, cancel := context.WithTimeout(ctx, 2*time.Second)
 	defer cancel()
-	for _, name := range []string{"PAYMENTS", "SCORES", "LEDGER"} {
+	var last [len(stages)]uint64
+	empty, replaced, back := true, true, false
+	for i, name := range stages {
 		stream, err := q.JS.Stream(ctx, name)
 		if err != nil {
-			return 0, 0, err
+			return err
 		}
-		state := stream.CachedInfo().State
-		waiting, sent = waiting+int64(state.Msgs), sent+int64(state.LastSeq)
+		s := stream.CachedInfo().State
+		last[i] = s.LastSeq
+		empty = empty && s.Msgs == 0
+		replaced = replaced && (s.Msgs == 0 || s.FirstSeq > a.last[i])
+		back = back || s.LastSeq < a.last[i]
 	}
-	return waiting, sent, nil
+	switch {
+	case empty:
+		a.handled, a.before = now, now
+	case back: // the broker lost messages, and new ones got their numbers
+		a.before = a.handled
+	case replaced:
+		a.handled, a.before = a.before, a.seen
+	default:
+		return nil
+	}
+	a.seen, a.last = now, last
+	return nil
 }
 
 func (a *auditor) check(ctx context.Context) (*report, error) {
@@ -158,11 +172,12 @@ func (a *auditor) check(ctx context.Context) (*report, error) {
 	if err := json.Unmarshal([]byte(accounts), &r.Accounts); err != nil {
 		return nil, err
 	}
-	if err := a.pool.QueryRow(ctx, paymentsQuery).Scan(&r.DoublePostings, &r.RepeatedKeys); err != nil {
+	var now time.Time // of the database, before anybody asks the queue
+	err := a.pool.QueryRow(ctx, paymentsQuery).Scan(&r.DoublePostings, &r.RepeatedKeys, &now)
+	if err != nil {
 		return nil, err
 	}
-	var err error
-	if r.StuckPayments, err = a.stuck(ctx); err != nil {
+	if r.StuckPayments, err = a.stuck(ctx, now); err != nil {
 		return nil, err
 	}
 	r.TookMS = time.Since(r.At).Milliseconds()
@@ -204,9 +219,15 @@ type auditor struct {
 	pool  *pgxpool.Pool
 	queue *atomic.Pointer[natsx.Client]
 
-	turn  chan struct{} // holds a value while somebody checks; it guards the rest
-	last  *report
-	until time.Time
+	turn   chan struct{} // holds a value while somebody checks; it guards the rest
+	report *report
+	until  time.Time
+
+	// What look knows: every event published before handled had its effect, and
+	// nothing that was in the queue at before was still there at seen, when the
+	// last message of each stream had the number in last.
+	handled, before, seen time.Time
+	last                  [len(stages)]uint64
 }
 
 func (a *auditor) get(ctx context.Context) (*report, error) {
@@ -216,8 +237,8 @@ func (a *auditor) get(ctx context.Context) (*report, error) {
 	case <-ctx.Done():
 		return nil, ctx.Err()
 	}
-	if a.last != nil && time.Now().Before(a.until) {
-		return a.last, nil
+	if a.report != nil && time.Now().Before(a.until) {
+		return a.report, nil
 	}
 	ctx, cancel := context.WithTimeout(ctx, 30*time.Second)
 	defer cancel()
@@ -226,7 +247,7 @@ func (a *auditor) get(ctx context.Context) (*report, error) {
 	if err != nil {
 		return nil, err
 	}
-	a.last, a.until = r, time.Now().Add(auditPause*time.Since(start))
+	a.report, a.until = r, time.Now().Add(auditPause*time.Since(start))
 	var debits, credits int64
 	for _, l := range r.Ledger {
 		debits, credits = debits+l.LostDebits, credits+l.LostCredits
