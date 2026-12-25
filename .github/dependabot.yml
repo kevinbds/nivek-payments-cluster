@@ -1,12 +1,24 @@
 version: 2
+# Small updates of an ecosystem come together. A new major version comes alone,
+# since it may need work.
 updates:
   - package-ecosystem: gomod
     directory: /
     schedule: { interval: weekly }
+    groups:
+      go: { update-types: [minor, patch] }
   - package-ecosystem: npm
     directory: /
     schedule: { interval: weekly }
+    groups:
+      npm: { update-types: [minor, patch] }
+    ignore:
+      # The types must not offer what the oldest Node in `engines` does not have.
+      - dependency-name: "@types/node"
+        update-types: ["version-update:semver-major"]
   # Also moves the pinned commits in .github/workflows, with the version next to them.
   - package-ecosystem: github-actions
     directory: /
     schedule: { interval: weekly }
+    groups:
+      actions: { update-types: [minor, patch] }
