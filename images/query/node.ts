@@ -2,26 +2,46 @@
 //
 //   node images/query/node.ts <folder with duckdb.wasm and the extensions>
 //
-// PORT is the port to listen on, default 8080. config.ts lists the rest.
+// PORT is the port to listen on, default 8080. SHUTDOWN_DELAY, such as 3s or 500ms, is how long the pod still answers after
+// SIGTERM, with /readyz failing: on Kubernetes new requests arrive for a moment. config.ts lists the rest.
 
 import './as-browser.ts';
 import { createServer, type IncomingMessage, type ServerResponse } from 'node:http';
 import { readFile } from 'node:fs/promises';
 import { join } from 'node:path';
 import { Readable } from 'node:stream';
-import { json } from 'node:stream/consumers';
 import { pipeline } from 'node:stream/promises';
 import { api, type ApiRequest } from './api.ts';
 import { configure } from './config.ts';
 import { Engine } from './engine.ts';
 import type { Outgoing } from './objects.ts';
+import { BadRequest } from './requests.ts';
+
+/** A long list of files for a build is some hundreds of KiB. */
+const MAX_BODY = 4 << 20;
 
 const [folder] = process.argv.slice(2);
 if (!folder) throw new Error('usage: node node.ts <folder with the files of the image>');
+const delay = /^(\d+)(m?s)$/.exec(process.env['SHUTDOWN_DELAY'] || '0s');
+if (!delay) throw new Error(`SHUTDOWN_DELAY must be a time such as 3s or 500ms, not ${process.env['SHUTDOWN_DELAY']}`);
+const delayMs = Number(delay[1]) * (delay[2] === 's' ? 1000 : 1);
 
 let engine: Engine | null = null;
+let stopping = false;
 const handle = api(() => engine);
 const log = (line: string): void => void process.stderr.write(line + '\n');
+
+async function json(req: IncomingMessage): Promise<unknown> {
+  const chunks: Uint8Array[] = [];
+  let size = 0;
+  for await (const chunk of req as AsyncIterable<Uint8Array>) {
+    size += chunk.length;
+    // The rest is read and dropped, because a client that is still sending does not see an answer.
+    if (size <= MAX_BODY) chunks.push(chunk);
+  }
+  if (size > MAX_BODY) throw new BadRequest(`the body is larger than ${MAX_BODY >> 20} MiB`);
+  return JSON.parse(new TextDecoder().decode(Buffer.concat(chunks)));
+}
 
 async function answer(req: IncomingMessage, res: ServerResponse): Promise<void> {
   const gone = new AbortController();
@@ -35,9 +55,7 @@ async function answer(req: IncomingMessage, res: ServerResponse): Promise<void> 
     json: () => json(req),
     signal: gone.signal,
   };
-  const out = await handle(request);
-  // A connection that stays open would hold the exit for seconds.
-  if (!server.listening) res.setHeader('connection', 'close');
+  const out = stopping && request.url.pathname === '/readyz' ? new Response('stopping\n', { status: 503 }) : await handle(request);
   res.writeHead(out.status, Object.fromEntries(out.headers));
   if (out.body && req.method !== 'HEAD') await pipeline(Readable.fromWeb(out.body as Parameters<typeof Readable.fromWeb>[0]), res);
   else res.end();
@@ -57,15 +75,21 @@ const asset = async (path: string): Promise<Response> => {
 };
 const connect = (endpoint: URL) => (path: string, options: Outgoing) => fetch(endpoint.origin + path, options);
 engine = await Engine.start(configure(process.env, connect, asset, log));
-log('ready');
 
 /** Takes no more connections, and exits when the requests in progress have their answers. */
 function close(code: number): void {
   server.close(() => process.exit(code));
-  server.closeIdleConnections();
+  // A client keeps its connection open after the answer, which would hold the exit for seconds.
+  setInterval(() => server.closeIdleConnections(), 20);
 }
 engine.died.catch((err: Error) => {
   log(err.message);
   close(1);
 });
-for (const signal of ['SIGTERM', 'SIGINT'] as const) process.once(signal, () => close(0));
+for (const signal of ['SIGTERM', 'SIGINT'] as const) {
+  process.once(signal, () => {
+    stopping = true;
+    setTimeout(close, delayMs, 0);
+  });
+}
+log('ready');

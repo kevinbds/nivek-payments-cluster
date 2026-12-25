@@ -13,6 +13,7 @@ export interface ApiRequest {
   method: string;
   url: URL;
   headers: Headers;
+  /** Fails with BadRequest when the body is too long to read. */
   json(): Promise<unknown>;
   signal: AbortSignal;
 }
@@ -24,7 +25,7 @@ export function api(engine: () => Engine | null): (req: ApiRequest) => Promise<R
   const running = new Map<string, AbortController>();
 
   async function query(req: ApiRequest, e: Engine): Promise<Response> {
-    const q = parseQuery(await req.json().catch(() => null), e.lake.bucket);
+    const q = parseQuery(await body(req), e.lake.bucket);
     if (running.has(q.id)) throw new BadRequest(`a query with the id ${q.id} is running`);
     const cancel = new AbortController();
     running.set(q.id, cancel);
@@ -55,10 +56,10 @@ export function api(engine: () => Engine | null): (req: ApiRequest) => Promise<R
       }
       if (path === '/v1/build' || path === '/v1/lineage') {
         allow('POST');
-        const body = await req.json().catch(() => null);
+        const fields = await body(req);
         const more = { signal: req.signal, trace: req.headers.get('traceparent') ?? undefined };
         const { bucket } = e.lake;
-        return Response.json(await (path === '/v1/build' ? e.build({ ...parseBuild(body, bucket), ...more }) : e.lineage({ ...parseLineage(body, bucket), ...more })));
+        return Response.json(await (path === '/v1/build' ? e.build({ ...parseBuild(fields, bucket), ...more }) : e.lineage({ ...parseLineage(fields, bucket), ...more })));
       }
       const running_ = /^\/v1\/query\/([^/]+)$/.exec(path);
       if (running_) {
@@ -89,6 +90,16 @@ export function api(engine: () => Engine | null): (req: ApiRequest) => Promise<R
       return failure(err);
     }
   };
+}
+
+/** The body of a request, or null when it is not JSON. */
+async function body(req: ApiRequest): Promise<unknown> {
+  try {
+    return await req.json();
+  } catch (err) {
+    if (err instanceof BadRequest) throw err;
+    return null;
+  }
 }
 
 /** Without a pointer, or without a first version, a table is still being created. */

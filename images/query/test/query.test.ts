@@ -362,6 +362,13 @@ describe('query', () => {
     assert.equal((await fetch(`${pod.url}/v1/query`)).status, 405);
     assert.equal((await fetch(`${pod.url}/v1/query/%`, { method: 'DELETE' })).status, 400);
     assert.equal((await pod.get('/v1/tables/%zz')).body['error'].code, 'bad_request');
+    const long = JSON.stringify({ sql: `select 1 --${' '.repeat(5 << 20)}` });
+    for (const route of ['query', 'build', 'lineage']) {
+      const res = await fetch(`${pod.url}/v1/${route}`, { method: 'POST', body: long });
+      const { error } = (await res.json()) as Answer;
+      assert.deepEqual([res.status, error?.code, error?.message], [400, 'bad_request', 'the body is larger than 4 MiB'], route);
+    }
+    assert.deepEqual(await pod.rows(`select 1 --${' '.repeat(3 << 20)}`), [[1]]);
   });
 
   test('a result stops at max_rows and says so', async () => {
@@ -458,7 +465,7 @@ describe('query with files and an object store that fail', () => {
   let pod: Pod;
   before(async () => {
     await cp(path.join(work, 'assets'), assets, { recursive: true });
-    pod = await Pod.start(['-rows', '12000', '-files', '12', '-days', '12'], {}, assets);
+    pod = await Pod.start(['-rows', '12000', '-files', '12', '-days', '12'], { SHUTDOWN_DELAY: '1s' }, assets);
   });
   after(() => pod?.close());
 
@@ -500,6 +507,17 @@ describe('query with files and an object store that fail', () => {
     pod.fault = () => false;
     for (const res of held) res.destroy();
     assert.deepEqual(await pod.rows(`select max(status) from ${TABLE}`), [['declined']]);
+  });
+
+  // The last one here: the pod is gone after it.
+  test('a pod that is asked to stop is not ready and still answers for a while', async () => {
+    const exit = pod.exit();
+    pod.process.kill('SIGTERM');
+    for (const end = Date.now() + 900; (await fetch(`${pod.url}/readyz`)).status !== 503; ) assert.ok(Date.now() < end);
+    assert.deepEqual(await pod.rows('select 1'), [[1]]);
+    assert.equal(await exit, 0);
+    const wrong = run(process.execPath, [path.join(root, 'images/query/node.ts'), assets], { env: { ...process.env, SHUTDOWN_DELAY: 'soon' } });
+    await assert.rejects(wrong, /SHUTDOWN_DELAY must be a time/);
   });
 });
 
@@ -601,8 +619,13 @@ describe('what the builder of the models uses', () => {
   // The last one here: the pod is gone after it.
   test('a pod whose engine broke says so and ends', async () => {
     const exit = pod.exit();
-    const answers = await Promise.all([pod.query(DEEP), pod.query('select 1'), pod.query(`select count(*) from ${TABLE}`)]);
-    for (const a of answers) assert.deepEqual([a.status, a.error?.code], [503, 'starting'], JSON.stringify(a));
+    const first = pod.query(ENDLESS, { id: 'first' });
+    await pod.until((m) => m['waiting'] === 0);
+    const answers = [DEEP, 'select 1', `select count(*) from ${TABLE}`].map((sql) => pod.query(sql));
+    await pod.until((m) => m['waiting'] === 3);
+    await fetch(`${pod.url}/v1/query/first`, { method: 'DELETE' });
+    assert.equal((await first).status, 409);
+    for (const a of await Promise.all(answers)) assert.deepEqual([a.status, a.error?.code], [503, 'starting'], JSON.stringify(a));
     assert.equal(await exit, 1);
   });
 });
