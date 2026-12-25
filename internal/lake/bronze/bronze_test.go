@@ -7,9 +7,11 @@ import (
 	"encoding/json"
 	"fmt"
 	"maps"
+	"math"
 	"math/rand/v2"
 	"net/http"
 	"slices"
+	"strconv"
 	"strings"
 	"sync"
 	"sync/atomic"
@@ -477,6 +479,94 @@ func TestTableDisappears(t *testing.T) {
 	// The stream still has the first change, because it keeps the last one.
 	eventually(t, "the second table", func() bool { return s.Committed.Load() == 3 })
 	onceEach(t, longs(t, url, "bronze.payments_payments", "id"), 2)
+}
+
+// rowOf puts changes with these rows into a block and returns the last one as
+// it would be stored. The column "decimal" is one with fractions.
+func rowOf(t *testing.T, rows ...string) (row map[string]any, rescued map[string]json.RawMessage) {
+	t.Helper()
+	b := newBlock(iceberg.Schema{}, nil)
+	for _, r := range rows {
+		b.addChange(message{Change: event.Change{Op: "c", After: json.RawMessage(r), Source: event.Origin{Fractional: []string{"decimal"}}}})
+		b.end()
+	}
+	row = map[string]any{}
+	for _, c := range b.cols {
+		switch v := c.values; {
+		case !v.Defined[b.rows-1]:
+		case v.Type == parquet.String:
+			start := uint32(0)
+			if n := len(v.Ends); n > 1 {
+				start = v.Ends[n-2]
+			}
+			row[c.name] = string(v.Text[start:])
+		case v.Type == parquet.Double:
+			row[c.name] = v.Floats[len(v.Floats)-1]
+		default:
+			row[c.name] = v.Ints[len(v.Ints)-1]
+		}
+	}
+	if text, ok := row["_rescued"].(string); ok {
+		if err := json.Unmarshal([]byte(text), &rescued); err != nil {
+			t.Fatal(err)
+		}
+	}
+	return row, rescued
+}
+
+// A row has more names than a table may have columns. Every value is in its
+// column or in _rescued.
+func TestTooManyColumns(t *testing.T) {
+	want := map[string]int{}
+	for i := range 600 {
+		want[fmt.Sprintf("c%d", i)] = i
+	}
+	text, err := json.Marshal(want)
+	if err != nil {
+		t.Fatal(err)
+	}
+	row, rescued := rowOf(t, string(text))
+	if len(rescued) < 100 {
+		t.Errorf("%d values were rescued", len(rescued))
+	}
+	for name, v := range want {
+		if row[name] != int64(v) && string(rescued[name]) != fmt.Sprint(v) {
+			t.Errorf("%s is lost", name)
+		}
+	}
+}
+
+// A double that cannot hold all digits of a number does not get it.
+func TestDigits(t *testing.T) {
+	for _, number := range []string{"0", "0.00", "-0.1", "0.30000000000000004", "1e22", "123456789012345.6",
+		"9007199254740992", "9223372036854775808", "100.0000000000000000000", "2.2250738585072014e-308"} {
+		row, rescued := rowOf(t, `{"decimal":`+number+`}`)
+		if want, _ := strconv.ParseFloat(number, 64); row["decimal"] != want || rescued != nil {
+			t.Errorf("%s: stored %v, rescued %s", number, row["decimal"], rescued)
+		}
+	}
+	for range 20_000 { // the text that a database gives for a double
+		f := math.Float64frombits(rand.Uint64())
+		if text := strconv.FormatFloat(f, 'g', -1, 64); !math.IsNaN(f) && !math.IsInf(f, 0) && !exact([]byte(text), f) {
+			t.Errorf("%s is not exact", text)
+		}
+	}
+	for _, number := range []string{"12345678901234567.89", "1234567890123456.7", "9007199254740993", "-9223372036854775809", "0.1234567890123456789", "1e-400", "1e400"} {
+		row, rescued := rowOf(t, `{"decimal":`+number+`}`)
+		if string(rescued["decimal"]) != number || row["decimal"] != nil {
+			t.Errorf("%s: stored %v, rescued %s", number, row["decimal"], rescued)
+		}
+	}
+	// Integers become doubles with the first fraction, unless they are too long.
+	if row, rescued := rowOf(t, `{"n":9007199254740992}`, `{"n":0.5}`); row["n"] != 0.5 || rescued != nil {
+		t.Errorf("stored %v, rescued %s", row["n"], rescued)
+	}
+	if row, rescued := rowOf(t, `{"n":9007199254740993}`, `{"n":0.5}`); row["n"] != nil || string(rescued["n"]) != "0.5" {
+		t.Errorf("stored %v, rescued %s", row["n"], rescued)
+	}
+	if row, rescued := rowOf(t, `{"n":1}`, `{"n":4503599627370497.4}`, `{"n":0}`); row["n"] != 0.0 || rescued != nil {
+		t.Errorf("stored %v, rescued %s", row["n"], rescued)
+	}
 }
 
 // Columns appear, values stop fitting, and messages are garbage. An

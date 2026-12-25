@@ -25,7 +25,8 @@
 //
 // A new column enters the table with its first value that is not null. The
 // type of a column never changes: a value that does not fit goes, by name, to
-// the _rescued column of its row. A message that is not a change at all goes
+// the _rescued column of its row, and so does a number with more digits than a
+// double can hold. A message that is not a change at all goes
 // to the dead letters, and a bad row of a file to the quarantine table.
 package bronze
 

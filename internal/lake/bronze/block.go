@@ -1,6 +1,7 @@
 package bronze
 
 import (
+	"bytes"
 	"encoding/json/jsontext"
 	"errors"
 	"fmt"
@@ -14,7 +15,8 @@ import (
 	"github.com/kevinbds/nivek-payments-cluster/internal/lake/parquet"
 )
 
-// maxColumns stops a source that uses data as column names.
+// maxColumns stops a source that uses data as column names. The columns that
+// this package adds do not count: one of them takes the values of the others.
 const maxColumns = 500
 
 // block is a group of rows in columns, built without knowing the columns
@@ -43,7 +45,7 @@ func (b *block) column(name string, guess parquet.Type) (*column, error) {
 	if i, ok := b.index[name]; ok {
 		return b.cols[i], nil
 	}
-	if len(b.cols) >= maxColumns {
+	if len(b.cols) >= maxColumns && !strings.HasPrefix(name, "_") {
 		return nil, errColumns
 	}
 	c := &column{name: name}
@@ -154,12 +156,39 @@ func fraction(number []byte) bool { return slices.ContainsFunc(number, isFractio
 
 func isFraction(c byte) bool { return c == '.' || c == 'e' || c == 'E' }
 
-// promote turns integers seen so far into doubles.
+// promote turns the integers seen so far into doubles, unless one of them
+// would change.
 func (c *column) promote() {
+	if slices.ContainsFunc(c.values.Ints, func(n int64) bool { return n > 1<<53 || n < -1<<53 }) {
+		return
+	}
 	for _, n := range c.values.Ints {
 		c.values.Floats = append(c.values.Floats, float64(n))
 	}
 	c.values.Ints, c.values.Type = nil, parquet.Double
+}
+
+// exact tells if f, which was read from a number, has all of its digits.
+func exact(number []byte, f float64) bool {
+	if len(number) <= 15 && math.Abs(f) >= 0x1p-1022 {
+		return true // a double always keeps 15 digits, except next to zero
+	}
+	digits := significant(number)
+	return bytes.Equal(digits, significant(strconv.AppendFloat(nil, f, 'e', len(digits)-1, 64)))
+}
+
+// significant returns the digits of a number between the zeros on both ends.
+func significant(number []byte) []byte {
+	if i := bytes.IndexAny(number, "eE"); i >= 0 {
+		number = number[:i]
+	}
+	digits := make([]byte, 0, len(number))
+	for _, c := range number {
+		if c >= '0' && c <= '9' {
+			digits = append(digits, c)
+		}
+	}
+	return bytes.Trim(digits, "0")
 }
 
 // misfit is a value that the type of the column cannot hold.
@@ -201,7 +230,7 @@ func (c *column) parse(s []byte, quoted bool) error {
 		if err != nil {
 			// 1.0 and 1e3 are integers too, as long as nothing is lost.
 			f, err := strconv.ParseFloat(string(s), 64)
-			if err != nil || f != math.Trunc(f) || math.Abs(f) >= 1<<53 {
+			if err != nil || f != math.Trunc(f) || math.Abs(f) >= 1<<53 || !exact(s, f) {
 				return bad()
 			}
 			n = int64(f)
@@ -212,7 +241,7 @@ func (c *column) parse(s []byte, quoted bool) error {
 		v.Int(n)
 	case parquet.Float, parquet.Double:
 		f, err := strconv.ParseFloat(string(s), 64)
-		if quoted || err != nil {
+		if quoted || err != nil || !exact(s, f) {
 			return bad()
 		}
 		v.Float(f)
