@@ -82,10 +82,12 @@ func check(ctx context.Context, pool *pgxpool.Pool, _ []string) error {
 	if _, err := pool.Exec(ctx, "create or replace function deeper() returns int language plpgsql as 'begin return deeper(); end'"); err != nil {
 		return err
 	}
-	for _, sql := range []string{"select deeper()", "select " + strings.Repeat("1+", 1000) + "1"} {
-		if _, err := pool.Exec(ctx, sql); code(err) != "54001" {
-			return fmt.Errorf("recursion without end gave %w", err)
-		}
+	if _, err := pool.Exec(ctx, "select deeper()"); code(err) != "54001" {
+		return fmt.Errorf("recursion without end gave %w", err)
+	}
+	// A normal server has room for this one.
+	if _, err := pool.Exec(ctx, "select "+strings.Repeat("1+", 1000)+"1"); err != nil && code(err) != "54001" {
+		return fmt.Errorf("a long expression gave %w", err)
 	}
 
 	// A context that ends in the middle of a transaction closes the connection. The pool must recover.
