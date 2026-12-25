@@ -67,8 +67,8 @@ type Source interface {
 	// capture. It is called often, does a bounded amount of work, and tells if
 	// there is more to do.
 	Prepare(ctx context.Context) (more bool, err error)
-	// Restart makes Prepare copy the existing rows again. They and all later
-	// changes get positions after the one given.
+	// Restart makes Prepare copy the existing rows again. They, the deletes that
+	// nobody has read and all later changes get positions after the one given.
 	Restart(ctx context.Context, after int64) error
 	// Knows tells if a change that is in the queue comes from this history. It
 	// does not when the database went back in time: to a backup, or to a replica

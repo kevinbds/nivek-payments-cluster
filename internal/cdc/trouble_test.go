@@ -156,12 +156,15 @@ func TestFullStream(t *testing.T) {
 	}
 }
 
-// Postgres starts from a backup, and hands out positions that the queue has
-// already. No row may be missing, whether the replica notices before or after
-// the positions passed the last one of the queue.
+// Postgres starts from a backup, or without its last changes, and hands out
+// positions that the queue has already. No change may be missing.
 func TestOlderDatabase(t *testing.T) {
-	for _, rows := range []int{15, 25} {
-		t.Run(fmt.Sprint(rows), func(t *testing.T) {
+	for name, c := range map[string]struct{ rows, skipped int }{
+		"positions behind the queue":          {15, 0},
+		"positions past the queue":            {25, 0},
+		"a sequence that skips after a crash": {15, 25}, // Postgres does this, with up to 32 positions
+	} {
+		t.Run(name, func(t *testing.T) {
 			testkit.NATS(t)
 			pool, mq := database(t), queue(t)
 			stop := start(t, pool, mq, "public.t")
@@ -174,13 +177,14 @@ func TestOlderDatabase(t *testing.T) {
 			exec(t, pool, `insert into t select g, 0 from generate_series(11, 30) g`)
 			eventually(t, "30 rows", func() bool { return messages(t, mq) == 30 })
 			stop()
+			// The other epoch refuses a save that the server got right before the stop.
 			exec(t, pool, fmt.Sprintf(`alter table t disable trigger cdc_capture; delete from t where id > 10; alter table t enable trigger cdc_capture;
-				delete from cdc.change_log; update cdc.offsets set pos = %[1]d; select setval('cdc.change_log_pos_seq', %[1]d)`, backup))
-			exec(t, pool, fmt.Sprintf(`insert into t select g, 1 from generate_series(101, 100 + %d) g`, rows))
+				delete from cdc.change_log; update cdc.offsets set pos = %[1]d, epoch = 100; select setval('cdc.change_log_pos_seq', %[1]d + %[2]d)`, backup, c.skipped))
+			exec(t, pool, fmt.Sprintf(`insert into t select g, 1 from generate_series(101, 100 + %d) g; delete from t where id = 5`, c.rows))
 			old := changes(t, mq)[29].Source.LSN
 			start(t, pool, mq, "public.t")
-			eventually(t, "every row above the old positions", func() bool {
-				if messages(t, mq) < uint64(30+10+rows) {
+			eventually(t, "every change above the old positions", func() bool {
+				if messages(t, mq) < uint64(30+10+c.rows) {
 					return false
 				}
 				found := map[string]bool{}
@@ -190,8 +194,16 @@ func TestOlderDatabase(t *testing.T) {
 					}
 					found[string(c.After)] = true
 				}
-				return len(found) == 10+rows
+				return len(found) == 9+c.rows+1 && found["null"] // the delete has no values after it
 			})
+			// Nothing left to repair, or every new leader would copy the tables again.
+			all := changes(t, mq)
+			if yes, err := (&triggerLog{pool: pool}).Knows(t.Context(), all[len(all)-1]); !yes || err != nil {
+				t.Fatal(yes, err)
+			}
+			if most := 30 + 10 + 2*c.rows; len(all) > most {
+				t.Fatalf("%d messages, more than one copy", len(all))
+			}
 		})
 	}
 }

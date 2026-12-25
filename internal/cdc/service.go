@@ -123,7 +123,7 @@ func (r *reader) routes() http.Handler {
 func (r *reader) run(ctx context.Context) error {
 	for gone := 0; ctx.Err() == nil; {
 		err := r.lead(ctx)
-		if gone++; !errors.Is(err, jetstream.ErrStreamNotFound) && !errors.Is(err, jetstream.ErrNoStreamResponse) {
+		if gone++; !errors.Is(err, jetstream.ErrStreamNotFound) {
 			gone = 0
 		}
 		if gone == 5 || errors.Is(err, nats.ErrConnectionClosed) {
@@ -195,7 +195,11 @@ func (r *reader) lead(ctx context.Context) error {
 				slog.WarnContext(ctx, "the queue and the database do not match, copying the tables again", "queue_is_new", isNew)
 				// The old position is over. A queue that stays empty, because it has no
 				// space, must not cost one more copy with every attempt.
-				more, pos = true, 0
+				more, pos = true, last.Source.LSN
+				// The database knows the position only when it is saved.
+				if _, err := l.save(ctx, pos); err != nil {
+					return err
+				}
 			}
 			pos, resume = max(pos, last.Source.LSN), false
 		}

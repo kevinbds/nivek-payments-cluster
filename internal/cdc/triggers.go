@@ -163,10 +163,6 @@ func (s *triggerLog) Prepare(ctx context.Context) (bool, error) {
 func (s *triggerLog) Restart(ctx context.Context, after int64) error {
 	ctx, cancel := context.WithTimeout(ctx, patience)
 	defer cancel()
-	// Before the sequence moves, because that is what Knows looks at.
-	if _, err := s.pool.Exec(ctx, `update cdc.tables set snapshot_key = null, snapshot_done = false`); err != nil {
-		return err
-	}
 	return pgx.BeginFunc(ctx, s.pool, func(tx pgx.Tx) error {
 		// The copy must see the changes that have a position from before, so their
 		// transactions end first and new ones wait. As in cdc.attach.
@@ -179,9 +175,18 @@ func (s *triggerLog) Restart(ctx context.Context, after int64) error {
 				return err
 			}
 		}
+		if _, err := tx.Exec(ctx, `update cdc.tables set snapshot_key = null, snapshot_done = false`); err != nil {
+			return err
+		}
 		// The clock is above every position, as when the log was created.
-		_, err := tx.Exec(ctx, `select setval('cdc.change_log_pos_seq', greatest(last_value, $1, (extract(epoch from clock_timestamp()) * 1000000)::bigint))
-			from cdc.change_log_pos_seq`, after)
+		if _, err := tx.Exec(ctx, `select setval('cdc.change_log_pos_seq', greatest(last_value, $1, (extract(epoch from clock_timestamp()) * 1000000)::bigint))
+			from cdc.change_log_pos_seq`, after); err != nil {
+			return err
+		}
+		// Up to that position the log goes away unread. The copy has everything in
+		// it but the deletes.
+		_, err := tx.Exec(ctx, `insert into cdc.change_log (schema_name, table_name, op, before, traceparent)
+			select schema_name, table_name, op, before, traceparent from cdc.change_log where op = 'd' and pos <= $1 order by pos`, after)
 		return err
 	})
 }
@@ -189,9 +194,10 @@ func (s *triggerLog) Restart(ctx context.Context, after int64) error {
 func (s *triggerLog) Knows(ctx context.Context, c event.Change) (yes bool, err error) {
 	ctx, cancel := context.WithTimeout(ctx, patience)
 	defer cancel()
-	// Its row may be gone already, but another one cannot have its position.
-	err = s.pool.QueryRow(ctx, `select last_value >= $1 and not exists (
-		select from cdc.change_log where pos = $1 and floor(extract(epoch from at) * 1000) <> $2::bigint) from cdc.change_log_pos_seq`, c.Source.LSN, c.TsMS).Scan(&yes)
+	// Either its row is still there, or a reader saved its position. The sequence
+	// proves nothing: after a crash Postgres skips up to 32 positions.
+	err = s.pool.QueryRow(ctx, `select exists (select from cdc.change_log where pos = $1 and floor(extract(epoch from at) * 1000) = $2::bigint)
+		or exists (select from cdc.offsets where pos >= $1)`, c.Source.LSN, c.TsMS).Scan(&yes)
 	return yes, err
 }
 
