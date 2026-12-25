@@ -39,6 +39,11 @@ jobs:
       - name: go vet, as the browser compiles it
         run: go vet -tests=false $(go list -e -f '{{if .GoFiles}}{{.ImportPath}}{{end}}' ./... | grep -v -e /testkit -e /laketest)
         env: { GOOS: js, GOARCH: wasm }
+      - run: go install honnef.co/go/tools/cmd/staticcheck@v0.8.2
+      - run: staticcheck ./...
+      - name: staticcheck, as the browser compiles it
+        run: staticcheck -tests=false ./cmd/... ./internal/platform ./internal/controlplane/... ./test/browser/...
+        env: { GOOS: js, GOARCH: wasm }
       - run: go test -race -timeout 20m ./...
 
   browser:

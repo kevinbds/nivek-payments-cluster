@@ -29,9 +29,7 @@ func main() {
 	case "semantics":
 		semantics()
 	case "write":
-		if err := write(); err != nil {
-			log.Fatal(err)
-		}
+		log.Fatal(write())
 	}
 }
 
@@ -141,6 +139,7 @@ func semantics() {
 // write appends numbered records to a log and, every few of them, replaces a
 // checkpoint with a temporary file, fsync and rename. A number is printed only
 // after the write returned, so nothing printed may be missing in the next run.
+// It ends with the pod, or with an error.
 func write() error {
 	next, err := recoverLog()
 	if err != nil {

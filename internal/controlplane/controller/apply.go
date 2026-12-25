@@ -210,6 +210,7 @@ func (c *Cluster) Scale(name string, replicas int) error {
 	}
 	return c.modifyDeployment(name, func(d *store.Deployment) error {
 		if d.Spec.Template.Claim() != "" && replicas != 1 {
+			//lint:ignore ST1005 Deployment is the name of the kind
 			return fmt.Errorf("Deployment %s has a persistentVolumeClaim, so replicas must be 1: %s", name, manifest.OneWriter)
 		}
 		setReplicas(d, replicas)
