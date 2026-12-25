@@ -124,11 +124,18 @@ const KNOWN_SNAPSHOTS = 32;
 /** A table that has the columns that the request declares and no rows. */
 const PLANS = 'plans';
 
-/** Functions that run SQL from a text, whose tables nobody would see, and functions that change the engine for the next query. */
+/**
+ * Functions that take SQL or the name of a table as a text. The pod does not see that table, so it could be at another
+ * snapshot, or its metadata not loaded, which ends the engine. And functions that change the engine for the next query.
+ */
 const REFUSED = new Set([
   'query',
   'query_table',
   'json_execute_serialized_sql',
+  'json_serialize_plan',
+  'histogram_values',
+  'pragma_show',
+  'pragma_table_info',
   'enable_logging',
   'disable_logging',
   'truncate_duckdb_logs',
@@ -351,11 +358,13 @@ export class Engine {
     const visit = (node: unknown): void => {
       if (typeof node !== 'object' || node === null) return;
       if (!Array.isArray(node)) {
-        const { type, schema_name: schema, table_name: table, function_name: fn } = node as Record<string, unknown>;
+        const { type, schema_name: schema, table_name: table, function_name: fn, function: called } = node as Record<string, unknown> & { function?: { function_name?: string } };
         if (type === 'BASE_TABLE' && typeof schema === 'string' && NAMESPACES.includes(schema.toLowerCase())) names.add(`${schema}.${String(table)}`.toLowerCase());
         // Called directly they would open files that are not loaded, in a place where the engine cannot fail.
         if (typeof fn === 'string' && /iceberg_/i.test(fn)) throw new BadStatement(`${fn} cannot be called: name the table, and use as_of or snapshots for its history`);
         if (typeof fn === 'string' && REFUSED.has(fn.toLowerCase())) throw new BadStatement(`${fn} cannot be called here`);
+        // There it is a macro around query_table, and not the aggregate.
+        if (type === 'TABLE_FUNCTION' && called?.function_name?.toLowerCase() === 'histogram') throw new BadStatement('histogram cannot be called in a FROM');
       }
       for (const child of Object.values(node)) visit(child);
     };

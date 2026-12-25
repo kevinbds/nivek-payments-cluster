@@ -53,8 +53,8 @@ Four things in DuckDB make this harder, and each has a workaround in `engine.ts`
   `current_date` do not. `'2026-01-31T10:00:00-03:00'::timestamp` ignores the offset without an error; use `::timestamptz`.
 - A query can only open objects of the bucket `LAKE_BUCKET`. Extensions come from the image. A request to anywhere else has no way out: the
   `XMLHttpRequest` that DuckDB uses is replaced.
-- Functions that run SQL from a text (`query`, `query_table`) cannot be called, because the pod has to see which tables a statement reads. The
-  same goes for the ones that change the engine for everybody, such as `enable_logging`.
+- Functions that take SQL or the name of a table as a text (`query`, `query_table`, `pragma_table_info`) cannot be called, because the pod has to
+  see which tables a statement reads; `describe` works. The same goes for the ones that change the engine for everybody, such as `enable_logging`.
 - An `ENUM` in a result has to be cast to `VARCHAR`, and in an Arrow answer an `INTERVAL` too.
 
 ## Run it on Linux

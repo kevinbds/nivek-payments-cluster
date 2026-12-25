@@ -306,6 +306,10 @@ describe('query', () => {
       `query('select * from ${TABLE}')`,
       `query_table('${TABLE}')`,
       "json_execute_serialized_sql(json_serialize_sql('select 1'))",
+      `histogram_values('${TABLE}', amount)`,
+      `histogram(${TABLE}, amount)`,
+      `pragma_table_info('${TABLE}')`,
+      `pragma_show('${TABLE}')`,
       "enable_logging('QueryLog')",
       'disable_logging()',
       'truncate_duckdb_logs()',
@@ -323,6 +327,11 @@ describe('query', () => {
         assert.match(a.error?.message ?? '', /cannot be called/, sql);
       }
     }
+    assert.match((await pod.query(`select json_serialize_plan('from ${TABLE}')`)).error?.message ?? '', /cannot be called/);
+    // The same names stand for other things in most statements.
+    assert.deepEqual(await pod.rows('select histogram(i) from range(2) t(i)'), [[{ 0: 1, 1: 1 }]]);
+    const names = "with query as (select 'query_table(1)' as checkpoint, {function_name: 'iceberg_scan'} as iceberg_scan) select query.*, 1 as query_table from query";
+    assert.deepEqual(await pod.rows(names), [['query_table(1)', { function_name: 'iceberg_scan' }, 1]]);
   });
 
   test('nothing outside of the lake can be read', async () => {
