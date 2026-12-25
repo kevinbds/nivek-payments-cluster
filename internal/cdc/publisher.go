@@ -79,7 +79,9 @@ func (p *publisher) resume(ctx context.Context) (last event.Change, err error) {
 // them, or a dead letter says that it cannot take them. After an error the
 // caller must resume, because more may have arrived.
 func (p *publisher) publish(ctx context.Context, records []Record) (done int, err error) {
-	acks := make([]jetstream.PubAckFuture, 0, len(records)) // nil for a dead letter
+	ctx, cancel := context.WithTimeoutCause(ctx, ackWait, errors.New("the queue did not confirm in time"))
+	defer cancel()
+	acks := make([]jetstream.PubAckFuture, 0, len(records)) // of the changes after done
 	spans := make([]trace.Span, 0, len(records))
 	defer func() {
 		for _, s := range spans {
@@ -87,18 +89,20 @@ func (p *publisher) publish(ctx context.Context, records []Record) (done int, er
 		}
 	}()
 	var failed error
-	next := p.last
 	for _, r := range records {
-		m, err := p.message(r)
+		b, err := json.Marshal(r.Change)
 		if err != nil {
 			return 0, err
 		}
+		subject := "cdc." + r.Source.Schema + "." + r.Source.Table
+		m := &nats.Msg{Subject: subject, Data: b, Header: nats.Header{}}
+		m.Header.Set(jetstream.MsgIDHeader, idPrefix+strconv.FormatInt(r.Source.LSN, 10))
 		span := trace.SpanFromContext(context.Background())
 		if r.Traceparent != "" {
 			// Continues the request that made the change, not this loop.
 			from := otel.GetTextMapPropagator().Extract(ctx, propagation.MapCarrier{"traceparent": r.Traceparent})
-			from, span = p.tracer.Start(from, "publish "+m.Subject, trace.WithSpanKind(trace.SpanKindProducer), trace.WithAttributes(
-				attribute.String("messaging.system", "nats"), attribute.String("messaging.destination.name", m.Subject), attribute.String("cdc.op", r.Op),
+			from, span = p.tracer.Start(from, "publish "+subject, trace.WithSpanKind(trace.SpanKindProducer), trace.WithAttributes(
+				attribute.String("messaging.system", "nats"), attribute.String("messaging.destination.name", subject), attribute.String("cdc.op", r.Op),
 				attribute.Int64("cdc.position", r.Source.LSN), attribute.Int64("cdc.transaction", txid(r)),
 				attribute.String("code.function.name", "cdc.(*publisher).publish"), attribute.String("code.file.path", "internal/cdc/publisher.go")))
 			// Not HeaderCarrier: names are case-sensitive in the queue.
@@ -109,63 +113,75 @@ func (p *publisher) publish(ctx context.Context, records []Record) (done int, er
 			}
 		}
 		spans = append(spans, span)
-		if !p.mq.Fits(m) {
-			tooLarge := fmt.Errorf("a change of %d bytes does not fit in a message", len(m.Data))
-			span.SetStatus(codes.Error, tooLarge.Error())
-			r.Before, r.After = nil, nil
+		if r.Op == "u" && !p.mq.Fits(m) {
+			// The lake needs the values before a change only for a delete.
+			r.Before = nil
 			if m.Data, err = json.Marshal(r.Change); err != nil {
 				return 0, err
 			}
-			if failed = p.mq.Discard(ctx, "cdc", m, tooLarge); failed != nil {
-				break
+		}
+		if !p.mq.Fits(m) {
+			// A full stream refuses the ones before it, and then all of them come
+			// again. The dead letter must not be written each time.
+			n, err := p.confirm(ctx, acks, spans[done:])
+			done, acks = done+n, acks[:0]
+			if err != nil {
+				return done, err
 			}
-			slog.ErrorContext(ctx, "change left out", "table", r.Source.Schema+"."+r.Source.Table, "position", r.Source.LSN, "err", tooLarge)
-			acks = append(acks, nil)
+			if err := p.leaveOut(ctx, r, m, span); err != nil {
+				return done, err
+			}
+			done++
 			continue
 		}
-		f, err := p.mq.JS.PublishMsgAsync(m, jetstream.WithExpectLastSequence(next))
+		f, err := p.mq.JS.PublishMsgAsync(m, jetstream.WithExpectLastSequence(p.last+uint64(len(acks))))
 		if err != nil {
 			failed = err
 			break
 		}
-		next++
 		acks = append(acks, f)
 	}
-	limit := time.NewTimer(ackWait)
-	defer limit.Stop()
-	for i, f := range acks {
-		if f != nil {
-			select {
-			case <-ctx.Done():
-				return done, ctx.Err()
-			case <-limit.C:
-				return done, errors.New("the queue did not confirm in time")
-			case err := <-f.Err():
-				spans[i].SetStatus(codes.Error, err.Error())
-				return done, err
-			case ack := <-f.Ok():
-				p.confirmed++
-				if !ack.Duplicate {
-					p.last = ack.Sequence
-				}
-			}
-		}
-		done = i + 1
+	n, err := p.confirm(ctx, acks, spans[done:])
+	if err == nil {
+		err = failed
 	}
-	return done, failed
+	return done + n, err
 }
 
-// message leaves out the values before an update when there is no room for
-// them. The lake needs them only for a delete.
-func (p *publisher) message(r Record) (*nats.Msg, error) {
-	m := &nats.Msg{Subject: "cdc." + r.Source.Schema + "." + r.Source.Table, Header: nats.Header{}}
-	m.Header.Set(jetstream.MsgIDHeader, idPrefix+strconv.FormatInt(r.Source.LSN, 10))
-	var err error
-	if m.Data, err = json.Marshal(r.Change); err == nil && r.Op == "u" && !p.mq.Fits(m) {
-		r.Before = nil
-		m.Data, err = json.Marshal(r.Change)
+// confirm waits for the stream and returns how many messages it has.
+func (p *publisher) confirm(ctx context.Context, acks []jetstream.PubAckFuture, spans []trace.Span) (n int, err error) {
+	for i, f := range acks {
+		select {
+		case <-ctx.Done():
+			return n, context.Cause(ctx)
+		case err := <-f.Err():
+			spans[i].SetStatus(codes.Error, err.Error())
+			return n, err
+		case ack := <-f.Ok():
+			n++
+			p.confirmed++
+			if !ack.Duplicate {
+				p.last = ack.Sequence
+			}
+		}
 	}
-	return m, err
+	return n, nil
+}
+
+// leaveOut writes a dead letter in place of a change that is too large for the
+// stream, without the values, which are what does not fit.
+func (p *publisher) leaveOut(ctx context.Context, r Record, m *nats.Msg, span trace.Span) (err error) {
+	tooLarge := fmt.Errorf("a change of %d bytes does not fit in a message", len(m.Data))
+	span.SetStatus(codes.Error, tooLarge.Error())
+	r.Before, r.After = nil, nil
+	if m.Data, err = json.Marshal(r.Change); err != nil {
+		return err
+	}
+	if err := p.mq.Discard(ctx, "cdc", m, tooLarge); err != nil {
+		return err
+	}
+	slog.ErrorContext(ctx, "change left out", "table", r.Source.Schema+"."+r.Source.Table, "position", r.Source.LSN, "err", tooLarge)
+	return nil
 }
 
 func txid(r Record) int64 { n, _ := strconv.ParseInt(r.Source.TxID, 10, 64); return n }

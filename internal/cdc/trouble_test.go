@@ -7,6 +7,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"sort"
 	"strings"
 	"sync/atomic"
 	"testing"
@@ -15,12 +16,15 @@ import (
 	"github.com/jackc/pgx/v5"
 	"github.com/jackc/pgx/v5/pgxpool"
 	"github.com/kevinbds/nivek-payments-cluster/db"
+	"github.com/kevinbds/nivek-payments-cluster/internal/cdc/event"
 	"github.com/kevinbds/nivek-payments-cluster/internal/migrate"
 	"github.com/kevinbds/nivek-payments-cluster/internal/natsx"
 	"github.com/kevinbds/nivek-payments-cluster/internal/pgxx"
 	"github.com/kevinbds/nivek-payments-cluster/internal/testkit"
 	"github.com/nats-io/nats.go"
 	"github.com/nats-io/nats.go/jetstream"
+	"go.opentelemetry.io/otel"
+	"go.opentelemetry.io/otel/propagation"
 )
 
 // A row too large for a message must not stop the others.
@@ -67,6 +71,49 @@ func TestLargeChanges(t *testing.T) {
 	}
 	if _, _, err := mq.Replay(t.Context(), 1); !errors.Is(err, natsx.ErrNotReplayable) {
 		t.Fatal(err)
+	}
+}
+
+// A replica reads the changes that a full stream refuses again and again, and
+// the one behind them that never fits. Only its last turn makes a dead letter.
+func TestLargeChangeBehindARefusal(t *testing.T) {
+	testkit.NATS(t)
+	mq := queue(t)
+	change := func(pos int64, op string, before, after int) Record {
+		r := Record{Change: event.Change{Op: op, Source: event.Origin{Schema: "public", Table: "wide", LSN: pos}}}
+		r.Before, _ = json.Marshal(strings.Repeat("b", before))
+		r.After, _ = json.Marshal(strings.Repeat("a", after))
+		return r
+	}
+	records := []Record{change(1, "c", 0, 1), change(2, "c", 0, 2<<20), change(3, "c", 0, 1)}
+	p := &publisher{mq: mq, tracer: otel.Tracer(""), last: 7} // so the stream refuses the first
+	if done, err := p.publish(t.Context(), records); done != 0 || err == nil {
+		t.Fatal(done, err)
+	}
+	dead := func() uint64 {
+		dlq, err := mq.JS.Stream(t.Context(), "DLQ")
+		if err != nil {
+			t.Fatal(err)
+		}
+		return dlq.CachedInfo().State.Msgs
+	}
+	if n := dead(); n != 0 {
+		t.Fatalf("%d dead letters for a change that comes again", n)
+	}
+	p.last = 0
+	if done, err := p.publish(t.Context(), records); done != 3 || err != nil || dead() != 1 || messages(t, mq) != 2 {
+		t.Fatal(done, err, dead(), messages(t, mq))
+	}
+	// An update that has room for everything but its trace.
+	otel.SetTextMapPropagator(propagation.TraceContext{})
+	room := sort.Search(1<<20, func(before int) bool {
+		b, _ := json.Marshal(change(4, "u", before, 1).Change)
+		return !mq.Fits(&nats.Msg{Subject: "cdc.public.wide", Data: b, Header: nats.Header{jetstream.MsgIDHeader: {"cdc:4"}}})
+	})
+	update := change(4, "u", room-1, 1)
+	update.Traceparent = "00-0af7651916cd43dd8448eb211c80319c-b7ad6b7169203331-01"
+	if done, err := p.publish(t.Context(), []Record{update}); done != 1 || err != nil || dead() != 1 || messages(t, mq) != 3 {
+		t.Fatal(done, err, dead(), messages(t, mq))
 	}
 }
 
@@ -186,7 +233,9 @@ func TestWrongTableEndsTheService(t *testing.T) {
 		t.Fatal(err)
 	}
 	t.Setenv("CDC_TABLES", " payments.payments, payments.typo,")
-	if err := run(t.Context(), nil); err == nil || err.Error() != "CDC_TABLES: payments.typo: no such table with a primary key" {
+	ctx, cancel := context.WithTimeout(t.Context(), 20*time.Second)
+	defer cancel()
+	if err := run(ctx, nil); err == nil || err.Error() != "CDC_TABLES: payments.typo: no such table with a primary key" {
 		t.Fatal(err)
 	}
 	var triggers int
@@ -203,6 +252,7 @@ func TestWaitingAtAHole(t *testing.T) {
 	pool := database(t)
 	exec(t, pool, `select cdc.attach('public', 't')`)
 	src, open := &triggerLog{pool: pool}, begin(t, pool)
+	defer func() { _ = open.Rollback(context.WithoutCancel(t.Context())) }() // or a failure would wait for it
 	exec(t, open, `insert into t values (1, 1)`)
 	exec(t, pool, `insert into t values (2, 2)`)
 	read := func(after int64, count int, waits bool) int64 {

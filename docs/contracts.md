@@ -210,7 +210,7 @@ type Change = { op: 'c' | 'u' | 'd' | 'r'; before: object | null; after: object 
                          fractional?: string[] /* float and numeric columns: JSON writes 1.0 as 1 */ }; ts_ms: number };
 ```
 
-A message has at most 1 MiB. An update that does not fit goes without `before`. Any other change that does not fit becomes a dead letter of
+A message has at most 1 MiB. An update that does not fit goes without `before`. A change that still does not fit becomes a dead letter of
 `cdc` with neither `before` nor `after`, and the changes behind it go on. It has no `X-Dead-Subject`: there is nothing to replay.
 
 Message ids: `<event id from outbox>`; for `payments.scored` it is `scored:<payment_id>`; for CDC it is `cdc:<pos>`. The broker drops a
