@@ -76,25 +76,30 @@ func (e expected) RoundTrip(r *http.Request) (*http.Response, error) {
 // /readyz is only a route of ours. The requests leave no trace: nothing has
 // failed when a pod starts before the store does.
 func (c *Client) Wait(ctx context.Context) error {
+	u, err := url.Parse(c.Endpoint)
+	if err != nil {
+		return fmt.Errorf("S3_ENDPOINT: %w", err)
+	}
+	if u.Scheme != "http" && u.Scheme != "https" || u.Host == "" {
+		return fmt.Errorf("S3_ENDPOINT is %q and must be a URL such as http://object-store:8080", c.Endpoint)
+	}
 	probe := platform.HTTPClient(5 * time.Second)
 	defer probe.CloseIdleConnections()
-	for {
+	return platform.WaitFor(ctx, "object store", func(error) bool { return false }, func() error {
 		req, err := http.NewRequestWithContext(ctx, http.MethodGet, c.Endpoint+"/readyz", nil)
 		if err != nil {
 			return err
 		}
-		if res, err := probe.Do(req); err == nil {
-			_ = res.Body.Close()
-			if res.StatusCode < http.StatusInternalServerError {
-				return nil
-			}
+		res, err := probe.Do(req)
+		if err != nil {
+			return err
 		}
-		select {
-		case <-ctx.Done():
-			return ctx.Err()
-		case <-time.After(200 * time.Millisecond):
+		_ = res.Body.Close()
+		if res.StatusCode >= http.StatusInternalServerError {
+			return fmt.Errorf("%s: status %d", req.URL, res.StatusCode)
 		}
-	}
+		return nil
+	})
 }
 
 // Error is an answer that is not a success.

@@ -101,11 +101,12 @@ func Run(ctx context.Context, _ []string) error {
 		// The port opens before this, so the probes see a pod that waits.
 		if err := catalog.S3.Wait(ctx); err != nil {
 			ended <- err
+			stop()
 			return
 		}
 		mq, err := natsx.Connect(ctx, "lake-writer")
 		if err != nil {
-			ended <- err
+			ended <- fmt.Errorf("queue: %w", err)
 			stop()
 			return
 		}
@@ -139,7 +140,7 @@ func Run(ctx context.Context, _ []string) error {
 	stop()
 	background.Wait()
 	if e := <-ended; e != nil && !errors.Is(e, context.Canceled) {
-		err = errors.Join(err, fmt.Errorf("queue: %w", e))
+		err = errors.Join(err, e)
 	}
 	return err
 }

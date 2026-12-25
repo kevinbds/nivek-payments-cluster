@@ -138,4 +138,9 @@ func TestWait(t *testing.T) {
 	if err := c.Wait(ctx); !errors.Is(err, context.DeadlineExceeded) {
 		t.Errorf("nobody is there: %v", err)
 	}
+	for _, endpoint := range []string{"object-store:8080", "http://object store:8080", "/object-store", "http://"} {
+		if err := (&Client{Endpoint: endpoint}).Wait(t.Context()); err == nil || !strings.Contains(err.Error(), "S3_ENDPOINT") {
+			t.Errorf("%s: %v", endpoint, err)
+		}
+	}
 }
