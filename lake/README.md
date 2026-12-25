@@ -39,6 +39,9 @@ the same table. `TestIncrementalEqualsFull` checks it with a random history agai
 What is new is every bronze file with a sequence number above the last one read, which is stored in the snapshot of the silver table, in the
 same commit as its rows. Compaction gives old rows a new number. They are read again and change nothing.
 
+`lake-writer` does that once a minute (`LAKE_MAINTENANCE_EVERY`): it merges the small files of a bronze table, 16 or more of the same day, and in
+every table drops the snapshots that are older than 10 minutes and not among the newest 100. Files that no snapshot needs go after that.
+
 Deleted rows stay in silver with `_deleted`, or an older change that arrives later would bring them back.
 
 ## A bad batch

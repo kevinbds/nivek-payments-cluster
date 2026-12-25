@@ -4,6 +4,7 @@ import (
 	"cmp"
 	"context"
 	"errors"
+	"fmt"
 	"slices"
 	"strings"
 	"time"
@@ -70,93 +71,179 @@ func (t *Table) CompactTable(ctx context.Context, opt Compaction) (int, error) {
 	return merged, nil
 }
 
+// mergeGroup is smaller than the row groups of other files, because the pod
+// does nothing else while it compresses one.
+const mergeGroup = 4 << 20
+
 // merge copies rows one row group at a time. Columns are matched by id, and
 // one that a file does not have is null.
-func (t *Table) merge(ctx context.Context, files []DataFile) (DataFile, error) {
-	w, err := t.NewFile(ctx, files[0].Partition, 0)
+func (t *Table) merge(ctx context.Context, files []DataFile) (out DataFile, err error) {
+	w, err := t.NewFile(ctx, files[0].Partition, mergeGroup)
 	if err != nil {
 		return DataFile{}, err
 	}
-	columns := t.Metadata().Schema().Columns()
-	for _, f := range files {
-		in, err := t.Open(ctx, f.Path)
+	defer func() {
 		if err != nil {
 			w.Abort()
+		}
+	}()
+	columns, rows := t.Metadata().Schema().Columns(), int64(0)
+	for _, f := range files {
+		rows += f.Rows
+		b, _, err := t.c.S3.Get(ctx, t.c.Bucket, t.key(f.Path)) // whole, because it is small
+		if err != nil {
 			return DataFile{}, err
+		}
+		in, err := parquet.Open(func(off, n int64) ([]byte, error) { return b[off : off+n], nil }, int64(len(b)))
+		if err != nil {
+			return DataFile{}, fmt.Errorf("%s: %w", f.Path, err)
 		}
 		for g := range in.Groups {
 			values, err := in.ReadGroup(g)
 			if err != nil {
-				w.Abort()
-				return DataFile{}, err
+				return DataFile{}, fmt.Errorf("%s: %w", f.Path, err)
 			}
-			rows := values[0].Rows()
+			n := values[0].Rows()
 			for i, c := range columns {
 				k := slices.IndexFunc(in.Columns, func(x parquet.Column) bool { return x.ID == c.ID })
-				if k >= 0 {
-					w.Values[i].Append(values[k], 0, rows)
+				if k < 0 {
+					for range n {
+						w.Values[i].Null()
+					}
 					continue
 				}
-				for range rows {
-					w.Values[i].Null()
+				if in.Columns[k].Type != c.Type {
+					return DataFile{}, fmt.Errorf("%s: column %s is %s, not %s", f.Path, c.Name, in.Columns[k].Type, c.Type)
 				}
+				w.Values[i].Append(values[k], 0, n)
 			}
-			if err := w.EndRows(rows); err != nil {
-				w.Abort()
+			if err := w.EndRows(n); err != nil {
 				return DataFile{}, err
 			}
 		}
+	}
+	// The commit removes the old files, so this is the last chance to notice.
+	if w.Rows() != rows {
+		return DataFile{}, fmt.Errorf("the files have %d rows, and the table says %d", w.Rows(), rows)
 	}
 	return w.Finish()
 }
 
-// Expire drops snapshots older than maxAge, always keeping the last ones, and
-// deletes the files that only they needed. Time travel reaches as far back as
-// the oldest snapshot kept.
+// MaxExpired is how many snapshots one call of Expire drops. A table that was
+// never cleaned may have thousands, and each one is a request or more.
+const MaxExpired = 500
+
+// Expire drops snapshots that were replaced at least maxAge ago, always
+// keeping the last ones, and retires the files that only they needed. Time
+// travel reaches as far back as the oldest snapshot kept.
 func (t *Table) Expire(ctx context.Context, maxAge time.Duration, keep int) (int, error) {
 	var gone []Snapshot
-	var before *Metadata
-	err := t.Commit(ctx, func(tx *Tx) error {
-		gone, before = nil, tx.base.meta
-		limit := time.Now().Add(-maxAge).UnixMilli()
-		// Snapshots are linear, so the ones to keep are a suffix.
+	var first Snapshot // the oldest one that stays
+	if err := t.Commit(ctx, func(tx *Tx) error {
+		all, limit := tx.Meta.Snapshots, time.Now().Add(-maxAge).UnixMilli()
+		// Snapshots are linear, so the ones to keep are a suffix. What counts is
+		// the age of the next one: until then this was the current version, and
+		// somebody may have started to read it.
 		cut := 0
-		for cut < len(tx.Meta.Snapshots)-max(keep, 1) && tx.Meta.Snapshots[cut].TimestampMS < limit {
+		for cut < min(len(all)-max(keep, 1), MaxExpired) && all[cut+1].TimestampMS <= limit {
 			cut++
 		}
-		if cut == 0 {
+		if gone = slices.Clone(all[:cut]); cut == 0 {
 			return ErrNothing
 		}
-		gone = slices.Clone(tx.Meta.Snapshots[:cut])
-		tx.Meta.Snapshots = tx.Meta.Snapshots[cut:]
+		first = all[cut]
+		tx.Meta.Snapshots = all[cut:]
 		tx.Meta.SnapshotLog = slices.DeleteFunc(tx.Meta.SnapshotLog, func(l snapshotLog) bool {
 			return slices.ContainsFunc(gone, func(s Snapshot) bool { return s.ID == l.SnapshotID })
 		})
 		return nil
-	})
-	if err != nil || len(gone) == 0 {
+	}); err != nil || len(gone) == 0 {
 		return 0, err
 	}
 	// Only now that the commit is public can files go. A crash from here on
 	// leaves orphans, which RemoveOrphans finds.
-	used, err := t.reachable(ctx, t.Metadata())
+	keys, err := t.unneeded(ctx, gone, first)
+	t.retire(keys)
+	return len(gone), err
+}
+
+// unneeded lists the files of expired snapshots that first, the oldest one
+// that stays, does not have. A file that left the table never comes back, so
+// no later snapshot has them either.
+func (t *Table) unneeded(ctx context.Context, gone []Snapshot, first Snapshot) ([]string, error) {
+	list, err := t.manifests(ctx, &first)
 	if err != nil {
-		return len(gone), err
+		return nil, err
+	}
+	seen := map[string]bool{}
+	for _, m := range list {
+		seen[m.path] = true
 	}
 	var keys []string
-	old := *before
-	old.Snapshots = gone
-	unused, err := t.reachable(ctx, &old)
-	if err != nil {
-		return len(gone), err
+	for _, s := range append(gone, first) {
+		if list, err = t.manifests(ctx, &s); err != nil {
+			return keys, err
+		}
+		for _, m := range list {
+			// The snapshot that removes a data file says so in a manifest of its own.
+			if m.snapshot == s.ID && m.files[deleted] > 0 {
+				if err := t.each(ctx, m, func(e entry) error {
+					if e.status == deleted {
+						keys = append(keys, t.key(e.file.Path))
+					}
+					return nil
+				}); err != nil {
+					return keys, err
+				}
+			}
+			if !seen[m.path] {
+				seen[m.path] = true
+				keys = append(keys, t.key(m.path))
+			}
+		}
+		if s.ID != first.ID {
+			keys = append(keys, t.key(s.ManifestList))
+		}
 	}
-	for k := range unused {
-		if !used[k] {
+	return keys, nil
+}
+
+// retire marks files that no version needs. They stay until Purge, because a
+// query may be reading them.
+func (t *Table) retire(keys []string) {
+	t.mu.Lock()
+	defer t.mu.Unlock()
+	if t.retired == nil {
+		t.retired = map[string]time.Time{}
+	}
+	for _, k := range keys {
+		if _, ok := t.retired[k]; !ok {
+			t.retired[k] = time.Now()
+		}
+	}
+}
+
+// Purge deletes the files that Expire and RemoveOrphans of this handle retired
+// at least grace ago, which must be longer than any query. A handle that is
+// lost before that leaves orphans.
+func (t *Table) Purge(ctx context.Context, grace time.Duration) (int, error) {
+	t.mu.Lock()
+	var keys []string
+	for k, at := range t.retired {
+		if time.Since(at) >= grace {
 			keys = append(keys, k)
 		}
 	}
-	t.remove(ctx, keys)
-	return len(gone), nil
+	t.mu.Unlock()
+	for n, k := range keys {
+		if err := t.c.S3.Delete(ctx, t.c.Bucket, k); err != nil {
+			return n, err
+		}
+		t.mu.Lock()
+		delete(t.retired, k)
+		t.mu.Unlock()
+	}
+	return len(keys), nil
 }
 
 // reachable is every file that the snapshots of a version need.
@@ -187,7 +274,7 @@ func (t *Table) reachable(ctx context.Context, m *Metadata) (map[string]bool, er
 	return keys, nil
 }
 
-// RemoveOrphans deletes files that no snapshot references. minAge protects
+// RemoveOrphans retires files that no snapshot references. minAge protects
 // the ones of writers that are still working.
 func (t *Table) RemoveOrphans(ctx context.Context, minAge time.Duration) (int, error) {
 	// List first: a file published after the listing is not in it.
@@ -214,6 +301,6 @@ func (t *Table) RemoveOrphans(ctx context.Context, minAge time.Duration) (int, e
 		used[t.key(l.File)] = true
 	}
 	orphans := slices.DeleteFunc(old, func(k string) bool { return used[k] || !strings.HasPrefix(k, t.prefix) })
-	t.remove(ctx, orphans)
+	t.retire(orphans)
 	return len(orphans), nil
 }

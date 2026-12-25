@@ -146,9 +146,10 @@ type Table struct {
 	prefix string
 	commit sync.Mutex // one commit at a time per process; other pods race
 
-	mu    sync.Mutex
-	state state
-	lists map[string][]manifest // manifest lists by path, only recent ones
+	mu      sync.Mutex
+	state   state
+	lists   map[string][]manifest // manifest lists by path, only recent ones
+	retired map[string]time.Time  // files that nobody needs, by key, and since when
 }
 
 // state is a version of the table and the ETag of the pointer that named it.

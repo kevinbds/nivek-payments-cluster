@@ -1,6 +1,6 @@
 // Package writer is the lake-writer service: it moves the changes of the
-// database from the queue into the bronze tables, and builds the silver and
-// gold tables from them.
+// database from the queue into the bronze tables, builds the silver and gold
+// tables from them, and keeps all of them small.
 //
 // Environment:
 //
@@ -9,6 +9,9 @@
 //	LAKE_BATCH_WAIT   how long a change waits for others, default 1s
 //	LAKE_BATCH_MAX_WAIT   the same while the stream stays busy, default 5s
 //	LAKE_MODELS_EVERY   how often silver and gold follow bronze, default 10s
+//	LAKE_MAINTENANCE_EVERY   how often small files are merged and old ones deleted, default 1m
+//	LAKE_SNAPSHOT_AGE   how long a version stays readable after the next one, default 10m
+//	LAKE_SNAPSHOTS    how many versions stay however old they are, default 100
 //	QUERY_URL         the pod that computes them, default http://query:8080
 //	S3_ENDPOINT, AWS_REGION, AWS_ACCESS_KEY_ID, AWS_SECRET_ACCESS_KEY
 //
@@ -22,6 +25,7 @@ import (
 	"fmt"
 	"net/http"
 	"strconv"
+	"sync"
 	"time"
 
 	"github.com/kevinbds/nivek-payments-cluster/internal/lake/bronze"
@@ -59,6 +63,18 @@ func Run(ctx context.Context, _ []string) error {
 	every, err := duration("LAKE_MODELS_EVERY", "10s")
 	if err != nil {
 		return err
+	}
+	tend, err := duration("LAKE_MAINTENANCE_EVERY", "1m")
+	if err != nil {
+		return err
+	}
+	maxAge, err := duration("LAKE_SNAPSHOT_AGE", "10m")
+	if err != nil {
+		return err
+	}
+	keep, err := strconv.Atoi(platform.Env("LAKE_SNAPSHOTS", "100"))
+	if err != nil || keep < 1 {
+		return errors.New("LAKE_SNAPSHOTS must be a positive integer")
 	}
 	list, err := models.Load(lake.Models)
 	if err != nil {
@@ -99,15 +115,19 @@ func Run(ctx context.Context, _ []string) error {
 		stream.Run(ctx)
 		ended <- nil
 	}()
-	building := make(chan struct{})
-	go func() {
-		defer close(building)
-		select {
-		case <-connected:
-			runner.Loop(ctx, every)
-		case <-ctx.Done():
-		}
-	}()
+	var background sync.WaitGroup
+	for _, loop := range []func(){
+		func() { runner.Loop(ctx, every) },
+		func() { newMaintenance(catalog, maxAge, keep).loop(ctx, tend) },
+	} {
+		background.Go(func() {
+			select {
+			case <-connected:
+				loop()
+			case <-ctx.Done():
+			}
+		})
+	}
 	err = service.ServeHTTP(ctx, platform.PortHTTP, mux, func(ctx context.Context) error {
 		select {
 		case <-connected:
@@ -117,7 +137,7 @@ func Run(ctx context.Context, _ []string) error {
 		}
 	})
 	stop()
-	<-building
+	background.Wait()
 	if e := <-ended; e != nil && !errors.Is(e, context.Canceled) {
 		err = errors.Join(err, fmt.Errorf("queue: %w", e))
 	}

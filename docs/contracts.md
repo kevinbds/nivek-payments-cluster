@@ -286,6 +286,8 @@ The browser has a single Postgres session. Transactions must be short, never wai
 - A message that is not a `Change` goes to `DLQ` and the batch goes on. Any other error stops the batch, which is read again.
 - The current metadata of a table is named by a pointer object, `metadata/version-hint.text`, created with `If-None-Match: *` and replaced only
   with `If-Match`. Whoever loses the race reads the table again. Readers use the same pointer.
+- `lake-writer` merges small files and drops old snapshots once a minute. `as_of` and `snapshots` reach back 10 minutes (`LAKE_SNAPSHOT_AGE`) or
+  100 versions (`LAKE_SNAPSHOTS`), whichever is more, and a file stays for 3 minutes after its last snapshot is gone.
 - `lake-writer` builds `silver` and `gold`: it decides what to run, sends the SQL of the models in `lake/models/` to `query`, tests the result and
   commits it. `query` only computes: it never moves a pointer.
 - Object store API, path style: `PUT` (with `If-None-Match: *` and `If-Match`), `GET` with `Range`, `HEAD`, `DELETE`, `ListObjectsV2`, multipart

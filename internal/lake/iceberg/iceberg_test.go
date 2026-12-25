@@ -113,6 +113,19 @@ func checkIDs(t *testing.T, got map[int64]int, n int64) {
 	}
 }
 
+// sweep deletes what no snapshot needs, and returns how many files that were.
+func sweep(t *testing.T, tb *Table) int {
+	t.Helper()
+	if _, err := tb.RemoveOrphans(t.Context(), 0); err != nil {
+		t.Fatal(err)
+	}
+	n, err := tb.Purge(t.Context(), 0)
+	if err != nil {
+		t.Fatal(err)
+	}
+	return n
+}
+
 // Four writers in separate "pods" commit to one table as fast as they can,
 // while another compacts it and expires history. Every row must be there
 // exactly once, and every reader must see the same thing.
@@ -160,6 +173,9 @@ func TestConcurrentWriters(t *testing.T) {
 			if _, err := tb.Expire(t.Context(), 0, 5); err != nil {
 				t.Error(err)
 			}
+			if _, err := tb.Purge(t.Context(), 0); err != nil {
+				t.Error(err)
+			}
 		}
 	})
 	wg.Wait()
@@ -183,9 +199,7 @@ func TestConcurrentWriters(t *testing.T) {
 
 	// What is left in the bucket is what the table needs, or losers' files
 	// that a sweep removes without touching anything else.
-	if _, err := tb.RemoveOrphans(t.Context(), 0); err != nil {
-		t.Fatal(err)
-	}
+	sweep(t, tb)
 	checkIDs(t, ids(t, tb), writers*each*rows)
 	var got struct {
 		Rows, Distinct, Files, Pruned int
@@ -512,6 +526,74 @@ func TestCommitStopsWithContext(t *testing.T) {
 	defer cancel()
 	if err := tb.Commit(ctx, func(tx *Tx) error { return tx.Append(nil, nil) }); !errors.Is(err, context.DeadlineExceeded) {
 		t.Fatal(err)
+	}
+}
+
+// Expiry finds every file that only the old snapshots needed, and no other.
+func TestExpire(t *testing.T) {
+	tb := create(t, catalog(laketest.Store(t, nil)))
+	check := func(rows int64) {
+		t.Helper()
+		for _, s := range tb.Metadata().Snapshots {
+			files, err := tb.Files(t.Context(), &s)
+			if err != nil {
+				t.Fatal(err)
+			}
+			for _, f := range files {
+				if _, err := tb.Open(t.Context(), f.Path); err != nil {
+					t.Errorf("snapshot %d: %v", s.Sequence, err)
+				}
+			}
+		}
+		checkIDs(t, ids(t, tb), rows)
+	}
+	n := int64(0)
+	for round := range 3 {
+		for range maxManifests { // so an append merges manifests, too
+			appendRows(t, tb, n*10, 10, day0+n%2)
+			n++
+		}
+		if merged, err := tb.CompactTable(t.Context(), Compaction{MinFiles: 2, SmallBytes: 1 << 20, MaxBytes: 1 << 20}); merged == 0 || err != nil {
+			t.Fatal(merged, err)
+		}
+		keep := 1 + 4*round
+		if dropped, err := tb.Expire(t.Context(), 0, keep); dropped == 0 || err != nil {
+			t.Fatal(dropped, err)
+		}
+		if got := len(tb.Metadata().Snapshots); got != keep {
+			t.Fatalf("%d snapshots, want %d", got, keep)
+		}
+		// Files that a query may still read stay for a while.
+		if deleted, err := tb.Purge(t.Context(), time.Hour); deleted != 0 || err != nil {
+			t.Fatalf("%d files were deleted at once (%v)", deleted, err)
+		}
+		if deleted, err := tb.Purge(t.Context(), 0); deleted == 0 || err != nil {
+			t.Fatal(deleted, err)
+		}
+		if left := sweep(t, tb); left != 0 {
+			t.Errorf("expiry forgot %d files", left)
+		}
+		check(n * 10)
+	}
+
+	// A snapshot is as old as the moment when the next one replaced it. A table
+	// that was idle for long has an old version that was current until now.
+	if err := tb.Commit(t.Context(), func(tx *Tx) error {
+		for i := range tx.Meta.Snapshots {
+			tx.Meta.Snapshots[i].TimestampMS -= time.Hour.Milliseconds()
+		}
+		return nil
+	}); err != nil {
+		t.Fatal(err)
+	}
+	idle := tb.Metadata().Current().ID
+	appendRows(t, tb, n*10, 10, day0)
+	appendRows(t, tb, n*10+10, 10, day0)
+	if dropped, err := tb.Expire(t.Context(), time.Minute, 1); dropped == 0 || err != nil {
+		t.Fatal(dropped, err)
+	}
+	if left := tb.Metadata().Snapshots; len(left) != 3 || left[0].ID != idle {
+		t.Errorf("%d snapshots are left, and the first is not the one that was current a moment ago", len(left))
 	}
 }
 

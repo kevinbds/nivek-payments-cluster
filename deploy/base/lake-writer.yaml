@@ -33,7 +33,8 @@ spec:
           envFrom:
             - configMapRef:
                 name: platform
-          # Not measured yet. It depends on the size of a batch.
+          # Merging the small files of a table with 2500 of them took 100 MiB.
+          # The rest is for the batches, of at most 8 MiB of messages each.
           resources:
             limits:
               memory: 192Mi
