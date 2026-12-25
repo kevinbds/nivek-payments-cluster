@@ -284,6 +284,32 @@ test('the rest of a transaction does not run after its client left', async () =>
   assert.deepEqual((await b.query('select count(*) from t where id in (250, 251)')).rows, [['0']]);
 });
 
+test('a client that leaves while its first statement fails does not touch the next transaction', async () => {
+  // Slower than the network, so that the end of the connection arrives in the middle.
+  const slow: Session = {
+    parameters: engine.parameters,
+    run: async (input) => {
+      const out = await engine.run(input);
+      for (let i = 0; i < 4; i++) await new Promise(setImmediate);
+      return out;
+    },
+  };
+  const p = closed(new Pooler(slow, data));
+  const [a, b] = [await Client.connect(p), await Client.connect(p)];
+  await a.query("begin; set local user.id = '7'");
+  a.send(pg.query('select 1'));
+  a.stream.close();
+  await b.query('begin');
+  for (const id of [260, 261]) {
+    assert.equal((await b.query(`insert into t values (${id}, 1)`)).status, 'T');
+    // Also after b did nothing for a moment, which is when something else could run.
+    for (let i = 0; i < 40; i++) await new Promise(setImmediate);
+  }
+  assert.deepEqual((await b.query('commit')).log, ['C COMMIT', 'Z I']);
+  await a.served;
+  assert.deepEqual((await b.query('select count(*) from t where id in (260, 261)')).rows, [['2']]);
+});
+
 test('every connection ends, also when statements were still on their way', async () => {
   const p = pooler();
   for (let i = 0; i < 40; i++) {
@@ -758,6 +784,10 @@ test('a plain BEGIN does not take the session, the first statement does', async 
     assert.deepEqual((await a.query('commit')).log, ['C ROLLBACK', 'Z I']);
   }
   assert.deepEqual((await a.query('select count(*) from t where id = 640')).rows, [['0']]);
+  // The same when the first statement is one that never reaches Postgres.
+  await a.query("begin; set local user.id = '7'");
+  assert.deepEqual((await a.query('listen x')).log.map((l) => l.slice(0, 13)), ['E ERROR 0A000', 'Z E']);
+  assert.deepEqual((await a.query('commit')).log, ['C ROLLBACK', 'Z I']);
 
   await a.query('begin isolation level serializable read only');
   assert.deepEqual((await a.query('show transaction_isolation')).rows, [['serializable']]);

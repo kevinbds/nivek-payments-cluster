@@ -401,6 +401,8 @@ export class Pooler {
   /** A client has one piece of work at a time, so the queue is fair. */
   #submit(client: Client, batch: pg.Message[]): Promise<Uint8Array> {
     if (this.#ended) return Promise.reject(new Refusal(this.#ended));
+    // Its transaction is about to be rolled back, and this would fall into the one of the next client.
+    if (client.gone) return Promise.resolve(NOTHING);
     return new Promise((resolve, reject) => {
       const run = (): Promise<Uint8Array> =>
         this.#run(client, batch).catch((err: unknown) => {
@@ -493,10 +495,12 @@ export class Pooler {
       client.begin = null;
       const error = errorIn(await this.#session.run(begin));
       if (error) {
-        // The client believes it is in a transaction, so there has to be one that fails.
-        client.begin = NEW_BEGIN;
-        this.#watch(client);
-        throw new Refusal(error);
+        // The client believes it is in a transaction, so there has to be one, which then fails.
+        await this.#session.run(NEW_BEGIN);
+        if (batch !== ABORT) {
+          this.#watch(client);
+          throw new Refusal(error);
+        }
       }
     }
     const { input, restore } = this.#plans.rewrite(batch, client.dialect);
