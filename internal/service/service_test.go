@@ -76,15 +76,62 @@ func TestSpanHasTheRoute(t *testing.T) {
 
 func TestPathsArriveUntouched(t *testing.T) {
 	var got string
-	url, _ := serve(t, http.HandlerFunc(func(_ http.ResponseWriter, r *http.Request) { got = r.URL.Path }))
+	url, stop := serve(t, http.HandlerFunc(func(_ http.ResponseWriter, r *http.Request) { got = r.URL.Path }))
 	if s := status(url + "/lake/a//b"); s != 200 || got != "/lake/a//b" {
 		t.Fatal(s, got)
+	}
+	if err := stop(); err != nil {
+		t.Fatal(err)
+	}
+}
+
+// Every open connection costs memory, also when nobody uses it.
+func TestIdleConnectionsAreClosed(t *testing.T) {
+	service.Limits(t, 100*time.Millisecond, time.Second)
+	url, stop := serve(t, nil)
+	c, err := net.Dial("tcp", url[len("http://"):])
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer c.Close()
+	_ = c.SetDeadline(time.Now().Add(10 * time.Second))
+	if _, err := io.WriteString(c, "GET /healthz HTTP/1.1\r\nHost: a\r\n\r\n"); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := io.Copy(io.Discard, c); err != nil {
+		t.Fatal("the connection is still open", err)
+	}
+	if err := stop(); err != nil {
+		t.Fatal(err)
+	}
+}
+
+// A stop waits for a request in progress, such as a payment that waits for a
+// session of the database.
+func TestStopFinishesRequests(t *testing.T) {
+	arrived := make(chan struct{})
+	url, stop := serve(t, http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		close(arrived)
+		select {
+		case <-time.After(2500 * time.Millisecond):
+		case <-r.Context().Done():
+		}
+	}))
+	got := make(chan int, 1)
+	go func() { got <- status(url + "/") }()
+	<-arrived
+	if err := stop(); err != nil {
+		t.Fatal(err)
+	}
+	if s := <-got; s != 200 {
+		t.Fatalf("the request was cut: %d", s)
 	}
 }
 
 // An open stream and an unused connection must not turn a stop into a failure.
 func TestStop(t *testing.T) {
 	t.Setenv("SHUTDOWN_DELAY", "300ms")
+	service.Limits(t, time.Minute, time.Second)
 	url, stop := serve(t, http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		if r.URL.Path == "/follow" {
 			_ = http.NewResponseController(w).Flush()

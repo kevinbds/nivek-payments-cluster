@@ -8,7 +8,9 @@ import (
 	"errors"
 	"io"
 	"net/http"
+	"os"
 	"strings"
+	"time"
 )
 
 // FieldError is what is wrong with one field.
@@ -50,9 +52,14 @@ func Unmarshal(body io.Reader, v any) error {
 	return json.UnmarshalRead(body, v, json.RejectUnknownMembers(true))
 }
 
+// bodyTime is how long a client may take to send the body of a request.
+var bodyTime = 10 * time.Second
+
 // Decode reads the body of a request into v. When it cannot, it answers and
 // returns false.
 func Decode(w http.ResponseWriter, r *http.Request, limit int64, v any) bool {
+	// net/http lifts the deadline when it reaches the end of the body.
+	_ = http.NewResponseController(w).SetReadDeadline(time.Now().Add(bodyTime))
 	err := Unmarshal(http.MaxBytesReader(w, r.Body, limit), v)
 	if err == nil {
 		return true
@@ -60,6 +67,8 @@ func Decode(w http.ResponseWriter, r *http.Request, limit int64, v any) bool {
 	var big *http.MaxBytesError
 	if errors.As(err, &big) {
 		Fail(w, r, http.StatusRequestEntityTooLarge, "too-large", "The body is larger than the limit of this route.")
+	} else if errors.Is(err, os.ErrDeadlineExceeded) {
+		Fail(w, r, http.StatusRequestTimeout, "slow-body", "The body did not arrive in time.")
 	} else {
 		Fail(w, r, http.StatusBadRequest, "malformed-json", "The body is not the JSON this route expects.", Explain(err))
 	}

@@ -39,9 +39,9 @@ A service that uses the database is not ready, and does not consume, until the s
 (`migrate.Wait`). At least, not equal: an old pod keeps working during a rollout.
 
 **Stopping.** The control plane takes the pod out of the endpoints, then asks it to stop: SIGTERM on Linux, `globalThis.onpodstop`
-in the browser, both through `platform.StopContext`. From then on `/readyz` fails, consumers take no new message, and handlers and
-requests in progress finish under their own deadline. Then telemetry is flushed and the process exits with 0. After the grace
-period the pod is killed. Nothing may depend on this: a pod can always die without notice.
+in the browser, both through `platform.StopContext`. From then on `/readyz` fails, consumers take no new message, handlers finish
+under their own deadline and requests in progress get ten seconds. Then telemetry is flushed and the process exits with 0. After the
+grace period the pod is killed. Nothing may depend on this: a pod can always die without notice.
 
 Configuration comes from environment variables: `POD_NAME`, `NATS_URL`, `DATABASE_URL`, `OTLP_ENDPOINT`, `OTEL_SDK_DISABLED`,
 `SERVICE_VERSION`, `SHUTDOWN_DELAY`, plus what each service documents at the top of its package.

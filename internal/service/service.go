@@ -42,6 +42,15 @@ func HTTPClient(timeout time.Duration) *http.Client {
 	return &http.Client{Timeout: timeout, Transport: otelhttp.NewTransport(platform.Transport())}
 }
 
+var (
+	// idle limits a connection without requests. Clients should give up first,
+	// after 30 s in platform.Transport and 90 s in other Go programs: whoever
+	// closes last never sends a request to a connection that is gone.
+	idle = 2 * time.Minute
+	// grace is for the requests in progress when the service stops.
+	grace = 10 * time.Second
+)
+
 // ServeHTTP serves h on the port until ctx ends, adding /healthz (alive) and
 // /readyz (ready returns nil). A nil h serves only the probes.
 //
@@ -86,7 +95,7 @@ func Serve(ctx context.Context, ln net.Listener, h http.Handler, ready func(cont
 			app.ServeHTTP(w, r)
 		}
 	})
-	srv := &http.Server{Handler: root, ReadHeaderTimeout: 5 * time.Second}
+	srv := &http.Server{Handler: root, ReadHeaderTimeout: 5 * time.Second, IdleTimeout: idle}
 	stopped := make(chan error, 1)
 	go func() { stopped <- srv.Serve(ln) }()
 	select {
@@ -95,7 +104,7 @@ func Serve(ctx context.Context, ln net.Listener, h http.Handler, ready func(cont
 	case <-ctx.Done():
 	}
 	time.Sleep(delay)
-	end, cancel := context.WithTimeout(context.Background(), 2*time.Second)
+	end, cancel := context.WithTimeout(context.Background(), grace)
 	defer cancel()
 	if err := srv.Shutdown(end); err != nil {
 		// Close cancels the requests that are left, which gives back what they
