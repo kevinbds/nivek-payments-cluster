@@ -83,13 +83,13 @@ class Model:
         space: dict[str, Any] = {"__name__": "model"}
         with explained(), deadline(TEST_SECONDS):
             exec(compile(source, "model.py", "exec"), space)
-        function, threshold, name = space.get("score"), space.get("THRESHOLD", 0.5), space.get("NAME", "custom")
-        if not callable(function):
-            raise ModelError("the source does not define score(payment, velocity)")
-        if type(threshold) not in (int, float) or not 0 < threshold <= 1:
-            raise ModelError("THRESHOLD must be a number above 0 and up to 1")
-        if not isinstance(name, str) or not 0 < len(name) <= 40 or not name.isprintable():
-            raise ModelError("NAME must be text with 1 to 40 characters")
+            function, threshold, name = space.get("score"), space.get("THRESHOLD", 0.5), space.get("NAME", "custom")
+            if not callable(function):
+                raise ModelError("the source does not define score(payment, velocity)")
+            if type(threshold) not in (int, float) or not 0 < threshold <= 1:
+                raise ModelError("THRESHOLD must be a number above 0 and up to 1")
+            if not isinstance(name, str) or not 0 < len(name) <= 40 or not name.isprintable():
+                raise ModelError("NAME must be text with 1 to 40 characters")
         self._function = function
         self.threshold = float(threshold)
         self.id = f"{name}@{sha256(source.encode()).hexdigest()[:8]}"
@@ -97,16 +97,18 @@ class Model:
     def score(self, payment: Payment, velocity: Velocity) -> Score:
         with explained(), deadline(CALL_SECONDS):
             result = self._function(payment, velocity)
-        try:
-            value, reasons = result
-        except (TypeError, ValueError):
-            raise ModelError(f"score must return a number and a list of reasons, not {result!r:.100}") from None
-        if type(value) not in (int, float) or not isfinite(value) or not 0 <= value <= 1:
-            raise ModelError(f"the score must be between 0 and 1, not {value!r:.100}")
-        if not isinstance(reasons, (list, tuple)) or len(reasons) > 10 or not all(isinstance(r, str) and 0 < len(r) <= 60 for r in reasons):
-            raise ModelError("the reasons must be a list of up to 10 short texts")
+            # Looking at the answer may run code of the model too: a generator starts only here.
+            try:
+                value, reasons = result
+            except (TypeError, ValueError):
+                raise ModelError(f"score must return a number and a list of reasons, not {result!r:.100}") from None
+            if type(value) not in (int, float) or not isfinite(value) or not 0 <= value <= 1:
+                raise ModelError(f"the score must be between 0 and 1, not {value!r:.100}")
+            if not isinstance(reasons, (list, tuple)) or len(reasons) > 10 or not all(isinstance(r, str) and 0 < len(r) <= 60 for r in reasons):
+                raise ModelError("the reasons must be a list of up to 10 short texts")
+            reasons = list(reasons)
         decision = "decline" if value >= self.threshold else "approve"
-        return Score(round(float(value), 4), decision, list(reasons), self.id)
+        return Score(round(float(value), 4), decision, reasons, self.id)
 
 
 def validate(source: str) -> tuple[Model, dict[str, Any]]:
@@ -167,12 +169,13 @@ def builtin() -> Model:
 
 
 class _TooSlow(BaseException):
-    pass
+    """The time is up. `except Exception` in the model does not catch it."""
 
 
 @contextmanager
 def deadline(seconds: float) -> Iterator[None]:
-    """Stops Python code that runs for too long.
+    """Stops Python code that runs for too long. It needs `explained` around it: the
+    time may run out when the block has ended, and then this function cannot catch it.
 
     Nothing stops a single slow instruction, such as 9**9**9, or a loop that
     catches BaseException. Those block the pod until its liveness probe fails.
@@ -182,28 +185,32 @@ def deadline(seconds: float) -> Iterator[None]:
 
     def trace(_frame: FrameType, _event: str, _arg: object) -> Any:
         if time.perf_counter() > end:
-            raise _TooSlow
+            raise _TooSlow(f"it did not finish in {seconds:g} s")
         return trace
 
     sys.settrace(trace)
     try:
         yield
-    except _TooSlow:
-        raise ModelError(f"it did not finish in {seconds:g} s") from None
     finally:
         sys.settrace(before)
 
 
 @contextmanager
 def explained() -> Iterator[None]:
-    """Turns any error of the source into a ModelError that names the line."""
+    """Turns any error of the source into a ModelError that names the line.
+
+    Also the ones that end a task or a process elsewhere, such as CancelledError.
+    The block does not wait for anything, so they can only come from the source.
+    """
     try:
         yield
     except ModelError:
         raise
+    except _TooSlow as err:
+        raise ModelError(str(err)) from None
     except SyntaxError as err:
         raise ModelError(f"line {err.lineno}: {err.msg}") from None
-    except (Exception, SystemExit) as err:
+    except BaseException as err:
         line, at = None, err.__traceback__
         while at:
             if at.tb_frame.f_code.co_filename == "model.py":

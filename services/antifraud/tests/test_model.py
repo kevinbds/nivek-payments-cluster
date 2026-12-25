@@ -3,13 +3,14 @@
 import asyncio
 import json
 import logging
+import time
 import unittest
 from dataclasses import replace
 from typing import Any
 
 from antifraud.model import signals
 from antifraud.payment import InvalidPayment, Payment
-from antifraud.registry import MAX_EARLIER, ModelError, NothingToRollBack, Registry, builtin, test_set, validate
+from antifraud.registry import MAX_EARLIER, ModelError, NothingToRollBack, Registry, builtin, deadline, explained, test_set, validate
 from antifraud.velocity import CUSTOMER_EVENTS, Velocity, VelocityStore, event, features, key_part
 from tests.support import MemoryBucket, payment
 
@@ -108,6 +109,8 @@ class ModelTest(unittest.TestCase):
 HEAD = "from antifraud.model import score as base\n"
 GOOD = HEAD + "NAME = 'mine'\ndef score(p, v): return base(p, v)\n"
 FRAGILE = HEAD + "NAME = 'fragile'\ndef score(p, v):\n    if p.merchant_id == 'boom': raise KeyError('x')\n    return base(p, v)\n"
+# The body of a generator runs while its answer is read, and a CancelledError is no Exception.
+SLY = FRAGILE.replace("return", "yield from").replace("KeyError('x')", "__import__('asyncio').CancelledError")
 
 
 class RegistryTest(unittest.IsolatedAsyncioTestCase):
@@ -123,8 +126,12 @@ class RegistryTest(unittest.IsolatedAsyncioTestCase):
             "x = 1": "does not define score",
             "import os\n\nos.nothing": "line 3: AttributeError",
             "raise SystemExit": "SystemExit",
+            "raise KeyboardInterrupt": "line 1: KeyboardInterrupt",
+            "import asyncio\ndef score(p, v): raise asyncio.CancelledError": "line 2: CancelledError",
             "while True: pass": "did not finish",
             "def score(p, v):\n  while True: pass": "did not finish",
+            "def score(p, v):\n  while True: pass\n  yield": "did not finish",
+            "def score(p, v):\n  yield p.nothing": "line 2: AttributeError",
             "def score(p, v): return 1": "must return a number and a list",
             "def score(p, v): return float('nan'), []": "between 0 and 1",
             "def score(p, v): return True, []": "between 0 and 1",
@@ -163,14 +170,19 @@ class RegistryTest(unittest.IsolatedAsyncioTestCase):
     async def test_a_model_that_fails_with_a_real_payment_is_replaced(self) -> None:
         other = Registry(self.bucket)
         await self.registry.activate(GOOD)
-        await self.registry.activate(FRAGILE)
-        await other.refresh()
-        bad, calm = parsed(merchant_id="boom"), parsed()
-        self.assertTrue((await self.registry.score(calm, Velocity())).model.startswith("fragile@"))
-        # Both replicas hit it at the same time, several payments each. It is one rollback, not many.
-        scores = await asyncio.gather(*(r.score(bad, Velocity()) for r in (self.registry, other) * 4))
-        self.assertEqual({s.model.split("@")[0] for s in scores}, {"mine"})
-        self.assertEqual(self.registry.rollbacks + other.rollbacks, 1)
+        for rollbacks, source in enumerate((FRAGILE, SLY), 1):
+            await self.registry.activate(source)
+            await other.refresh()
+            bad, calm = parsed(merchant_id="boom"), parsed()
+            self.assertTrue((await self.registry.score(calm, Velocity())).model.startswith("fragile@"))
+            # Both replicas hit it at the same time, several payments each. It is one rollback, not many.
+            scores = await asyncio.gather(*(r.score(bad, Velocity()) for r in (self.registry, other) * 4))
+            self.assertEqual({s.model.split("@")[0] for s in scores}, {"mine"})
+            self.assertEqual(self.registry.rollbacks + other.rollbacks, rollbacks)
+
+    def test_the_time_runs_out_after_the_last_line(self) -> None:
+        with self.assertRaisesRegex(ModelError, "did not finish in 0.01 s"), explained(), deadline(0.01):
+            time.sleep(0.02)
 
     async def test_the_way_back_has_a_limit_and_ends_at_the_image(self) -> None:
         for i in range(MAX_EARLIER + 3):
