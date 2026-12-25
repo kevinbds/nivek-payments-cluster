@@ -127,6 +127,9 @@ func readHybrid(src []byte, n, width int) ([]uint64, error) {
 			for k := range size {
 				v |= uint64(src[k]) << (8 * k)
 			}
+			if v>>width > 0 {
+				return nil, errData // levels are added up to find how many values follow
+			}
 			src = src[size:]
 			for range min(count, n-len(out)) {
 				out = append(out, v)

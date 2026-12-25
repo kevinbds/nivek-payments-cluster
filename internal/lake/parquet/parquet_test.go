@@ -288,6 +288,14 @@ func TestClaims(t *testing.T) {
 	if _, err := read(1000, 999); err == nil {
 		t.Error("a page has more rows than its column")
 	}
+	// A level says that a row has a value, so 255 of them in one row is a lie.
+	body := page(1000)
+	body[len(body)-1] = 0xff
+	body = binary.AppendUvarint(append(body, 0), 255_000<<1) // indexes without bits
+	dict := &Values{Type: Long, Ints: []int64{7}, Defined: []bool{true}}
+	if v := NewValues(Long); readPage(v, dict, message{1: int64(1000), 2: int64(encDict)}, body, 1000) == nil {
+		t.Errorf("%d rows have %d values", v.Rows(), len(v.Ints))
+	}
 
 	b, _, _ := write(t, 60, 0)
 	for name, change := range map[string]func(group, column message){
