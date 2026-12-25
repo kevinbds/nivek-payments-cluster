@@ -63,8 +63,10 @@ func (c *Client) bury(ctx context.Context, consumer string, msg *nats.Msg, attem
 	msg.Header.Set(HeaderDeadReason, short(cause.Error()))
 	msg.Header.Set(HeaderDeadAttempts, strconv.FormatUint(attempts, 10))
 	ack, err := c.JS.PublishMsg(ctx, msg)
-	// Whoever starts again after a crash may bury the same message again.
-	if err == nil && !ack.Duplicate {
+	// Whoever starts again after a crash may bury the same message again. When
+	// the answer got lost, the next try finds a duplicate, so this one counts: the
+	// alert may see a message twice, but must not miss one.
+	if err == nil && !ack.Duplicate || errors.Is(err, context.DeadlineExceeded) {
 		c.handled.Add(ctx, 1, labels(consumer, subject, "dead"))
 	}
 	return err

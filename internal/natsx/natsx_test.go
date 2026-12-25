@@ -452,13 +452,13 @@ func TestEachDeathCountsOnce(t *testing.T) {
 	if err := c.Publish(ctx, "cdc.payments.payments", "cdc:7", []byte("not json")); err != nil {
 		t.Fatal(err)
 	}
+	var m jetstream.Msg
 	for range 2 {
 		cons, err := c.JS.OrderedConsumer(ctx, "CDC", jetstream.OrderedConsumerConfig{})
 		if err != nil {
 			t.Fatal(err)
 		}
-		m, err := cons.Next()
-		if err != nil {
+		if m, err = cons.Next(); err != nil {
 			t.Fatal(err)
 		}
 		if err := c.Bury(ctx, "lake-bronze", m, errors.New("bad payload")); err != nil {
@@ -468,6 +468,29 @@ func TestEachDeathCountsOnce(t *testing.T) {
 	if n := deaths(t, metrics, "lake-bronze"); n != 1 {
 		t.Fatalf("one death counted %d times", n)
 	}
+	// Also when the first answer of the broker gets lost.
+	js := c.JS
+	c.JS = deaf{js}
+	if err := c.Bury(ctx, "unsure", m, errors.New("bad payload")); err == nil {
+		t.Fatal("buried without an answer")
+	}
+	c.JS = js
+	if err := c.Bury(ctx, "unsure", m, errors.New("bad payload")); err != nil {
+		t.Fatal(err)
+	}
+	if n := deaths(t, metrics, "unsure"); n != 1 {
+		t.Fatalf("one death counted %d times", n)
+	}
+}
+
+// deaf loses what the broker answers.
+type deaf struct{ jetstream.JetStream }
+
+func (d deaf) PublishMsg(ctx context.Context, m *nats.Msg, opts ...jetstream.PublishOpt) (*jetstream.PubAck, error) {
+	if _, err := d.JetStream.PublishMsg(ctx, m, opts...); err != nil {
+		return nil, err
+	}
+	return nil, context.DeadlineExceeded
 }
 
 // While the dead letter cannot be written, the log is the only place with the
