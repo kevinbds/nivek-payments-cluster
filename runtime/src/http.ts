@@ -383,8 +383,9 @@ class Reader {
   body(how: Framing, onfinish: () => void, onstart: () => Promise<void>): ReadableStream<Uint8Array> {
     const next = how === 'chunked' ? this.#chunks() : how === 'until-close' ? () => this.#any() : this.#counted(how);
     this.#next = how === 0 ? null : next;
-    const finish = (): void => {
-      this.#next = null;
+    const settle = (then: (() => Promise<never>) | null): void => {
+      // A handler may read its body after the answer, when the connection is already at another one.
+      if (this.#next === next) this.#next = then;
       onfinish();
     };
     const source: UnderlyingDefaultSource<Uint8Array> = {
@@ -395,13 +396,12 @@ class Reader {
           chunk = await next();
         } catch (err) {
           // Nobody can tell where the next message starts, and what is missing may never come.
-          this.#next = () => Promise.reject(err);
           // Cancelling a stream that failed does nothing, so the reader has no way to close.
-          onfinish();
+          settle(() => Promise.reject(err));
           throw err;
         }
         if (chunk) return out.enqueue(chunk);
-        finish();
+        settle(null);
         out.close();
       },
       cancel: () => onfinish(),

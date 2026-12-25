@@ -6,7 +6,7 @@ import { getEventListeners } from 'node:events';
 import { test } from 'node:test';
 import { setFlagsFromString } from 'node:v8';
 import { runInNewContext } from 'node:vm';
-import { request, serve } from '../src/http.ts';
+import { request, serve, type ServerRequest } from '../src/http.ts';
 import { Network } from '../src/net.ts';
 import type { NetToKernel } from '../src/protocol.ts';
 import { ConnReset, Stream, WINDOW } from '../src/stream.ts';
@@ -270,6 +270,21 @@ test('an answer made of the request carries all of it', async () => {
       assert.equal((await res.arrayBuffer()).byteLength, size, `${size} bytes to ${path}`);
     }
   }
+});
+
+test('a body read after its answer does not touch the next request', async () => {
+  const { client, server } = pair();
+  let first: ServerRequest | undefined;
+  const seen: string[] = [];
+  serve(server, 8080, async (req) => {
+    seen.push(req.url.pathname);
+    if (first) await first.text();
+    first ??= req;
+    return new Response('ok');
+  });
+  const post = (path: string, body: string) => `POST ${path} HTTP/1.1\r\nHost: x\r\nContent-Length: ${body.length}\r\n\r\n${body}`;
+  await raw(client, post('/a', 'hello') + post('/b', 'GET /inside HTTP/1.1\r\nHost: x\r\n\r\n'));
+  assert.deepEqual(seen, ['/a', '/b'], 'a body is never taken for a request');
 });
 
 test('a malformed body does not take the answer away', async () => {
