@@ -9,7 +9,9 @@ import (
 	"math"
 	"mime"
 	"net/http"
+	"os"
 	"strconv"
+	"sync"
 	"time"
 
 	"github.com/jackc/pgx/v5"
@@ -19,8 +21,7 @@ import (
 )
 
 const (
-	importBatch     = 500 // rows per transaction
-	importLease     = 30 * time.Second
+	importBatch     = 500    // rows per transaction
 	importMaxErrors = 10_000 // rows whose error is stored; after that they are only counted
 )
 
@@ -56,6 +57,10 @@ type rowError struct {
 // The Idempotency-Key names the import, and each row gets a key from it and
 // from its line, unless the file has its own. After any failure, sending the
 // same file with the same key continues where it stopped.
+//
+// The import belongs to one request at a time, by a lease that the request
+// renews while it lives. A client that sends nothing for a while loses it, or
+// a connection that nobody closed would keep the import forever.
 func (s *Server) importPayments(w http.ResponseWriter, r *http.Request) {
 	ctx := r.Context()
 	id := r.Header.Get("Idempotency-Key")
@@ -63,7 +68,7 @@ func (s *Server) importPayments(w http.ResponseWriter, r *http.Request) {
 		fail(w, r, http.StatusBadRequest, "idempotency-key", "Send an Idempotency-Key header with 1 to 64 letters, digits, dots, dashes or underscores. It names the import.")
 		return
 	}
-	in := newLines(r.Body)
+	in := newLines(&upload{r.Body, http.NewResponseController(w), s.silence})
 	format, parse := "jsonl", parser(parseJSON)
 	switch kind, _, _ := mime.ParseMediaType(r.Header.Get("Content-Type")); kind {
 	case "application/x-ndjson", "application/jsonl", "application/x-jsonlines":
@@ -92,7 +97,12 @@ func (s *Server) importPayments(w http.ResponseWriter, r *http.Request) {
 		fail(w, r, http.StatusConflict, "import-running", "This import is being read right now.")
 		return
 	}
+	reading, stop := context.WithCancel(ctx)
+	var renewing sync.WaitGroup
+	renewing.Go(func() { run.renew(reading) })
 	err = run.read(ctx)
+	stop()
+	renewing.Wait()
 	run.Status = "done"
 	if err != nil {
 		run.Status, run.Detail = "interrupted", "Send the same file with the same Idempotency-Key to continue."
@@ -104,11 +114,39 @@ func (s *Server) importPayments(w http.ResponseWriter, r *http.Request) {
 	if saveErr := run.save(end); err == nil {
 		err = saveErr
 	}
-	if err != nil {
+	switch {
+	case err == nil:
+		s.answerImport(w, r, id)
+	case errors.Is(err, errSilent):
+		fail(w, r, http.StatusRequestTimeout, "upload-stalled", "The file stopped arriving. "+run.Detail)
+	case errors.Is(err, errTaken):
+		fail(w, r, http.StatusConflict, "import-running", "This import is being read right now.")
+	default:
 		broken(w, r, err)
-		return
 	}
-	s.answerImport(w, r, id)
+}
+
+// upload is the body of an import. A read that waits for too long ends it.
+type upload struct {
+	io.Reader
+	conn    *http.ResponseController
+	silence time.Duration
+}
+
+var errSilent = errors.New("the client sent nothing for too long")
+
+func (u *upload) Read(b []byte) (int, error) {
+	_ = u.conn.SetReadDeadline(time.Now().Add(u.silence))
+	n, err := u.Reader.Read(b)
+	switch {
+	case err == io.EOF:
+		// net/http reads on, to notice when the client leaves. A deadline that
+		// ends there would look like that.
+		_ = u.conn.SetReadDeadline(time.Time{})
+	case errors.Is(err, os.ErrDeadlineExceeded):
+		err = errSilent
+	}
+	return n, err
 }
 
 type importRun struct {
@@ -123,17 +161,38 @@ type importRun struct {
 }
 
 // begin takes the import, unless another request is reading it. Counters
-// start again, because rows stored before are counted as duplicates.
+// start again, because rows stored before are counted as duplicates. The time
+// it started tells this request from any other that takes the import later.
 func (run *importRun) begin(ctx context.Context) (bool, error) {
-	tag, err := run.pool.Exec(ctx, `insert into payments.imports (id, format, status, locked_until) values ($1, $2, 'running', now() + $3 * interval '1 second')
+	err := run.pool.QueryRow(ctx, `insert into payments.imports (id, format, status, locked_until) values ($1, $2, 'running', now() + $3 * interval '1 millisecond')
 		on conflict (id) do update set format = excluded.format, status = 'running', locked_until = excluded.locked_until, detail = null,
 			bytes = 0, rows = 0, accepted = 0, duplicates = 0, rejected = 0, started_at = now(), updated_at = now()
-		where imports.status <> 'running' or imports.locked_until < now()`, run.ID, run.Format, int(importLease.Seconds()))
-	if err != nil || tag.RowsAffected() == 0 {
+		where imports.status <> 'running' or imports.locked_until < now()
+		returning started_at`, run.ID, run.Format, run.lease.Milliseconds()).Scan(&run.StartedAt)
+	if errors.Is(err, pgx.ErrNoRows) {
+		return false, nil
+	}
+	if err != nil {
 		return false, err
 	}
 	_, err = run.pool.Exec(ctx, "delete from payments.import_errors where import_id = $1", run.ID)
 	return true, err
+}
+
+// renew keeps the import while its rows arrive slowly. When it fails, or the
+// import has a new owner, the next save finds out.
+func (run *importRun) renew(ctx context.Context) {
+	tick := time.NewTicker(run.lease / 3)
+	defer tick.Stop()
+	for {
+		select {
+		case <-ctx.Done():
+			return
+		case <-tick.C:
+			_, _ = run.pool.Exec(ctx, "update payments.imports set locked_until = now() + $3 * interval '1 millisecond' where id = $1 and started_at = $2",
+				run.ID, run.StartedAt, run.lease.Milliseconds())
+		}
+	}
 }
 
 func (run *importRun) read(ctx context.Context) error {
@@ -264,10 +323,16 @@ func (run *importRun) waitForOutbox(ctx context.Context) error {
 	}
 }
 
+var errTaken = errors.New("another request reads this import now")
+
+// save writes the progress, as long as the import still belongs to this run.
 func (run *importRun) save(ctx context.Context) error {
-	_, err := run.pool.Exec(ctx, `update payments.imports set status = $2, bytes = $3, rows = $4, accepted = $5, duplicates = $6, rejected = $7,
-		detail = nullif($8, ''), updated_at = now(), locked_until = now() + $9 * interval '1 second' where id = $1`,
-		run.ID, run.Status, run.Bytes, run.Rows, run.Accepted, run.Duplicates, run.Rejected, run.Detail, int(importLease.Seconds()))
+	tag, err := run.pool.Exec(ctx, `update payments.imports set status = $2, bytes = $3, rows = $4, accepted = $5, duplicates = $6, rejected = $7,
+		detail = nullif($8, ''), updated_at = now(), locked_until = now() + $9 * interval '1 millisecond' where id = $1 and started_at = $10`,
+		run.ID, run.Status, run.Bytes, run.Rows, run.Accepted, run.Duplicates, run.Rejected, run.Detail, run.lease.Milliseconds(), run.StartedAt)
+	if err == nil && tag.RowsAffected() == 0 {
+		err = errTaken
+	}
 	return err
 }
 

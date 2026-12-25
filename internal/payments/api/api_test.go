@@ -578,6 +578,91 @@ func TestImportIsBounded(t *testing.T) {
 	f.follow("endless", func(p progress) bool { return p.Status == "interrupted" })
 }
 
+const oneRow = "merchant_id,customer_id,amount,currency,method,country,device_id\nshop,ana,100,BRL,pix,BR,d1\n"
+
+// slowly starts an import whose file does not end until the test closes it.
+func (f *fixture) slowly(id string) (file *io.PipeWriter, answer <-chan result) {
+	f.Helper()
+	body, file := io.Pipe()
+	f.Cleanup(func() { _ = file.Close() })
+	done := make(chan result, 1)
+	go func() { done <- f.call("POST", "/v1/payments:import", id, "text/csv", body) }()
+	if _, err := io.WriteString(file, oneRow); err != nil {
+		f.Fatal(err)
+	}
+	f.follow(id, func(p progress) bool { return p.Status == "running" })
+	return file, done
+}
+
+// An import belongs to one request while its file arrives, however slowly.
+func TestSlowImportKeepsItsLease(t *testing.T) {
+	f := start(t)
+	f.api.lease = 3 * time.Second
+	file, answer := f.slowly("slow")
+	const lease = "select (extract(epoch from locked_until) * 1000000)::bigint from payments.imports where id = 'slow'"
+	first := f.count(lease)
+	for end := time.Now().Add(10 * time.Second); f.count(lease) == first; time.Sleep(20 * time.Millisecond) {
+		if time.Now().After(end) {
+			t.Fatal("nobody renews the lease")
+		}
+	}
+	if r := f.call("POST", "/v1/payments:import", "slow", "text/csv", strings.NewReader(oneRow)); r.status != http.StatusConflict {
+		t.Fatalf("%d %s", r.status, r.body)
+	}
+	_ = file.Close()
+	if r := <-answer; r.status != http.StatusOK {
+		t.Fatalf("%d %s", r.status, r.body)
+	}
+
+	// A request that lost its import does not touch the progress of the new owner.
+	file, answer = f.slowly("lost")
+	if _, err := f.pool.Exec(t.Context(), "update payments.imports set started_at = now(), rows = 7 where id = 'lost'"); err != nil {
+		t.Fatal(err)
+	}
+	_ = file.Close()
+	if r := <-answer; r.status != http.StatusConflict {
+		t.Fatalf("%d %s", r.status, r.body)
+	}
+	var p progress
+	if f.get("/v1/imports/lost").decode(t, &p); p.Status != "running" || p.Rows != 7 {
+		t.Fatalf("%+v", p)
+	}
+}
+
+// A client that stalls gives the import back. Only its silence counts, not the
+// time that the rows take after the file arrived.
+func TestStalledImport(t *testing.T) {
+	t.Setenv("IMPORT_MAX_PENDING", "1")
+	f := start(t)
+	f.api.silence = 200 * time.Millisecond
+	_, answer := f.slowly("stalled")
+	select {
+	case r := <-answer:
+		if r.status != http.StatusRequestTimeout {
+			t.Fatalf("%d %s", r.status, r.body)
+		}
+	case <-time.After(10 * time.Second):
+		t.Fatal("the import waits forever")
+	}
+	f.follow("stalled", func(p progress) bool { return p.Status == "interrupted" })
+
+	f.pay("k", body("ana", 100)) // its event makes the import wait
+	done := make(chan result, 1)
+	go func() {
+		// Without a line break at the end the import reads once more after it.
+		done <- f.call("POST", "/v1/payments:import", "stalled", "text/csv", strings.NewReader(strings.TrimSpace(oneRow)))
+	}()
+	f.follow("stalled", func(p progress) bool { return p.Status == "running" })
+	time.Sleep(2 * f.api.silence)
+	if _, err := f.pool.Exec(t.Context(), "update payments.outbox set published_at = now()"); err != nil {
+		t.Fatal(err)
+	}
+	var p progress
+	if (<-done).decode(t, &p); p.Status != "done" || p.Accepted != 1 {
+		t.Fatalf("%+v", p)
+	}
+}
+
 type counted struct {
 	r  io.Reader
 	mu sync.Mutex

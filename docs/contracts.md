@@ -134,7 +134,8 @@ of the old one. `nats`, `postgres` and `object-store` refer to each other's data
 | `GET /v1/dead-letters`, `POST /v1/dead-letters/{seq}/replay` | 404 when it is gone, 422 when it cannot be replayed |
 
 An idempotency key lives as long as its payment. A row of an import without its own `idempotency_key` takes `<import>:<line>`, so do not use that
-form for other payments.
+form for other payments. One request reads an import at a time: another one with the same key gets 409, and an upload that sends nothing for a
+minute ends with 408 and can be continued.
 
 `loadgen:8080` has `GET` and `PUT /v1/load`. The switches that turn a protection off (`LEDGER_STRATEGY`, `LAB_DISABLE_IDEMPOTENCY`,
 `LAB_DISABLE_DEDUP`, `LAB_DISABLE_OUTBOX`, `LAB_SHUFFLE_LOCKS`) are explained in [concurrency.md](concurrency.md).

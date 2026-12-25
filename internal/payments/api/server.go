@@ -46,6 +46,8 @@ type Server struct {
 	idempotent bool
 	maxPending int64
 	patience   time.Duration // of an import, when no event leaves the outbox
+	silence    time.Duration // of the client of an import, before it is cut
+	lease      time.Duration // of an import, renewed while its request lives
 	audit      auditor
 }
 
@@ -56,7 +58,7 @@ func New(pool *pgxpool.Pool) (*Server, error) {
 	if err != nil {
 		return nil, err
 	}
-	s := &Server{pool: pool, box: outbox.NewBox(outbox.Payments), maxPending: maxPending, patience: 5 * time.Minute,
+	s := &Server{pool: pool, box: outbox.NewBox(outbox.Payments), maxPending: maxPending, patience: 5 * time.Minute, silence: time.Minute, lease: 30 * time.Second,
 		idempotent: platform.Env("LAB_DISABLE_IDEMPOTENCY", "false") != "true"}
 	s.audit = auditor{pool: pool, queue: &s.queue, turn: make(chan struct{}, 1)}
 	if !s.idempotent {
