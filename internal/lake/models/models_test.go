@@ -3,6 +3,7 @@
 package models
 
 import (
+	"bytes"
 	"cmp"
 	"context"
 	"encoding/json"
@@ -11,9 +12,11 @@ import (
 	"maps"
 	"math/rand/v2"
 	"net/http"
+	"net/http/httptest"
 	"reflect"
 	"slices"
 	"strings"
+	"sync/atomic"
 	"testing"
 	"testing/fstest"
 	"time"
@@ -21,6 +24,7 @@ import (
 	"github.com/kevinbds/nivek-payments-cluster/internal/lake/iceberg"
 	"github.com/kevinbds/nivek-payments-cluster/internal/lake/laketest"
 	"github.com/kevinbds/nivek-payments-cluster/internal/lake/parquet"
+	"github.com/kevinbds/nivek-payments-cluster/internal/objectstore/s3"
 	"github.com/kevinbds/nivek-payments-cluster/lake"
 )
 
@@ -425,8 +429,157 @@ func TestBadBatchIsNotPublished(t *testing.T) {
 	// A transfer of a payment that does not exist.
 	add(t, r.Catalog, transfers, row{"_op": "c", "_lsn": int64(6), "id": "x", "payment_id": "nobody", "kind": "payment", "status": "posted", "currency": "BRL", "created_at": stamp(noon)})
 	if runs, err = r.Run(t.Context(), false, nil); err != nil || runs["silver.transfers"].Tests["relationships(payment_id)"] != 1 || runs["silver.transfers"].Outcome != Failed {
+		t.Fatalf("%+v %v", runs["silver.transfers"], err)
+	}
+	// The loop leaves it alone until a table that the tests read changes, too.
+	again, err := r.turn(t.Context(), false, nil, false)
+	if err != nil || !again["silver.transfers"].At.Equal(runs["silver.transfers"].At) || again["silver.transfers"].Outcome != Failed {
+		t.Errorf("%+v %v", again["silver.transfers"], err)
+	}
+	add(t, r.Catalog, payments, payment("nobody", 7, "settled", 1, noon, noon.Add(time.Second)))
+	if runs, err = r.turn(t.Context(), false, nil, false); err != nil || runs["silver.transfers"].Outcome != Built {
 		t.Errorf("%+v %v", runs["silver.transfers"], err)
 	}
+}
+
+// pod is a query pod that does as it is told. Every model has one column, k.
+type pod struct {
+	build  func(w http.ResponseWriter, folder string)
+	broken int // rows that break the first test
+	builds atomic.Int32
+}
+
+func (p *pod) start(t *testing.T) (url string) {
+	t.Helper()
+	s := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		var req request
+		_ = json.NewDecoder(r.Body).Decode(&req)
+		switch {
+		case r.URL.Path == "/v1/build":
+			p.builds.Add(1)
+			p.build(w, req.Folder)
+		case strings.Contains(req.SQL, "(describe "):
+			_, _ = w.Write([]byte(`{"rows":[["k","BIGINT"]]}`))
+		case r.URL.Path == "/v1/query":
+			_, _ = fmt.Fprintf(w, `{"rows":[[%d]]}`, p.broken)
+		default:
+			_, _ = w.Write([]byte(`{}`))
+		}
+	}))
+	t.Cleanup(s.Close)
+	return s.URL
+}
+
+// single has one model with one test over bronze.x, which has a row.
+func single(t *testing.T, url string, p *pod) *Runner {
+	t.Helper()
+	r := runner(t, url, p.start(t))
+	r.Models = custom(t, "-- materialized: table\n-- not_null: k\n-- source bronze.x: k BIGINT", "select k from bronze.x")
+	add(t, r.Catalog, "bronze.x", row{"k": int64(1)})
+	return r
+}
+
+// A run that failed because of its rows or its statement fails again until a
+// table changes, so the loop does not repeat it. Anybody can ask for it.
+func TestBrokenModelWaitsForAChange(t *testing.T) {
+	for name, p := range map[string]*pod{
+		"test": {broken: 1, build: func(w http.ResponseWriter, _ string) { _, _ = w.Write([]byte(`{"files":[]}`)) }},
+		"statement": {build: func(w http.ResponseWriter, _ string) {
+			w.WriteHeader(http.StatusBadRequest)
+			_, _ = w.Write([]byte(`{"error":{"code":"sql","message":"no"}}`))
+		}},
+	} {
+		t.Run(name, func(t *testing.T) {
+			r := single(t, laketest.Store(t, nil), p)
+			turns := func(want int32) {
+				t.Helper()
+				for range 5 {
+					if runs, err := r.turn(t.Context(), false, nil, false); err != nil || runs["silver.x"].Outcome != Failed || runs["silver.x"].Error == "" {
+						t.Fatalf("%+v %v", runs, err)
+					}
+				}
+				if n := p.builds.Load(); n != want {
+					t.Fatalf("%d builds, want %d", n, want)
+				}
+			}
+			turns(1)
+			add(t, r.Catalog, "bronze.x", row{"k": int64(2)})
+			turns(2)
+			r.must(t, false, Failed)
+			turns(3)
+		})
+	}
+}
+
+// A pod that dies while it builds is not one that sleeps, and it may work the
+// next time.
+func TestPodDiesDuringABuild(t *testing.T) {
+	p := &pod{build: func(http.ResponseWriter, string) { panic(http.ErrAbortHandler) }}
+	r := single(t, laketest.Store(t, nil), p)
+	for range 2 {
+		if runs, err := r.turn(t.Context(), false, nil, false); err != nil || runs["silver.x"].Outcome != Failed || strings.Contains(runs["silver.x"].Error, ErrAsleep.Error()) {
+			t.Fatalf("%+v %v", runs, err)
+		}
+	}
+	if n := p.builds.Load(); n != 2 {
+		t.Errorf("%d builds, want 2", n)
+	}
+}
+
+// The store takes the files of a build and then does not give one of them back.
+func TestFilesOfAFailedImport(t *testing.T) {
+	var refuse atomic.Bool
+	url := laketest.Store(t, func(next http.Handler) http.Handler {
+		return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			if refuse.Load() && r.Method == http.MethodHead && strings.HasSuffix(r.URL.Path, "/2.parquet") {
+				w.WriteHeader(http.StatusForbidden)
+				return
+			}
+			next.ServeHTTP(w, r)
+		})
+	})
+	c := catalog(url)
+	list := func() (keys []string) {
+		for o, err := range c.S3.List(t.Context(), "lake", "silver/x/data/", "") {
+			if err != nil {
+				t.Fatal(err)
+			}
+			keys = append(keys, o.Key)
+		}
+		return keys
+	}
+	written := 0
+	p := &pod{}
+	p.build = func(w http.ResponseWriter, folder string) {
+		var data bytes.Buffer
+		f, err := parquet.NewWriter(&data, []parquet.Column{{ID: 1, Name: "k", Type: parquet.Long}}, 0)
+		if err == nil {
+			f.Values[0].Int(1)
+			_ = f.EndRows(1)
+			_, err = f.Close()
+		}
+		var files []file
+		for i := range 3 {
+			name := fmt.Sprintf("%s/%d.parquet", folder, i+1)
+			if err == nil {
+				_, err = c.S3.Put(t.Context(), "lake", strings.TrimPrefix(name, "s3://lake/"), data.Bytes(), s3.Condition{})
+			}
+			files = append(files, file{Path: name, Bytes: int64(data.Len()), Rows: 1})
+		}
+		if err != nil {
+			t.Error(err)
+		}
+		written = len(list())
+		_ = json.NewEncoder(w).Encode(map[string]any{"files": files})
+	}
+	r := single(t, url, p)
+	refuse.Store(true)
+	r.must(t, false, Failed)
+	if left := list(); written != 3 || len(left) != 0 {
+		t.Errorf("%d files were written, and %v are left", written, left)
+	}
+	refuse.Store(false)
+	r.must(t, false, Built)
 }
 
 // Without the ledger, or before any payment, there is nothing to fail for.

@@ -75,17 +75,28 @@ type Runner struct {
 	running sync.Mutex // one run at a time
 	tables  map[string]*iceberg.Table
 	columns map[string][]Column // by model
+	broken  map[string]broken   // by model
 
 	mu      sync.Mutex // guards what the routes show
 	last    map[string]Run
 	lineage map[string]Lineage
 }
 
+// broken is a run that only fails again while the tables do not change.
+type broken struct {
+	run  Run
+	seen map[string]point // the tables that the model and its tests read
+}
+
+// tryAgain is when a broken model is built once more even so: the limits of the
+// query pod are not the same on every day.
+const tryAgain = 10 * time.Minute
+
 // Loop builds what changed, every so often, until ctx ends.
 func (r *Runner) Loop(ctx context.Context, every time.Duration) {
 	said := ""
 	for {
-		runs, err := r.Run(ctx, false, nil)
+		runs, err := r.turn(ctx, false, nil, false)
 		if ctx.Err() != nil {
 			return
 		}
@@ -122,9 +133,14 @@ func problems(runs map[string]Run, err error) string {
 	return strings.Join(list, "; ")
 }
 
-// Run builds the models whose sources changed, in order. full writes them from
-// scratch. only limits it to some models.
+// Run builds the models whose sources changed, in order, and those that are
+// broken. full writes them from scratch. only limits it to some models.
 func (r *Runner) Run(ctx context.Context, full bool, only []string) (map[string]Run, error) {
+	return r.turn(ctx, full, only, true)
+}
+
+// turn is Run, and leaves out what is broken unless somebody asked for it.
+func (r *Runner) turn(ctx context.Context, full bool, only []string, asked bool) (map[string]Run, error) {
 	r.running.Lock()
 	defer r.running.Unlock()
 	var err error
@@ -149,7 +165,7 @@ func (r *Runner) Run(ctx context.Context, full bool, only []string) (map[string]
 		if only != nil && !slices.Contains(only, m.Name) {
 			continue
 		}
-		run := r.run(ctx, m, runs, full, awake)
+		run := r.run(ctx, m, runs, full, awake, asked)
 		if ctx.Err() != nil {
 			return runs, ctx.Err()
 		}
@@ -170,7 +186,7 @@ func (r *Runner) Run(ctx context.Context, full bool, only []string) (map[string]
 // table that does not exist yet has no entry.
 func (r *Runner) refresh(ctx context.Context) error {
 	if r.tables == nil {
-		r.tables, r.columns = map[string]*iceberg.Table{}, map[string][]Column{}
+		r.tables, r.columns, r.broken = map[string]*iceberg.Table{}, map[string][]Column{}, map[string]broken{}
 	}
 	names := map[string]bool{}
 	for _, m := range r.Models {
@@ -195,7 +211,18 @@ func (r *Runner) refresh(ctx context.Context) error {
 	return nil
 }
 
-func (r *Runner) run(ctx context.Context, m *Model, before map[string]Run, full, awake bool) (run Run) {
+// points are the versions of some tables. One that does not exist has none.
+func (r *Runner) points(names []string) map[string]point {
+	out := map[string]point{}
+	for _, name := range names {
+		if t := r.tables[name]; t != nil {
+			out[name] = point{Table: t.Metadata().UUID, Sequence: t.Metadata().LastSequence}
+		}
+	}
+	return out
+}
+
+func (r *Runner) run(ctx context.Context, m *Model, before map[string]Run, full, awake, asked bool) (run Run) {
 	run = Run{Outcome: Current, At: time.Now().UTC()}
 	for _, name := range slices.Concat(m.Sources, m.refers) {
 		if o := before[name].Outcome; o == Failed || o == Blocked || o == Waiting {
@@ -204,12 +231,7 @@ func (r *Runner) run(ctx context.Context, m *Model, before map[string]Run, full,
 		}
 	}
 	target := r.tables[m.Name]
-	now := progress{Hash: m.Hash, Sources: map[string]point{}}
-	for _, name := range m.Sources {
-		if t := r.tables[name]; t != nil {
-			now.Sources[name] = point{Table: t.Metadata().UUID, Sequence: t.Metadata().LastSequence}
-		}
-	}
+	now := progress{Hash: m.Hash, Sources: r.points(m.Sources)}
 	var was progress
 	if target != nil && target.Metadata().Current() != nil {
 		_ = json.Unmarshal([]byte(target.Metadata().Current().Summary[summaryKey]), &was) // without it, everything is new
@@ -220,6 +242,10 @@ func (r *Runner) run(ctx context.Context, m *Model, before map[string]Run, full,
 	if !awake {
 		run.Outcome, run.Error = Waiting, ErrAsleep.Error()
 		return run
+	}
+	seen := r.points(slices.Concat(m.Sources, m.refers))
+	if last, ok := r.broken[m.Name]; ok && !full && !asked && maps.Equal(last.seen, seen) && time.Since(last.run.At) < tryAgain {
+		return last.run
 	}
 	ctx, span := otel.Tracer(scope).Start(ctx, "build "+m.Name, trace.WithAttributes(attribute.String("lake.table", m.Name),
 		attribute.String("code.function.name", "models.(*Runner).run"), attribute.String("code.file.path", "internal/lake/models/runner.go")))
@@ -239,6 +265,9 @@ func (r *Runner) run(ctx context.Context, m *Model, before map[string]Run, full,
 		run.Outcome, run.Error = Waiting, ErrAsleep.Error()
 	default:
 		run.Outcome, run.Error = Failed, fmt.Sprintf("%s: %v", m.Name, err)
+		if _, ok := errors.AsType[refused](err); ok || errors.Is(err, ErrTests) {
+			r.broken[m.Name] = broken{run, seen}
+		}
 		span.RecordError(err)
 		span.SetStatus(codes.Error, err.Error())
 	}
@@ -527,26 +556,36 @@ func (b *build) merge(ctx context.Context) error {
 func (b *build) write(ctx context.Context, sql string, sources map[string]source) error {
 	folder := b.target.Metadata().Location + "/data"
 	files, err := b.Query.build(ctx, sql, sources, folder, b.schema, b.by)
-	for _, f := range files {
-		var partition []any
-		if b.by != "" {
-			partition = []any{nil}
-			if f.Partition != nil {
-				day, err := strconv.ParseInt(*f.Partition, 10, 64)
-				if err != nil {
-					return fmt.Errorf("partition of %s: %w", f.Path, err)
-				}
-				partition[0] = day
-			}
-		}
-		b.fresh[f.Path] = true
-		d, err := b.target.Import(ctx, b.schema, f.Path, partition)
+	for i, f := range files {
+		d, err := b.adopt(ctx, f)
 		if err != nil {
+			var rest []iceberg.DataFile // which drop would not find
+			for _, f := range files[i:] {
+				rest = append(rest, iceberg.DataFile{Path: f.Path})
+			}
+			b.target.RemoveFiles(ctx, rest)
 			return err
 		}
+		b.fresh[d.Path] = true
 		b.live[label(d)] = append(b.live[label(d)], d)
 	}
 	return err
+}
+
+// adopt describes a file of the query pod.
+func (b *build) adopt(ctx context.Context, f file) (iceberg.DataFile, error) {
+	var partition []any
+	if b.by != "" {
+		partition = []any{nil}
+		if f.Partition != nil {
+			day, err := strconv.ParseInt(*f.Partition, 10, 64)
+			if err != nil {
+				return iceberg.DataFile{}, fmt.Errorf("partition of %s: %w", f.Path, err)
+			}
+			partition[0] = day
+		}
+	}
+	return b.target.Import(ctx, b.schema, f.Path, partition)
 }
 
 // drop deletes files that were written in this run and that nobody needs.

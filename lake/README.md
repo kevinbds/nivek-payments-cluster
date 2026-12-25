@@ -47,7 +47,8 @@ Deleted rows stay in silver with `_deleted`, or an older change that arrives lat
 ## A bad batch
 
 The query pod writes files that no table has. The tests run on them, and then the commit names them. If a test fails, the files go, the last good
-version stays, everything that depends on it waits, and the next change tries again. `GET /v1/models` shows which test failed and with how many rows.
+version stays, everything that depends on it waits, and the next change of a table that the model or its tests read tries again. So does
+`POST /v1/models/run`, and the writer by itself after 10 minutes. `GET /v1/models` shows which test failed and with how many rows.
 
 The bronze tables of one batch are separate commits. A run reads them between two batches, so it does not see a transfer without its payment. After a
 crash in the middle of a batch it can, for the time until the batch is read again; the relationship test then holds the table back.

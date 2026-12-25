@@ -7,6 +7,7 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"net"
 	"net/http"
 	"time"
 
@@ -24,6 +25,9 @@ type Query struct {
 // ErrAsleep means that no query pod answers. It sleeps while nobody looks at
 // the lake, so this is not a failure.
 var ErrAsleep = errors.New("the query pod is not running")
+
+// refused is an answer that stays the same while the tables do.
+type refused struct{ error }
 
 var probe = platform.HTTPClient(5 * time.Second)
 
@@ -72,7 +76,10 @@ func (q *Query) post(ctx context.Context, path string, body, out any) error {
 		if ctx.Err() != nil {
 			return ctx.Err()
 		}
-		return fmt.Errorf("%w: %w", ErrAsleep, err)
+		if broken, ok := errors.AsType[*net.OpError](err); ok && broken.Op == "dial" {
+			return fmt.Errorf("%w: %w", ErrAsleep, err)
+		}
+		return fmt.Errorf("query: the pod did not finish the request: %w", err)
 	}
 	defer res.Body.Close()
 	if b, err = io.ReadAll(io.LimitReader(res.Body, 64<<20)); err != nil {
@@ -88,7 +95,11 @@ func (q *Query) post(ctx context.Context, path string, body, out any) error {
 		if failure.Error.Code == "starting" {
 			return ErrAsleep
 		}
-		return fmt.Errorf("query: %s: %s", failure.Error.Code, failure.Error.Message)
+		err := fmt.Errorf("query: %s: %s", failure.Error.Code, failure.Error.Message)
+		if res.StatusCode == http.StatusBadRequest || res.StatusCode == http.StatusRequestEntityTooLarge {
+			return refused{err} // a wrong statement, or too much data for it
+		}
+		return err
 	}
 	return json.Unmarshal(b, out)
 }
