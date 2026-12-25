@@ -27,7 +27,9 @@ type barrier struct {
 	xid uint64
 }
 
-func (s *triggerLog) Read(ctx context.Context, after int64, limit int) ([]Record, int64, error) {
+func (s *triggerLog) Read(ctx context.Context, after int64, limit int) (records []Record, next int64, waiting bool, err error) {
+	ctx, cancel := context.WithTimeout(ctx, patience)
+	defer cancel()
 	safe := after
 	for {
 		// The check comes before the read, so the read sees every commit that
@@ -35,7 +37,7 @@ func (s *triggerLog) Read(ctx context.Context, after int64, limit int) ([]Record
 		if s.barrier.pos > safe {
 			var over bool
 			if err := s.pool.QueryRow(ctx, `select pg_snapshot_xmin(pg_current_snapshot()) >= $1::text::xid8`, fmt.Sprint(s.barrier.xid)).Scan(&over); err != nil {
-				return nil, after, err
+				return nil, after, false, err
 			}
 			if over {
 				safe = s.barrier.pos
@@ -43,19 +45,19 @@ func (s *triggerLog) Read(ctx context.Context, after int64, limit int) ([]Record
 		}
 		rows, err := s.fetch(ctx, after, limit)
 		if err != nil {
-			return nil, after, err
+			return nil, after, false, err
 		}
 		n, next := settled(rows, after, safe)
 		if n == len(rows) && len(rows) < limit {
 			next = max(next, safe) // the end of the log may be a hole too
 		}
 		if n > 0 || len(rows) == 0 || s.barrier.pos >= rows[0].Source.LSN {
-			return rows[:n], next, s.fractional(ctx, rows[:n])
+			return rows[:n], next, n == 0 && len(rows) > 0, s.fractional(ctx, rows[:n])
 		}
 		// A hole right at the start. Most holes are rollbacks that are already
 		// over, so try once more before giving up until the next call.
 		if err := s.raise(ctx); err != nil {
-			return nil, after, err
+			return nil, after, false, err
 		}
 	}
 }
@@ -142,6 +144,8 @@ func (s *triggerLog) fractional(ctx context.Context, records []Record) error {
 const snapshotRows = 500
 
 func (s *triggerLog) Prepare(ctx context.Context) (bool, error) {
+	ctx, cancel := context.WithTimeout(ctx, patience)
+	defer cancel()
 	if !s.attached {
 		if err := s.attach(ctx); err != nil {
 			return true, err
@@ -156,6 +160,8 @@ func (s *triggerLog) Prepare(ctx context.Context) (bool, error) {
 }
 
 func (s *triggerLog) Restart(ctx context.Context) error {
+	ctx, cancel := context.WithTimeout(ctx, patience)
+	defer cancel()
 	_, err := s.pool.Exec(ctx, `update cdc.tables set snapshot_key = null, snapshot_done = false`)
 	return err
 }

@@ -157,6 +157,12 @@ func (c *Client) Close() {
 // headroom is what a dead letter adds to a message: reason, subject, ids.
 const headroom = 8 << 10
 
+// Fits tells if the broker takes the message, and later its dead letter.
+func (c *Client) Fits(msg *nats.Msg) bool {
+	limit := c.NC.MaxPayload()
+	return limit <= 0 || int64(msg.Size()) <= limit-headroom
+}
+
 // Publish stores an event and returns only after the broker confirmed it.
 // Publishing the same id again within two minutes has no effect, but a work
 // queue forgets the ids when the broker restarts: consumers are idempotent.
@@ -183,7 +189,7 @@ func (c *Client) publish(ctx context.Context, msg *nats.Msg) (ack *jetstream.Pub
 		}
 		span.End()
 	}()
-	if limit := c.NC.MaxPayload(); limit > 0 && int64(msg.Size()) > limit-headroom {
+	if !c.Fits(msg) {
 		return nil, fmt.Errorf("%w: %d bytes", nats.ErrMaxPayload, msg.Size())
 	}
 	otel.GetTextMapPropagator().Inject(ctx, carrier(msg.Header))

@@ -132,7 +132,7 @@ var strategies = map[string]strategy{
 	"barrier": func(ctx context.Context, pool *pgxpool.Pool) func() ([]Record, error) {
 		src, pos := &triggerLog{pool: pool}, int64(0)
 		return func() ([]Record, error) {
-			records, next, err := src.Read(ctx, pos, 1000)
+			records, next, _, err := src.Read(ctx, pos, 1000)
 			pos = next
 			return records, err
 		}
@@ -338,11 +338,23 @@ func queue(t *testing.T) *natsx.Client {
 // start runs a replica and returns a function that stops it.
 func start(t *testing.T, pool *pgxpool.Pool, mq *natsx.Client, tables ...string) func() {
 	t.Helper()
+	return launch(t, replica(pool, mq, tables...))
+}
+
+func replica(pool *pgxpool.Pool, mq *natsx.Client, tables ...string) *reader {
 	r := newReader(pool, mq, tables)
 	r.ttl, r.idle = 500*time.Millisecond, 5*time.Millisecond
+	return r
+}
+
+func launch(t *testing.T, r *reader) func() {
+	t.Helper()
 	ctx, cancel := context.WithCancel(t.Context())
 	done := make(chan struct{})
-	go func() { defer close(done); r.run(ctx) }()
+	go func() {
+		defer close(done)
+		r.run(ctx)
+	}()
 	stop := sync.OnceFunc(func() { cancel(); <-done })
 	t.Cleanup(stop)
 	return stop
@@ -494,7 +506,7 @@ func TestSleeperIsRefused(t *testing.T) {
 	testkit.NATS(t)
 	pool, mq := database(t), queue(t)
 	exec(t, pool, `select cdc.attach('public', 't'); insert into t select g, g from generate_series(1, 20) g`)
-	records, _, err := (&triggerLog{pool: pool}).Read(t.Context(), 0, 100)
+	records, _, _, err := (&triggerLog{pool: pool}).Read(t.Context(), 0, 100)
 	if err != nil || len(records) != 20 {
 		t.Fatal(len(records), err)
 	}
@@ -510,16 +522,16 @@ func TestSleeperIsRefused(t *testing.T) {
 	if _, err := sleeper.publish(t.Context(), records[10:]); err == nil {
 		t.Fatal("the sleeper was not refused")
 	}
-	pos, err := sleeper.resume(t.Context())
-	if err != nil || pos != records[14].Source.LSN {
-		t.Fatalf("resumed at %d, want %d, %v", pos, records[14].Source.LSN, err)
+	last, err := sleeper.resume(t.Context())
+	if err != nil || last.Source.LSN != records[14].Source.LSN {
+		t.Fatalf("resumed at %d, want %d, %v", last.Source.LSN, records[14].Source.LSN, err)
 	}
 	// The last message is a dead letter that somebody replayed.
 	if err := mq.Publish(t.Context(), "cdc.public.t", "replay:1", []byte("{}")); err != nil {
 		t.Fatal(err)
 	}
-	if pos, err = sleeper.resume(t.Context()); err != nil || pos != records[14].Source.LSN {
-		t.Fatalf("resumed at %d behind a replay, want %d, %v", pos, records[14].Source.LSN, err)
+	if last, err = sleeper.resume(t.Context()); err != nil || last.Source.LSN != records[14].Source.LSN {
+		t.Fatalf("resumed at %d behind a replay, want %d, %v", last.Source.LSN, records[14].Source.LSN, err)
 	}
 	if _, err := sleeper.publish(t.Context(), records[15:]); err != nil || messages(t, mq) != 21 {
 		t.Fatal(messages(t, mq), err)
@@ -603,7 +615,7 @@ func TestTableRules(t *testing.T) {
 	fails(`truncate t`, "use delete")
 	exec(t, pool, `begin; set local cluster.traceparent = '00-0af7651916cd43dd8448eb211c80319c-b7ad6b7169203331-01'; insert into t values (1, 1, 0); commit`)
 	exec(t, pool, `insert into t values (2, 2, 1)`)
-	got, _, err := src.Read(t.Context(), 0, 10)
+	got, _, _, err := src.Read(t.Context(), 0, 10)
 	if err != nil || len(got) != 2 || fmt.Sprint(got[0].Source.Fractional) != "[score]" || !strings.HasPrefix(got[0].Traceparent, "00-0af7") || got[1].Traceparent != "" {
 		t.Fatalf("%+v %v", got, err)
 	}

@@ -41,18 +41,31 @@ func (c *Client) Bury(ctx context.Context, consumer string, m jetstream.Msg, cau
 	if err != nil {
 		return err
 	}
-	msg := &nats.Msg{Subject: "dlq." + consumer + "." + m.Subject(), Data: m.Data(), Header: original(m.Headers())}
+	msg := &nats.Msg{Subject: m.Subject(), Data: m.Data(), Header: original(m.Headers())}
 	// The sequence is unique, while the same message may die again after a replay.
 	msg.Header.Set(jetstream.MsgIDHeader, fmt.Sprintf("%s:%s:%d", consumer, meta.Stream, meta.Sequence.Stream))
 	msg.Header.Set(HeaderDeadID, messageID(m.Headers()))
 	msg.Header.Set(HeaderDeadSubject, m.Subject())
+	return c.bury(ctx, consumer, msg, meta.NumDelivered, cause)
+}
+
+// Discard writes the dead letter of a message that its producer cannot send.
+// Nobody can replay it, because it does not have the original subject.
+func (c *Client) Discard(ctx context.Context, producer string, msg *nats.Msg, cause error) error {
+	msg.Header.Set(HeaderDeadID, msg.Header.Get(jetstream.MsgIDHeader))
+	return c.bury(ctx, producer, msg, 1, cause)
+}
+
+func (c *Client) bury(ctx context.Context, consumer string, msg *nats.Msg, attempts uint64, cause error) error {
+	subject := msg.Subject
+	msg.Subject = "dlq." + consumer + "." + subject
 	msg.Header.Set(HeaderDeadConsumer, consumer)
 	msg.Header.Set(HeaderDeadReason, short(cause.Error()))
-	msg.Header.Set(HeaderDeadAttempts, strconv.FormatUint(meta.NumDelivered, 10))
+	msg.Header.Set(HeaderDeadAttempts, strconv.FormatUint(attempts, 10))
 	ack, err := c.JS.PublishMsg(ctx, msg)
-	// A reader without acks buries again what it reads again.
+	// Whoever starts again after a crash may bury the same message again.
 	if err == nil && !ack.Duplicate {
-		c.handled.Add(ctx, 1, labels(consumer, m.Subject(), "dead"))
+		c.handled.Add(ctx, 1, labels(consumer, subject, "dead"))
 	}
 	return err
 }

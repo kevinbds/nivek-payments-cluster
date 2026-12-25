@@ -68,9 +68,10 @@ type reader struct {
 	mq     *natsx.Client
 	tables []string
 	ttl    time.Duration
-	idle   time.Duration // between reads that find nothing
+	idle   time.Duration // between reads that find nothing, five times as long after a while
 
 	status    atomic.Pointer[Status]
+	trouble   platform.Warning
 	published metric.Int64Counter
 	lag       metric.Float64Histogram
 }
@@ -97,14 +98,13 @@ func (r *reader) routes() http.Handler {
 func (r *reader) run(ctx context.Context) {
 	for ctx.Err() == nil {
 		err := r.lead(ctx)
-		wait := r.ttl / 5
 		if err != nil && !errors.Is(err, errLost) && ctx.Err() == nil {
-			slog.WarnContext(ctx, "reader stopped, will try again", "err", err)
+			r.trouble.Say(ctx, "reader stopped, will try again", err)
 			r.status.Store(&Status{Error: err.Error()})
 		} else {
 			r.status.Store(&Status{})
 		}
-		pause(ctx, wait)
+		pause(ctx, r.ttl/5)
 	}
 }
 
@@ -135,6 +135,7 @@ func (r *reader) lead(ctx context.Context) error {
 	pub := &publisher{mq: r.mq, tracer: otel.Tracer(scope)}
 	st := Status{Leader: true}
 	more, resume, dead := true, true, int64(0)
+	failures, idle := 0, r.idle
 	for saved := time.Now(); ; {
 		if more {
 			// Rows copied here come out of the same log, in order with the rest.
@@ -143,7 +144,7 @@ func (r *reader) lead(ctx context.Context) error {
 			}
 		}
 		if resume {
-			have, err := pub.resume(ctx)
+			last, err := pub.resume(ctx)
 			if errors.Is(err, errEmpty) && pos > 0 {
 				// The queue lost its volume, and with it changes that are gone
 				// from the log. Copying the tables again brings the lake back.
@@ -154,32 +155,34 @@ func (r *reader) lead(ctx context.Context) error {
 			if err != nil && !errors.Is(err, errEmpty) {
 				return err
 			}
-			pos, resume = max(pos, have), false
+			pos, resume = max(pos, last.Source.LSN), false
 		}
-		records, next, err := src.Read(ctx, pos, batch)
+		records, next, waiting, err := src.Read(ctx, pos, batch)
 		if err != nil {
 			return err
 		}
+		st.Waiting = waiting
 		if len(records) > 0 {
-			sent, err := pub.publish(ctx, records)
+			before := pub.confirmed
+			done, err := pub.publish(ctx, records)
 			if err != nil {
 				// Refused, or the answer was lost. The stream knows how far we got.
-				slog.WarnContext(ctx, "publish failed, resuming from the stream", "err", err)
-				if sent > 0 {
-					pos = sent
+				r.trouble.Say(ctx, "publish failed, resuming from the stream", err)
+				st.Error = err.Error()
+				next = pos
+				if done > 0 {
+					next = records[done-1].Source.LSN
 				}
 				resume = true
+				failures++
 			} else {
-				pos = next
-				now := time.Now()
-				r.published.Add(ctx, int64(len(records)))
-				r.lag.Record(ctx, records[0].lag(now).Seconds())
-				st.Published += int64(len(records))
+				r.lag.Record(ctx, records[0].lag(time.Now()).Seconds())
+				st.Error, failures = "", 0
 			}
-		} else {
-			st.Waiting = next == pos && r.behind(ctx, pos)
-			pos = next
+			st.Published = pub.confirmed
+			r.published.Add(ctx, pub.confirmed-before)
 		}
+		pos = next
 		st.Position = pos
 		copied := st
 		r.status.Store(&copied)
@@ -192,7 +195,10 @@ func (r *reader) lead(ctx context.Context) error {
 			if dead += trimmed; dead > 20*batch {
 				// The log is a queue: all of it dies young. PGlite has no
 				// autovacuum, and without this the file would only grow.
-				if _, err := r.pool.Exec(ctx, "vacuum cdc.change_log"); err != nil {
+				long, cancel := context.WithTimeout(ctx, 4*patience)
+				_, err := r.pool.Exec(long, "vacuum cdc.change_log")
+				cancel()
+				if err != nil {
 					return err
 				}
 				dead = 0
@@ -201,14 +207,15 @@ func (r *reader) lead(ctx context.Context) error {
 		if ctx.Err() != nil {
 			return nil
 		}
-		if resume || len(records) < batch && !more {
-			pause(ctx, r.idle)
+		if len(records) > 0 || waiting {
+			idle = r.idle
+		}
+		switch {
+		case failures > 0: // a full stream stays full for a while, but the lease must not run out
+			pause(ctx, min(r.idle<<min(failures, 6), r.ttl/2))
+		case len(records) < batch && !more:
+			pause(ctx, idle)
+			idle = min(idle*2, r.idle*5)
 		}
 	}
-}
-
-// behind tells if changes exist after pos that are not safe to read yet.
-func (r *reader) behind(ctx context.Context, pos int64) (yes bool) {
-	_ = r.pool.QueryRow(ctx, `select exists (select from cdc.change_log where pos > $1)`, pos).Scan(&yes)
-	return yes
 }

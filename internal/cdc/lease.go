@@ -25,6 +25,8 @@ var errLost = errors.New("the lease belongs to another replica")
 
 // acquire returns the saved position, or errLost while someone else holds it.
 func (l *lease) acquire(ctx context.Context) (pos int64, err error) {
+	ctx, cancel := context.WithTimeout(ctx, patience)
+	defer cancel()
 	err = l.pool.QueryRow(ctx, `insert into cdc.offsets as o (name, holder, epoch, leased_until) values ($1, $2, 1, now() + $3 * interval '1 millisecond')
 		on conflict (name) do update set holder = excluded.holder, epoch = o.epoch + 1, leased_until = excluded.leased_until
 		where o.leased_until < now() returning epoch, pos`, l.name, l.holder, l.ttl.Milliseconds()).Scan(&l.epoch, &pos)
@@ -37,6 +39,8 @@ func (l *lease) acquire(ctx context.Context) (pos int64, err error) {
 // save renews the lease and, in the same statement, records the position and
 // trims what is already in the queue. Without the lease nothing happens.
 func (l *lease) save(ctx context.Context, pos int64) (trimmed int64, err error) {
+	ctx, cancel := context.WithTimeout(ctx, patience)
+	defer cancel()
 	var held bool
 	err = l.pool.QueryRow(ctx, `with held as (
 			update cdc.offsets set pos = greatest(pos, $3), leased_until = now() + $4 * interval '1 millisecond' where name = $1 and epoch = $2 returning pos

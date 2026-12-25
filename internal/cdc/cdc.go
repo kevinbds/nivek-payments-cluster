@@ -59,8 +59,9 @@ type Record struct {
 // Source reads committed changes in an order that never goes back.
 type Source interface {
 	// Read returns changes after a position, in order, and the position that is
-	// safe to continue from. It does not wait for new ones.
-	Read(ctx context.Context, after int64, limit int) (records []Record, next int64, err error)
+	// safe to continue from. It does not wait for new ones. When there are
+	// changes but none is safe yet, waiting is true.
+	Read(ctx context.Context, after int64, limit int) (records []Record, next int64, waiting bool, err error)
 	// Prepare makes the source ready, including rows that existed before the
 	// capture. It is called often, does a bounded amount of work, and tells if
 	// there is more to do.
@@ -68,6 +69,10 @@ type Source interface {
 	// Restart makes Prepare copy the existing rows again.
 	Restart(ctx context.Context) error
 }
+
+// patience is how long a statement may take. Without a limit, a connection
+// that dies without a word stops the capture until TCP notices.
+var patience = 30 * time.Second
 
 // lag is how long ago a change was made.
 func (r Record) lag(now time.Time) time.Duration { return now.Sub(time.UnixMilli(r.TsMS)) }
