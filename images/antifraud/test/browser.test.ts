@@ -63,17 +63,17 @@ describe('antifraud image', () => {
     assert.equal(code, 0, `${log}\n${await said('antifraud-1')}`);
     console.log(log);
 
-    const { traces } = await telemetry<{ traces: { trace_id: string; name: string; span_count: number }[] }>(
+    // Spans leave in batches: a trace may be there before its last span.
+    await telemetry<{ traces: { span_count: number }[] }>(
       '/api/traces?service=antifraud&limit=200',
-      (a) => a.traces.length === 109,
+      (a) => a.traces.length === 109 && a.traces.filter((t) => t.span_count === 3).length === 108,
     );
-    assert.equal(traces.filter((t) => t.span_count === 3).length, 108);
     const metric = 'sum(messaging_client_consumed_messages_total{messaging_consumer_group_name="antifraud"}) by (outcome)';
-    const { data } = await telemetry<{ data: { result: { metric: { outcome: string }; value: [number, string] }[] } }>(
+    const outcomes = await telemetry<{ data: { result: { metric: { outcome: string }; value: [number, string] }[] } }>(
       `/api/v1/query?query=${encodeURIComponent(metric)}`,
-      (a) => a.data.result.length === 2,
+      (a) => a.data.result.reduce((n, r) => n + Number(r.value[1]), 0) >= 109,
     );
-    assert.deepEqual(Object.fromEntries(data.result.map((r) => [r.metric.outcome, r.value[1]])), { ack: '108', dead: '1' });
+    assert.deepEqual(Object.fromEntries(outcomes.data.result.map((r) => [r.metric.outcome, r.value[1]])), { ack: '108', dead: '1' });
   });
 
   test('pods killed under load lose nothing and score each payment once', async () => {
