@@ -78,7 +78,9 @@ type outcome struct {
 }
 
 // create stores the orders, their history and their events in one
-// transaction. An order whose key exists returns the payment made before.
+// transaction. An order whose key exists returns the payment made before. Keys
+// are never deleted: the money would move again when an old request, or an old
+// import, is repeated.
 //
 // Two requests with the same key at the same time meet at the primary key of
 // idempotency_keys: the second insert waits for the first transaction and
@@ -116,7 +118,7 @@ func (s *Server) create(ctx context.Context, orders []order) (done []outcome, er
 			return err
 		}
 		if slices.ContainsFunc(done, func(d outcome) bool { return d.payment.ID == "" }) {
-			return errors.New("an idempotency key expired while it was being used")
+			return errors.New("an idempotency key has no payment")
 		}
 		return nil
 	})

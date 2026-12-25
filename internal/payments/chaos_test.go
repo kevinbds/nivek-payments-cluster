@@ -163,6 +163,30 @@ func TestPaymentsWithoutABroker(t *testing.T) {
 	}
 }
 
+// A key lives as long as its payment: no pod may forget it, however old it is.
+func TestOldKeysStillProtect(t *testing.T) {
+	testkit.Postgres(t)
+	t.Setenv("OTEL_SDK_DISABLED", "true")
+	t.Setenv("NATS_URL", "nats://127.0.0.1:1")
+	p := connect(t)
+	api := p.startPod("payments-api", newSubnet()())
+	p.eventually("api ready", 20*time.Second, api.ready)
+	p.url = "http://" + api.host + ":8080"
+	first := p.pay("k", "ana", "shop", 100)
+	for _, table := range []string{"payments", "idempotency_keys"} {
+		if _, err := p.pool.Exec(t.Context(), "update payments."+table+" set created_at = created_at - interval '1 year'"); err != nil {
+			t.Fatal(err)
+		}
+	}
+	api.stop()
+	api.start()
+	p.eventually("api ready", 20*time.Second, api.ready)
+	if again := p.pay("k", "ana", "shop", 100); again != first {
+		t.Fatalf("the repeated request made payment %s, the first was %s", again, first)
+	}
+	api.stop()
+}
+
 func (p *platform) setLoad(load *pod, body string) {
 	p.Helper()
 	req, _ := http.NewRequestWithContext(p.Context(), "PUT", "http://"+load.host+":8080/v1/load", strings.NewReader(body))

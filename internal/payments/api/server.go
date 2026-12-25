@@ -11,10 +11,10 @@
 //	GET  /v1/accounts                      ledger balances
 //	GET  /v1/invariants                    what must always be true, checked now
 //
-// Variables: IDEMPOTENCY_RETENTION (24h), INVARIANTS_INTERVAL (10s, how often
-// they are checked for the metrics, 0 to turn off), IMPORT_MAX_PENDING (5000,
-// events waiting in the outbox that make an import slow down) and the lab's
-// LAB_DISABLE_IDEMPOTENCY and LAB_DISABLE_OUTBOX.
+// Variables: INVARIANTS_INTERVAL (10s, how often they are checked for the
+// metrics, 0 to turn off), IMPORT_MAX_PENDING (5000, events waiting in the
+// outbox that make an import slow down) and the lab's LAB_DISABLE_IDEMPOTENCY
+// and LAB_DISABLE_OUTBOX.
 package api
 
 import (
@@ -88,10 +88,6 @@ func (s *Server) Handler() http.Handler {
 }
 
 func run(ctx context.Context, _ []string) error {
-	retention, err := time.ParseDuration(platform.Env("IDEMPOTENCY_RETENTION", "24h"))
-	if err != nil {
-		return err
-	}
 	interval, err := time.ParseDuration(platform.Env("INVARIANTS_INTERVAL", "10s"))
 	if err != nil {
 		return err
@@ -131,29 +127,9 @@ func run(ctx context.Context, _ []string) error {
 			q.Close()
 		}
 	}()
-	wg.Go(func() { s.forgetKeys(ctx, retention) })
 	if interval > 0 {
 		wg.Go(func() { s.audit.watch(ctx, interval) })
 	}
 	slog.Info("payments-api ready")
 	return service.ServeHTTP(ctx, platform.PortHTTP, s.Handler(), pool.Ping)
-}
-
-// forgetKeys deletes idempotency keys nobody will repeat any more.
-func (s *Server) forgetKeys(ctx context.Context, after time.Duration) {
-	for {
-		tag, err := s.pool.Exec(ctx, `delete from payments.idempotency_keys where key in (
-			select key from payments.idempotency_keys where created_at < now() - $1 * interval '1 second' limit 5000)`, int64(after.Seconds()))
-		wait := 10 * time.Minute
-		if err != nil {
-			slog.Warn("old idempotency keys not deleted", "err", err)
-		} else if tag.RowsAffected() == 5000 {
-			wait = time.Second
-		}
-		select {
-		case <-ctx.Done():
-			return
-		case <-time.After(wait):
-		}
-	}
 }

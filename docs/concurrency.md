@@ -108,7 +108,8 @@ may use another order.
 correctly what it was told twice.
 
 **What fixes it.** `Idempotency-Key`. The key is inserted in the same transaction as the payment, and its primary key makes concurrent requests
-wait for each other. The same key and body get the first answer again, and the same key with another body gets 422.
+wait for each other. The same key and body get the first answer again, and the same key with another body gets 422. A key lives as long as its
+payment, so this is also true a year later.
 
 ### Deduplication: LAB_DISABLE_DEDUP
 
