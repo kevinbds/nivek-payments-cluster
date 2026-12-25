@@ -124,8 +124,10 @@ groups:
   - name: telemetry
     interval: 10s
     rules:
+      # By samples, because the number of series stands still when the same ones
+      # are refused all the time.
       - alert: TelemetryRefusingSeries
-        expr: sum by (metric) (delta(telemetry_series_refused[5m])) > 0
+        expr: sum by (metric) (increase(telemetry_metric_samples_refused_total[5m])) > 0
         keep_firing_for: 1m
         labels:
           severity: ticket

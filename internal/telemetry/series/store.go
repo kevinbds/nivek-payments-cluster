@@ -4,6 +4,7 @@ package series
 
 import (
 	"cmp"
+	"maps"
 	"math"
 	"slices"
 	"sync"
@@ -94,7 +95,7 @@ type memSeries struct {
 	last     int64 // time of the newest sample
 	interval int64 // time between the last two samples
 	seen     time.Time
-	value    float64 // newest value, and the running total of a Delta series
+	total    float64 // of the reports of a Delta series
 	stale    bool
 	delta    bool
 
@@ -115,11 +116,12 @@ type Store struct {
 	// their samples. The oldest one goes first when space runs out.
 	order fifo[*memSeries]
 	// A counter that comes back after its data was refused or evicted must not
-	// look as if it had started from zero.
-	lossAt int64
+	// look as if it had started from zero. This is the last loss by metric name,
+	// so one metric over its limit does not hide how the others start.
+	lossAt map[string]int64
 
-	refused      map[string]map[uint64]struct{} // metric name to refused series
-	refusedTotal int
+	refused      map[string]*refusal // by metric name
+	refusedTotal int                 // series in all of them
 	stats        Stats
 	dest         []*memSeries // reused by reserve
 }
@@ -131,13 +133,26 @@ type Stats struct {
 	Samples  int64            // accepted
 	Evicted  int64            // samples removed to respect the budget
 	Rejected map[string]int64 // samples by reason
-	Refused  map[string]int   // distinct series refused, by metric name
+	Refused  map[string]Refusals
 }
 
-// Counting refused series must not become the leak the limit prevents.
+// Refusals is what a metric lost because the store had no room for its series.
+type Refusals struct {
+	Series  int   // distinct ones, as far as they were counted
+	Samples int64 // every time one of them came
+}
+
+type refusal struct {
+	series  map[uint64]struct{}
+	samples int64
+}
+
+// Counting refused series must not become the leak the limit prevents. What
+// happens to a name beyond the limits counts for all the others.
 const (
 	maxRefused      = 20_000
 	maxRefusedNames = 20
+	maxLossNames    = 1_000
 	otherNames      = "(other)"
 )
 
@@ -151,7 +166,7 @@ func New(lim Limits, now func() time.Time) *Store {
 	lim.MaxSeriesPerMetric = cmp.Or(lim.MaxSeriesPerMetric, 2_000)
 	lim.Retention = cmp.Or(lim.Retention, time.Hour)
 	return &Store{now: now, lim: lim, hashes: map[uint64][]*memSeries{}, names: map[string]map[*memSeries]struct{}{},
-		refused: map[string]map[uint64]struct{}{}, stats: Stats{Rejected: map[string]int64{}}}
+		lossAt: map[string]int64{}, refused: map[string]*refusal{}, stats: Stats{Rejected: map[string]int64{}}}
 }
 
 // Append stores the samples of one data point. A histogram without some of its
@@ -264,12 +279,13 @@ func (s *Store) append(m *memSeries, p *Sample, now time.Time) {
 	if p.T == m.last {
 		return
 	}
-	if at := m.zeroAt(p, s.lossAt); at >= now.Add(-s.lim.Retention).UnixMilli() {
+	if at := s.zeroAt(m, p); at >= now.Add(-s.lim.Retention).UnixMilli() {
 		s.write(m, at, 0)
 	}
 	v := p.V
-	if p.Kind == Delta && !value.IsStaleNaN(m.value) {
-		v += m.value
+	if p.Kind == Delta {
+		m.total += p.V
+		v = m.total
 	}
 	if m.last != math.MinInt64 {
 		m.interval = p.T - m.last
@@ -281,7 +297,7 @@ func (s *Store) append(m *memSeries, p *Sample, now time.Time) {
 }
 
 // zeroAt returns when to record that a counter was zero, or 0 for never.
-func (m *memSeries) zeroAt(p *Sample, lossAt int64) int64 {
+func (s *Store) zeroAt(m *memSeries, p *Sample) int64 {
 	created := m.last == math.MinInt64
 	at := p.Start
 	switch {
@@ -290,7 +306,7 @@ func (m *memSeries) zeroAt(p *Sample, lossAt int64) int64 {
 	case created && p.Previous > at && p.Previous < p.T:
 		at = p.Previous
 	}
-	if at <= m.last || at >= p.T || created && at <= lossAt {
+	if at <= m.last || at >= p.T || created && at <= max(s.lossAt[m.name], s.lossAt[otherNames]) {
 		return 0
 	}
 	return at
@@ -320,23 +336,27 @@ func (s *Store) create(l labels.Labels) *memSeries {
 	return m
 }
 
-func (s *Store) noteRefused(p *Sample) {
-	s.lossAt = max(s.lossAt, p.T)
-	if s.refusedTotal >= maxRefused {
-		return
-	}
-	name, hash := p.Labels.Get(labels.MetricName), p.Labels.Hash()
-	set := s.refused[name]
-	if set == nil && len(s.refused) >= maxRefusedNames {
+func (s *Store) noteLoss(name string, at int64) {
+	if _, known := s.lossAt[name]; !known && len(s.lossAt) >= maxLossNames {
 		name = otherNames
-		set = s.refused[name]
 	}
-	if set == nil {
-		set = map[uint64]struct{}{}
-		s.refused[name] = set
+	s.lossAt[name] = max(s.lossAt[name], at)
+}
+
+func (s *Store) noteRefused(p *Sample) {
+	name, hash := p.Labels.Get(labels.MetricName), p.Labels.Hash()
+	s.noteLoss(name, p.T)
+	if s.refused[name] == nil && len(s.refused) >= maxRefusedNames {
+		name = otherNames
 	}
-	if _, known := set[hash]; !known {
-		set[hash] = struct{}{}
+	r := s.refused[name]
+	if r == nil {
+		r = &refusal{series: map[uint64]struct{}{}}
+		s.refused[name] = r
+	}
+	r.samples++
+	if _, known := r.series[hash]; !known && s.refusedTotal < maxRefused {
+		r.series[hash] = struct{}{}
 		s.refusedTotal++
 	}
 }
@@ -360,7 +380,7 @@ func (s *Store) write(m *memSeries, t int64, v float64) {
 		m.openMin = t
 	}
 	m.app.Append(0, t, v)
-	m.last, m.value, m.stale = t, v, value.IsStaleNaN(v)
+	m.last, m.stale = t, value.IsStaleNaN(v)
 }
 
 // shrink removes the oldest chunks until the store fits its budget.
@@ -389,6 +409,7 @@ func (s *Store) Maintain() {
 	for s.order.len() > 0 && s.order.peek().sealed[0].max < oldest {
 		s.dropOldest()
 	}
+	maps.DeleteFunc(s.lossAt, func(_ string, at int64) bool { return at < oldest })
 
 	var idle []*memSeries
 	for _, list := range s.hashes {
@@ -427,9 +448,10 @@ func (s *Store) remove(gone map[*memSeries]bool) {
 	if len(gone) == 0 {
 		return
 	}
-	s.lossAt = max(s.lossAt, s.now().UnixMilli())
+	now := s.now().UnixMilli()
 	s.order.remove(func(m *memSeries) bool { return gone[m] })
 	for m := range gone {
+		s.noteLoss(m.name, now)
 		for _, c := range m.sealed {
 			s.bytes -= int64(len(c.data.Bytes())) + chunkCost
 		}
@@ -458,9 +480,9 @@ func (s *Store) Stats() Stats {
 	for k, v := range s.stats.Rejected {
 		out.Rejected[k] = v
 	}
-	out.Refused = make(map[string]int, len(s.refused))
-	for k, v := range s.refused {
-		out.Refused[k] = len(v)
+	out.Refused = make(map[string]Refusals, len(s.refused))
+	for k, r := range s.refused {
+		out.Refused[k] = Refusals{Series: len(r.series), Samples: r.samples}
 	}
 	return out
 }

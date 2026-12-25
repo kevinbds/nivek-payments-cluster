@@ -706,6 +706,44 @@ func TestExplosionIsReportedAndVisible(t *testing.T) {
 	}
 }
 
+// exploding is a gauge with the same n values of one label every time.
+func exploding(name string, n int, at time.Time) *metricspb.Metric {
+	m := gauge(name, 1, at, "user", "0")
+	for i := range n - 1 {
+		m.GetGauge().DataPoints = append(m.GetGauge().DataPoints, points(1, at, []string{"user", fmt.Sprint(i + 1)})...)
+	}
+	return m
+}
+
+// The usual explosion is the same series refused again and again, until somebody
+// repairs the metric. The alert goes on as long and names the right one.
+func TestRefusingSeriesAlert(t *testing.T) {
+	now := time.Now().Add(-time.Hour)
+	l := newLab(t, Config{MaxSeries: 100, Now: func() time.Time { return now }})
+	run := func(name string) (firing []string) {
+		for range 8 * 6 {
+			now = now.Add(10 * time.Second)
+			if name != "" {
+				l.metrics(exploding(name, 200, now))
+			}
+			l.s.collect(now)
+			l.s.series.Maintain()
+			l.s.rules.Tick(t.Context(), now)
+		}
+		for _, a := range l.s.rules.Alerts() {
+			firing = append(firing, a.Labels.Get("alertname")+" "+a.Labels.Get("metric")+" "+string(a.State))
+		}
+		return firing
+	}
+	for _, step := range []struct{ metric, want string }{
+		{"cart.size", "TelemetryRefusingSeries cart_size firing"}, {"basket.size", "TelemetryRefusingSeries basket_size firing"}, {"", ""},
+	} {
+		if got := strings.Join(run(step.metric), ", "); got != step.want {
+			t.Errorf("refusing %q: %q, want %q", step.metric, got, step.want)
+		}
+	}
+}
+
 func span(id byte, service string) *collectortrace.ExportTraceServiceRequest {
 	now := uint64(time.Now().UnixNano())
 	return &collectortrace.ExportTraceServiceRequest{ResourceSpans: []*tracepb.ResourceSpans{{Resource: &resourcepb.Resource{Attributes: attrs("service.name", service)},
@@ -953,8 +991,9 @@ func TestDefaultAlerts(t *testing.T) {
 		t.Errorf("recovered, but %v", got)
 	}
 
-	// The first dead letter ever: a counter that starts at 1.
-	run(12*time.Second, false, func() *metricspb.Metric {
+	// The first dead letter ever: a counter that starts at 1. Somebody else's
+	// metric is over its limit at that moment, which is no reason to miss it.
+	run(12*time.Second, false, func() *metricspb.Metric { return exploding("cart.size", 2_050, now) }, func() *metricspb.Metric {
 		m := counter("messaging.client.consumed.messages", 1, now, "outcome", "dead", "messaging.consumer.group.name", "ledger", "messaging.destination.name", "payments.approved")
 		m.GetSum().DataPoints[0].StartTimeUnixNano = uint64(start.UnixNano())
 		return m

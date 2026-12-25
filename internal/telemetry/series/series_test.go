@@ -202,6 +202,15 @@ func TestDeltaBecomesCumulative(t *testing.T) {
 	l.want(`jobs_total`, 30, map[string]float64{`{__name__="jobs_total", job="api"}`: 10})
 	// 31 s include the zero at the start of the first interval.
 	l.want(`increase(jobs_total[31s])`, 30, map[string]float64{`{job="api"}`: 10})
+
+	// Nothing to report for so long that the series goes stale. The total stays.
+	l.now = l.at(480)
+	l.store.Maintain()
+	l.want(`jobs_total`, 480, map[string]float64{})
+	l.now = l.at(490)
+	l.writer.Write(request(res, sum("jobs", "", true, delta, number(l.at(480), l.now, 3))))
+	l.want(`jobs_total`, 490, map[string]float64{`{__name__="jobs_total", job="api"}`: 13})
+	l.want(`max_over_time(jobs_total[10m]) - min_over_time(jobs_total[10m])`, 490, map[string]float64{`{job="api"}`: 13})
 }
 
 func TestFirstIncrementOfALabelIsVisible(t *testing.T) {
@@ -268,7 +277,7 @@ func TestCardinalityExplosionIsRefused(t *testing.T) {
 		l.put("bad", 1, 1, Gauge, "user", fmt.Sprint(i))
 	}
 	st := l.store.Stats()
-	if st.Series != 51 || st.Refused["bad"] != 4_950 || st.Rejected[ReasonMetricLimit] != 4_950 {
+	if st.Series != 51 || st.Refused["bad"] != (Refusals{4_950, 4_950}) || st.Rejected[ReasonMetricLimit] != 4_950 {
 		t.Errorf("%+v", st)
 	}
 	if r := l.put("healthy", 2, 2, Gauge); r != "" {
@@ -387,6 +396,28 @@ func TestReturningCounterIsNotAJump(t *testing.T) {
 	write(8, "second", 5003)
 	if got := l.query(`increase(second_total[1m])`, 8)[`{job="api"}`]; got > 10 {
 		t.Errorf("increase = %v", got)
+	}
+}
+
+// Losses are remembered by metric name, but not for names without end.
+func TestManyLosses(t *testing.T) {
+	l := newLab(t, Limits{MaxSeries: 1, Retention: 10 * time.Minute})
+	l.put("first", 0, 1, Gauge)
+	for i := range 3 * maxLossNames {
+		l.put(fmt.Sprint("name", i), 1, 1, Counter)
+	}
+	if n := len(l.store.lossAt); n != maxLossNames+1 {
+		t.Errorf("%d names", n)
+	}
+	l.store.lim.MaxSeries = 10
+	p := Sample{Labels: labels.FromStrings("__name__", fmt.Sprint("name", 3*maxLossNames-1)), T: l.at(2).UnixMilli(), V: 5_000, Kind: Counter, Start: l.at(-60).UnixMilli(), Previous: base.UnixMilli()}
+	l.now = l.at(2)
+	l.store.Append(p)
+	l.want(`count_over_time({__name__=~"name.*"}[1m])`, 2, map[string]float64{`{}`: 1}) // and no zero before it
+	l.now = l.at(700)
+	l.store.Maintain()
+	if n := len(l.store.lossAt); n != 0 {
+		t.Errorf("%d losses are older than every sample", n)
 	}
 }
 

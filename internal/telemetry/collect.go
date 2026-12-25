@@ -95,8 +95,9 @@ func (c *collector) self() {
 	put(series.Counter, "telemetry_samples_total", float64(ms.Samples))
 	put(series.Counter, "telemetry_samples_evicted_total", float64(ms.Evicted))
 	byReason("telemetry_samples_rejected_total", "reason", ms.Rejected)
-	for metric, n := range ms.Refused {
-		put(series.Gauge, "telemetry_series_refused", float64(n), "metric", metric)
+	for metric, r := range ms.Refused {
+		put(series.Gauge, "telemetry_series_refused", float64(r.Series), "metric", metric)
+		put(series.Counter, "telemetry_metric_samples_refused_total", float64(r.Samples), "metric", metric)
 	}
 
 	for store, n := range map[string]int64{"traces": tr.Bytes, "logs": lg.Bytes, "metrics": ms.Bytes} {
