@@ -400,7 +400,10 @@ func (u *Upload) Close() error {
 	if err != nil {
 		return err
 	}
-	_, _, err = u.c.read(u.ctx, request{method: http.MethodPost, bucket: u.bucket, key: u.key, query: url.Values{"uploadId": {u.id}}, body: b})
+	b, _, err = u.c.read(u.ctx, request{method: http.MethodPost, bucket: u.bucket, key: u.key, query: url.Values{"uploadId": {u.id}}, body: b})
+	if err == nil {
+		err = completed(b)
+	}
 	if errors.Is(err, ErrNotFound) {
 		// A retry after a lost answer finds the upload gone. The key is unique
 		// per upload, so an object there is ours.
@@ -408,7 +411,28 @@ func (u *Upload) Close() error {
 			return nil
 		}
 	}
+	// Without an answer the object may be there, and asking a store that does
+	// not answer once more would only take time.
+	if _, answered := errors.AsType[*Error](err); answered {
+		u.Abort()
+	}
 	return err
+}
+
+// completed reads the answer to the end of a multipart upload. S3 may send the
+// status 200 before it is done, and then an error in the body.
+func completed(body []byte) error {
+	var answer struct {
+		XMLName             xml.Name
+		Code, Message, ETag string
+	}
+	if err := xml.Unmarshal(body, &answer); err != nil {
+		return &Error{Status: http.StatusInternalServerError, Code: "MalformedXML", Message: err.Error()}
+	}
+	if answer.XMLName.Local == "Error" || answer.ETag == "" {
+		return &Error{Status: http.StatusInternalServerError, Code: answer.Code, Message: answer.Message}
+	}
+	return nil
 }
 
 // Abort gives up and removes the parts. It is safe after Close.

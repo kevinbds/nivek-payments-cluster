@@ -3,8 +3,10 @@ package s3
 import (
 	"context"
 	"errors"
+	"io"
 	"net/http"
 	"net/http/httptest"
+	"strings"
 	"testing"
 	"time"
 
@@ -61,6 +63,60 @@ func TestExpectedAnswersAreNotErrors(t *testing.T) {
 			if s.Status().Code != x.span {
 				t.Errorf("%s: the span is %v, want %v", name, s.Status().Code, x.span)
 			}
+		}
+	}
+}
+
+// The status of the answer that ends a multipart upload is not the result: S3
+// sends 200 while it is still working and reports a failure in the body.
+func TestUploadEndsWithTheBody(t *testing.T) {
+	const result = `<?xml version="1.0"?>` + "\n   " + `<CompleteMultipartUploadResult><ETag>"x-2"</ETag></CompleteMultipartUploadResult>`
+	for name, x := range map[string]struct {
+		status  int
+		body    string
+		want    string // in the error, "" for success
+		aborted bool
+	}{
+		"it worked":              {200, result, "", false},
+		"an error after the 200": {200, `<Error><Code>InternalError</Code><Message>try again</Message></Error>`, "s3: 500 InternalError: try again", true},
+		"a result without ETag":  {200, `<CompleteMultipartUploadResult/>`, "s3: 500", true},
+		"half an answer":         {200, result[:60], "s3: 500 MalformedXML", true},
+		"a part that is gone":    {400, `<Error><Code>InvalidPart</Code></Error>`, "s3: 400 InvalidPart", true},
+		"no answer":              {0, "", "context canceled", false},
+	} {
+		ctx, cancel := context.WithCancel(t.Context())
+		aborted := false
+		srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			switch {
+			case r.Method == http.MethodPut:
+				_, _ = io.Copy(io.Discard, r.Body)
+				w.Header().Set("ETag", `"x"`)
+			case r.Method == http.MethodDelete:
+				aborted = true
+				w.WriteHeader(http.StatusNoContent)
+			case r.URL.Query().Has("uploads"):
+				_, _ = io.WriteString(w, `<InitiateMultipartUploadResult><UploadId>1</UploadId></InitiateMultipartUploadResult>`)
+			case x.status == 0:
+				_, _ = io.Copy(io.Discard, r.Body)
+				cancel()
+				<-r.Context().Done()
+			default:
+				w.WriteHeader(x.status)
+				_, _ = io.WriteString(w, x.body)
+			}
+		}))
+		up := (&Client{Endpoint: srv.URL, HTTP: srv.Client()}).Create(ctx, "b", "k")
+		if _, err := up.Write(make([]byte, partSize+1)); err != nil {
+			t.Fatal(err)
+		}
+		err := up.Close()
+		srv.Close()
+		cancel()
+		if (err == nil) != (x.want == "") || err != nil && !strings.Contains(err.Error(), x.want) {
+			t.Errorf("%s: %v, want %q", name, err, x.want)
+		}
+		if aborted != x.aborted {
+			t.Errorf("%s: aborted is %v", name, aborted)
 		}
 	}
 }
