@@ -98,6 +98,9 @@ test('what a server must refuse', async () => {
   assert.equal(await status('GET / HTTP/1.1\r\nContent-Length: -1\r\n\r\n'), '400');
   assert.equal(await status('GET / HTTP/1.1\r\nBad Header: x\r\n\r\n'), '400');
   assert.equal(await status('GET / HTTP/1.1\r\n folded: x\r\n\r\n'), '400');
+  assert.equal(await status('GET / HTTP/1.1\r\nX(Bad): 1\r\n\r\n'), '400');
+  assert.equal(await status('GET / HTTP/1.1\r\nx: a\0b\r\n\r\n'), '400');
+  assert.equal(await status('GET / HTTP/1.1\r\nx: \u65e5\u672c\r\n\r\n'), '400');
   assert.equal(await status('GET / HTTP/1.1\r\nTransfer-Encoding: gzip\r\n\r\n'), '501');
   assert.equal(await status(`GET / HTTP/1.1\r\nx: ${'a'.repeat(70_000)}\r\n\r\n`), '431');
   assert.equal(handled, 0);
@@ -118,9 +121,23 @@ test('a header cut in any place is put together again', async () => {
   }
 });
 
+test('the path arrives as it was asked, and never becomes a host', async () => {
+  const { client, server } = pair();
+  serve(server, 8080, (req) => new Response(`${req.url.host} ${req.url.pathname}`));
+  const ask = async (target: string, host = 'db:8080') =>
+    /\r\n\r\n\w+\r\n(.*)\r\n/.exec(await raw(client, `GET ${target} HTTP/1.1\r\nHost: ${host}\r\nConnection: close\r\n\r\n`))?.[1];
+  assert.equal(await ask('/v1/tables'), 'db:8080 /v1/tables');
+  assert.equal(await ask('//v1/tables'), 'db:8080 //v1/tables');
+  assert.equal(await ask('http://other/v1/tables'), 'other /v1/tables');
+  assert.equal(await ask('/v1/tables', 'db/../x?y'), 'db /v1/tables');
+});
+
 test('100 Continue is sent only when the handler wants the body', async () => {
   const { client, server } = pair();
-  serve(server, 8080, async (req) => (req.url.pathname === '/no' ? new Response('no', { status: 403 }) : new Response(await req.text())));
+  serve(server, 8080, async (req) => {
+    if (req.url.pathname === '/no') return new Response('no', { status: 403 });
+    return new Response(req.url.pathname === '/echo' ? req.body : await req.text());
+  });
   const ask = async (path: string) => {
     const s = new Stream(await client.dial('server', 8080));
     await s.write(new TextEncoder().encode(`PUT ${path} HTTP/1.1\r\nHost: x\r\nExpect: 100-continue\r\nContent-Length: 4\r\n\r\n`));
@@ -129,6 +146,7 @@ test('100 Continue is sent only when the handler wants the body', async () => {
     return first.split('\r\n')[0];
   };
   assert.equal(await ask('/yes'), 'HTTP/1.1 100 Continue');
+  assert.equal(await ask('/echo'), 'HTTP/1.1 100 Continue', 'before the answer, never inside it');
   assert.match((await ask('/no'))!, /^HTTP\/1\.1 403/);
 });
 
@@ -202,7 +220,7 @@ test('a slow reader stops the server at one window', async () => {
 
 test('a body that fails half way is not a complete answer', async (t) => {
   const { client, server } = pair();
-  t.mock.method(console, 'error', () => {});
+  const { mock: log } = t.mock.method(console, 'error', () => {});
   serve(server, 8080, () => {
     let first = true;
     const body = new ReadableStream<Uint8Array>({
@@ -215,6 +233,56 @@ test('a body that fails half way is not a complete answer', async (t) => {
     return new Response(body);
   });
   await assert.rejects(request(client, 'server', '/').then((r) => r.text()));
+  assert.deepEqual(log.calls.map((c) => [c.arguments[0], (c.arguments[1] as Error).message]), [['GET / failed while answering:', 'disk on fire']]);
+});
+
+test('a handler that returns no Response is an error in the log and a 500', async (t) => {
+  const { client, server } = pair();
+  const { mock: log } = t.mock.method(console, 'error', () => {});
+  serve(server, 8080, () => 'text' as unknown as Response);
+  assert.equal((await request(client, 'server', '/')).status, 500);
+  assert.equal(log.callCount(), 1);
+});
+
+test('a client that leaves in the middle is not an error of the server', async (t) => {
+  const { client, server, closed } = pair();
+  const { mock: log } = t.mock.method(console, 'error', () => {});
+  serve(server, 8080, (req) => {
+    const body = made(10 * WINDOW);
+    if (req.url.pathname === '/plain') return new Response(body);
+    // What a request to a third pod does when it gets this signal.
+    return new Response(body.pipeThrough(new TransformStream(), { signal: req.signal }));
+  });
+  for (const path of ['/plain', '/signal']) {
+    const res = await request(client, 'server', path);
+    await res.body!.cancel();
+  }
+  await until(() => closed.server === 2);
+  assert.deepEqual(log.calls.map((c) => c.arguments), []);
+});
+
+test('an answer made of the request carries all of it', async () => {
+  const { client, server } = pair();
+  serve(server, 8080, (req) => new Response(req.url.pathname === '/piped' ? req.body.pipeThrough(new TransformStream()) : req.body));
+  for (const path of ['/', '/piped']) {
+    // The second is more than the server would drain.
+    for (const size of [5, 300_000]) {
+      const res = await request(client, 'server', path, { method: 'POST', body: made(size) });
+      assert.equal((await res.arrayBuffer()).byteLength, size, `${size} bytes to ${path}`);
+    }
+  }
+});
+
+test('a malformed body does not take the answer away', async () => {
+  const { client, server } = pair();
+  serve(server, 8080, async (req) => {
+    if (req.url.pathname === '/ignore') return new Response('ignored');
+    const read = await req.text().catch((err: Error) => err.message);
+    return new Response(read, { status: 400 });
+  });
+  const ask = (path: string) => raw(client, `POST ${path} HTTP/1.1\r\nHost: x\r\nTransfer-Encoding: chunked\r\n\r\nzz\r\n`, true);
+  assert.match(await ask('/read'), /^HTTP\/1\.1 400 [\s\S]*connection: close[\s\S]*bad chunk size/);
+  assert.match(await ask('/ignore'), /^HTTP\/1\.1 200 [\s\S]*connection: close[\s\S]*ignored/);
 });
 
 test('a file is sent as it is read, with its size and type', async () => {

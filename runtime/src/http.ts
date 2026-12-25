@@ -7,7 +7,7 @@
 // Bodies stream in both directions and nothing is read ahead of the consumer,
 // so the credit window of the connection is the only buffer.
 
-import { Stream } from './stream.ts';
+import { ConnReset, Stream } from './stream.ts';
 import type { PodNet } from './types.ts';
 
 const MAX_HEAD = 64 << 10;
@@ -148,7 +148,7 @@ export function serve(net: PodNet, port: number, handler: Handler): Server {
   const problem = net.listen(port, (conn, from) => {
     const stream = new Stream(conn);
     serveConnection(stream, from, handler)
-      .catch(() => {}) // The peer went away in the middle: nobody is left to tell.
+      .catch(() => {}) // Nobody is left to tell, and what broke in here is in the log.
       .finally(() => stream.close());
   });
   if (problem !== undefined) throw new Error(problem);
@@ -173,15 +173,12 @@ async function serveConnection(stream: Stream, from: string, handler: Handler): 
     const { method, url } = parsed;
     let reading = false;
     const expects = head.headers.get('expect')?.toLowerCase() === '100-continue';
-    const body = reader.body(
-      parsed.framing,
-      () => {},
-      async () => {
-        if (reading) return;
-        reading = true;
-        if (expects) await stream.write(encoder.encode('HTTP/1.1 100 Continue\r\n\r\n'));
-      },
-    );
+    const start = async (): Promise<void> => {
+      if (reading) return;
+      reading = true;
+      if (expects) await stream.write(encoder.encode('HTTP/1.1 100 Continue\r\n\r\n'));
+    };
+    const body = reader.body(parsed.framing, () => {}, start);
     const read = () => new Response(body);
     const req: ServerRequest = {
       method,
@@ -197,14 +194,24 @@ async function serveConnection(stream: Stream, from: string, handler: Handler): 
     let res: Response;
     try {
       res = await handler(req);
+      if (!(res instanceof Response)) throw new TypeError('the handler did not return a Response');
     } catch (err) {
       console.error(`${method} ${url.pathname} failed:`, err);
       res = new Response('internal error\n', { status: 500 });
     }
+    let drained = reader.idle;
+    // The answer may be made of the request. A body that is passed on as it is has no reader yet.
+    if (!drained && (body.locked || res.body === body)) await start();
     // A body nobody asked for never arrives when the client waits for 100 Continue.
-    const drained = reader.idle || (!(expects && !reading) && (await reader.drain()));
+    else if (!drained && (reading || !expects)) drained = await reader.drain();
     const keep = drained && head.headers.get('connection')?.toLowerCase() !== 'close' && head.start.endsWith('1.1');
-    await respond(stream, method, res, keep);
+    try {
+      await respond(stream, method, res, keep);
+    } catch (err) {
+      // A client may leave at any time. Whatever else ends an answer went wrong in here.
+      if (!(err instanceof ConnReset) && err !== gone.signal.reason) console.error(`${method} ${url.pathname} failed while answering:`, err);
+      throw err;
+    }
     if (!keep) return;
   }
 }
@@ -212,9 +219,12 @@ async function serveConnection(stream: Stream, from: string, handler: Handler): 
 function parseRequest(head: Head): { method: string; url: URL; framing: Framing } {
   const m = /^([!#$%&'*+.^_`|~\w-]+) (\S+) HTTP\/1\.[01]$/.exec(head.start);
   if (!m) throw new ProtocolError('bad request line');
+  const target = m[2] ?? '';
   let url: URL;
   try {
-    url = new URL(m[2] ?? '', `http://${head.headers.get('host') ?? 'localhost'}`);
+    const base = new URL(`http://${head.headers.get('host') ?? 'localhost'}`);
+    // Joined as text, because "//a/b" as a relative address would name the host a.
+    url = target.startsWith('/') ? new URL(base.origin + target) : new URL(target, base);
   } catch {
     throw new ProtocolError('bad request target');
   }
@@ -394,11 +404,16 @@ class Reader {
     );
   }
 
-  /** Reads what the handler left. False when it is too much to be worth it. */
+  /** Reads what the handler left. False when it is too much to be worth it, or when it is malformed. */
   async drain(): Promise<boolean> {
     let left = WORTH_DRAINING;
     while (this.#next) {
-      const chunk = await this.#next();
+      let chunk: Uint8Array | null;
+      try {
+        chunk = await this.#next();
+      } catch {
+        return false;
+      }
       if (!chunk) {
         this.#next = null;
         break;
@@ -492,7 +507,11 @@ function parseHeaders(lines: string[]): Headers {
     const colon = line.indexOf(':');
     // A space before the colon and folded lines are both refused, as RFC 9112 asks.
     if (colon <= 0 || /\s/.test(line.slice(0, colon))) throw new ProtocolError('bad header line');
-    headers.append(line.slice(0, colon), line.slice(colon + 1).trim());
+    try {
+      headers.append(line.slice(0, colon), line.slice(colon + 1).trim());
+    } catch {
+      throw new ProtocolError('bad header line'); // A character that no header may have.
+    }
   }
   return headers;
 }
