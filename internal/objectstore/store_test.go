@@ -251,6 +251,24 @@ func TestFailedSync(t *testing.T) {
 	}
 }
 
+// Two processes would sweep each other's blobs and overwrite each other's lines.
+func TestOneOwner(t *testing.T) {
+	dir := t.TempDir()
+	s := open(t, dir)
+	put(t, s, "a", "one")
+	if _, err := Open(dir); err == nil || !strings.Contains(err.Error(), dir+" is in use by another process") {
+		t.Fatalf("a second store opened the same directory: %v", err)
+	}
+	put(t, s, "b", "two")
+	if err := s.Close(); err != nil {
+		t.Fatal(err)
+	}
+	s = open(t, dir)
+	if a, b := content(t, s, "a"), content(t, s, "b"); a != "one" || b != "two" {
+		t.Fatalf("a = %q, b = %q", a, b)
+	}
+}
+
 func TestJournalCompaction(t *testing.T) {
 	dir := t.TempDir()
 	s := open(t, dir)

@@ -79,9 +79,10 @@ var (
 //
 // A blob is written and fsynced before the journal names it, so a crash leaves
 // at most blobs that nobody names, removed by the next Open. One process owns
-// the directory.
+// the directory, and a second one cannot open it.
 type Store struct {
-	dir string
+	dir  string
+	lock io.Closer
 
 	// commit orders writers: check the condition, append to the journal, apply.
 	// Readers never wait for it.
@@ -97,11 +98,20 @@ type Store struct {
 }
 
 // Open recovers the state left by the previous process.
-func Open(dir string) (*Store, error) {
+func Open(dir string) (_ *Store, err error) {
 	if err := os.MkdirAll(filepath.Join(dir, "blobs"), 0o755); err != nil {
 		return nil, err
 	}
-	s := &Store{dir: dir, buckets: map[string]*bucket{}, uploads: map[string]*upload{}, pins: map[string]int{}, doomed: map[string]bool{}}
+	lock, err := lockDir(dir)
+	if err != nil {
+		return nil, err
+	}
+	defer func() {
+		if err != nil {
+			_ = lock.Close()
+		}
+	}()
+	s := &Store{dir: dir, lock: lock, buckets: map[string]*bucket{}, uploads: map[string]*upload{}, pins: map[string]int{}, doomed: map[string]bool{}}
 	records := 0
 	j, err := openJournal(filepath.Join(dir, "index.log"), func(rec record) error {
 		records++
@@ -153,7 +163,7 @@ func (s *Store) Close() error {
 	s.commit.Lock()
 	defer s.commit.Unlock()
 	s.journal.broken = os.ErrClosed
-	return s.journal.close()
+	return errors.Join(s.journal.close(), s.lock.Close())
 }
 
 // apply changes the state in memory. It returns blobs that lost their owner.
