@@ -6,6 +6,7 @@ import (
 	"cmp"
 	"compress/gzip"
 	"context"
+	"encoding/binary"
 	"encoding/json"
 	"fmt"
 	"io"
@@ -19,6 +20,7 @@ import (
 	"slices"
 	"strconv"
 	"strings"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -590,17 +592,21 @@ func TestEmptyMessagesAreCounted(t *testing.T) {
 	}
 	attributes := bytes.Repeat(field(9, nil), maxBody/2-100)
 	list := strings.TrimSuffix(strings.Repeat("{},", maxBody/3-100), ",")
+	// A list of small numbers takes eight times its size: ExponentialHistogram,
+	// data_points, positive, bucket_counts.
+	numbers := field(10, field(1, field(8, field(2, make([]byte, maxBody-100)))))
 	for _, tc := range []struct {
-		name, contentType string
-		body              []byte
+		name, path, contentType string
+		body                    []byte
 	}{
-		{"protobuf", typeProtobuf, field(1, field(2, field(2, attributes)))},
-		{"JSON", typeJSON, []byte(`{"resourceSpans":[{"scopeSpans":[{"spans":[{"attributes":[` + list + `]}]}]}]}`)},
+		{"protobuf", "/v1/traces", typeProtobuf, field(1, field(2, field(2, attributes)))},
+		{"numbers", "/v1/metrics", typeProtobuf, field(1, field(2, field(2, numbers)))},
+		{"JSON", "/v1/traces", typeJSON, []byte(`{"resourceSpans":[{"scopeSpans":[{"spans":[{"attributes":[` + list + `]}]}]}]}`)},
 	} {
 		body := zip(t, tc.body)
 		var before, after runtime.MemStats
 		runtime.ReadMemStats(&before)
-		if res, answer := l.post("/v1/traces", tc.contentType, "gzip", body); res.StatusCode != 413 {
+		if res, answer := l.post(tc.path, tc.contentType, "gzip", body); res.StatusCode != 413 {
 			t.Errorf("%s: %s %.200s", tc.name, res.Status, answer)
 		}
 		runtime.ReadMemStats(&after)
@@ -621,7 +627,8 @@ func TestEmptyMessagesAreCounted(t *testing.T) {
 	batch := spans.ResourceSpans[0].ScopeSpans[0]
 	for range 8_192 { // what an OpenTelemetry Collector sends by default
 		batch.Spans = append(batch.Spans, &tracepb.Span{TraceId: append(make([]byte, 15), 2), SpanId: append(make([]byte, 7), 2), Name: "work",
-			Attributes: attrs("http.request.method", "POST", "http.route", "/v1/payments", "db.system.name", "postgresql", "db.query.text", strings.Repeat("select ", 20))})
+			Attributes: attrs("http.request.method", "POST", "http.route", "/v1/payments", "db.system.name", "postgresql", "db.query.text", strings.Repeat("select ", 20),
+				"payment.id", "1", "url.scheme", "http", "server.address", "api", "server.port", "8080", "code.file.path", "server.go")})
 	}
 	body, err := proto.Marshal(spans)
 	if err != nil {
@@ -629,6 +636,29 @@ func TestEmptyMessagesAreCounted(t *testing.T) {
 	}
 	if res, _ := l.post("/v1/traces", typeProtobuf, "", body); res.StatusCode != 200 {
 		t.Errorf("a large batch of ordinary spans: %s", res.Status)
+	}
+}
+
+// In one piece it would keep the only thread of the browser, and the garbage of
+// all of it.
+func TestLargeRequestIsStoredInParts(t *testing.T) {
+	var looks atomic.Int64 // the store asks for the time once for each part
+	l := newLab(t, Config{Now: func() time.Time { looks.Add(1); return time.Now() }})
+	in := span(1, "api")
+	batch := in.ResourceSpans[0].ScopeSpans[0]
+	for i := range 9_999 {
+		batch.Spans = append(batch.Spans, &tracepb.Span{TraceId: binary.BigEndian.AppendUint64(make([]byte, 8), uint64(i+2)), SpanId: []byte("12345678")})
+	}
+	body, err := proto.Marshal(in)
+	if err != nil {
+		t.Fatal(err)
+	}
+	looks.Store(0)
+	if res, _ := l.post("/v1/traces", typeProtobuf, "", body); res.StatusCode != 200 || l.s.traces.Stats().Spans != 10_000 {
+		t.Fatalf("%s, %+v", res.Status, l.s.traces.Stats())
+	}
+	if n := looks.Load(); n < 10 {
+		t.Errorf("stored in %d parts", n)
 	}
 }
 

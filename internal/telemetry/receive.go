@@ -30,12 +30,13 @@ import (
 const (
 	maxCompressed = 4 << 20
 	maxBody       = 4 << 20
-	// An empty span takes two bytes in a request and 300 in memory. A batch of
+	// An empty span takes two bytes in a request and 500 in memory. A batch of
 	// 8192 spans with nine attributes each stays below this.
 	maxDecoded = 24 << 20
-	// A message takes about this much, with its place in a list.
-	messageCost = 48
-	fieldCost   = 16
+	// A message takes about this much: as it came, as it stays, and its place in
+	// a list or an index.
+	messageCost = 72
+	fieldCost   = 30
 	// Larger ones than this are decoded one at a time.
 	largeDecoded = maxDecoded / 8
 	// How many requests are read and decoded at a time, and how long the others
@@ -66,8 +67,14 @@ func (s *Server) receiveTraces(w http.ResponseWriter, r *http.Request) {
 		}
 		var d model.Decoder
 		spans, invalid := d.Spans(in.ResourceSpans)
-		// Spans of a trace that was sampled out are not an error of the sender.
-		tooLarge := s.traces.Add(spans)[traces.DiscardTooLarge]
+		tooLarge := 0
+		// A request may bring more traces than fit. The store makes room after each
+		// part, and with one thread the garbage waits until somebody lets go of it.
+		for part := range slices.Chunk(spans, 1_000) {
+			// Spans of a trace that was sampled out are not an error of the sender.
+			tooLarge += s.traces.Add(part)[traces.DiscardTooLarge]
+			runtime.Gosched()
+		}
 		s.hub.spans(spans)
 		out := &collectortrace.ExportTraceServiceResponse{}
 		if invalid+tooLarge > 0 {
@@ -205,23 +212,32 @@ func (s *Server) decode(w http.ResponseWriter, r *http.Request, contentType stri
 	return store(isJSON), nil
 }
 
-// decodedSize estimates the memory of the messages in a request before they take
-// it. It may stop at maxDecoded.
+// decodedSize estimates the memory that the messages and lists in a request are
+// going to take. It may stop at maxDecoded.
 func decodedSize(data []byte, isJSON bool, d protoreflect.MessageDescriptor) int {
 	switch {
 	case len(data) <= 32<<10:
 		return 0 // small in any case
 	case isJSON:
 		// Without looking inside, each may be the largest: a span.
-		return bytes.Count(data, []byte("{")) * (messageCost + 16*fieldCost)
+		return bytes.Count(data, []byte("{"))*(messageCost+16*fieldCost) + bytes.Count(data, []byte(","))*fieldCost
 	default:
 		return maxDecoded - room(data, d, maxDecoded, protowire.DefaultRecursionLimit)
 	}
 }
 
-// room is what is left after the messages inside data, and below zero when they
-// do not fit. What the decoder refuses, like nesting deeper than depth, ends the
-// count.
+// messageSize counts the alternatives of a oneof once, because only one is there.
+func messageSize(d protoreflect.MessageDescriptor) int {
+	n := d.Fields().Len()
+	for i := range d.Oneofs().Len() {
+		n -= d.Oneofs().Get(i).Fields().Len() - 1
+	}
+	return messageCost + fieldCost*n
+}
+
+// room is what is left after the messages and lists inside data, and below zero
+// when they do not fit. What the decoder refuses, like nesting deeper than depth,
+// ends the count.
 func room(data []byte, d protoreflect.MessageDescriptor, left, depth int) int {
 	fields := d.Fields()
 	for len(data) > 0 && left >= 0 && depth > 0 {
@@ -233,11 +249,15 @@ func room(data []byte, d protoreflect.MessageDescriptor, left, depth int) int {
 		if n = protowire.ConsumeFieldValue(num, typ, data); n < 0 {
 			return left
 		}
-		if typ == protowire.BytesType {
-			if f := fields.ByNumber(num); f != nil && f.Message() != nil {
-				inside, _ := protowire.ConsumeBytes(data)
-				left = room(inside, f.Message(), left-messageCost-fieldCost*f.Message().Fields().Len(), depth-1)
-			}
+		f := fields.ByNumber(num)
+		switch {
+		case f == nil:
+		case f.Message() != nil && typ == protowire.BytesType:
+			inside, _ := protowire.ConsumeBytes(data)
+			left = room(inside, f.Message(), left-messageSize(f.Message()), depth-1)
+		case f.IsList() && f.Kind() != protoreflect.Fixed64Kind && f.Kind() != protoreflect.DoubleKind:
+			// Every byte may be a number or an empty text.
+			left -= fieldCost * n
 		}
 		data = data[n:]
 	}

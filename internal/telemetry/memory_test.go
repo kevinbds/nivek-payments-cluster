@@ -26,7 +26,6 @@ import (
 	metricspb "go.opentelemetry.io/proto/slim/otlp/metrics/v1"
 	resourcepb "go.opentelemetry.io/proto/slim/otlp/resource/v1"
 	tracepb "go.opentelemetry.io/proto/slim/otlp/trace/v1"
-	"google.golang.org/protobuf/encoding/protowire"
 	"google.golang.org/protobuf/proto"
 )
 
@@ -180,21 +179,30 @@ func TestDefaultBudgetFitsThePod(t *testing.T) {
 	}
 	wg.Wait()
 	answered := peak()
-	// The requests that grow most, as many as may come at a time.
-	d := (&collectortrace.ExportTraceServiceRequest{}).ProtoReflect().Descriptor()
-	field := func(num protowire.Number, v []byte) []byte {
-		return protowire.AppendBytes(protowire.AppendTag(nil, num, protowire.BytesType), v)
+	// The requests that grow most, as many as may come at a time: every span is as
+	// small as it can be and a trace of its own.
+	var dense [parallelReceives][]byte
+	for i := range dense {
+		spans := make([]*tracepb.Span, (maxDecoded-1_000)/messageSize((&tracepb.Span{}).ProtoReflect().Descriptor()))
+		for i := range spans {
+			spans[i] = &tracepb.Span{TraceId: id(16), SpanId: id(8)}
+		}
+		in := &collectortrace.ExportTraceServiceRequest{ResourceSpans: []*tracepb.ResourceSpans{{ScopeSpans: []*tracepb.ScopeSpans{{Spans: spans}}}}}
+		body, err := proto.Marshal(in)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if size := decodedSize(body, false, in.ProtoReflect().Descriptor()); size > maxDecoded || size < maxDecoded*9/10 {
+			t.Fatalf("not the densest request: %d", size)
+		}
+		dense[i] = zip(t, body)
 	}
-	spans := bytes.Repeat(field(2, nil), (maxDecoded-1_000)/(messageCost+fieldCost*(&tracepb.Span{}).ProtoReflect().Descriptor().Fields().Len()))
-	dense := field(1, field(2, spans))
-	if size := decodedSize(dense, false, d); size > maxDecoded || size < maxDecoded*9/10 {
-		t.Fatalf("not the densest request: %d", size)
-	}
-	for range parallelReceives {
+	for _, body := range dense {
 		wg.Go(func() {
 			w := &sink{header: http.Header{}}
-			r := httptest.NewRequest(http.MethodPost, "/v1/traces", bytes.NewReader(dense))
+			r := httptest.NewRequest(http.MethodPost, "/v1/traces", bytes.NewReader(body))
 			r.Header.Set("Content-Type", typeProtobuf)
+			r.Header.Set("Content-Encoding", "gzip")
 			if otlp.ServeHTTP(w, r); w.code != 200 {
 				t.Errorf("a dense request: status %d", w.code)
 			}
