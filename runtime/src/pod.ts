@@ -101,7 +101,7 @@ class Lines {
   }
 
   line(text: string): void {
-    post({ t: 'log', stream: this.#stream, line: text });
+    for (let at = 0; at === 0 || at < text.length; at += MAX_LINE) post({ t: 'log', stream: this.#stream, line: text.slice(at, at + MAX_LINE) });
   }
 
   flush(): void {
@@ -127,11 +127,7 @@ function crash(reason: unknown): void {
   if (exiting) return;
   const text = reason instanceof Error ? (reason.stack ?? String(reason)) : String(reason);
   for (const l of text.split('\n')) out.stderr.line(l);
-  exit(1, limiter?.refused === true || isOutOfMemory(text));
-}
-
-function isOutOfMemory(text: string): boolean {
-  return /out of memory|cannot allocate memory/i.test(text);
+  exit(1, limiter?.refused === true || /out of memory|cannot allocate memory/i.test(text));
 }
 
 // ---- memory
@@ -160,10 +156,17 @@ async function runGo(spec: PodSpec, { module, pages }: Program & { kind: 'go' })
   const files = new FileSystem();
   if (spec.volume) files.mount(spec.volume.path, await openVolume(spec.volume.name, (m) => out.stderr.line(m)));
 
-  let fatal = '';
+  let oom = false;
+  /** The line that the runtime is printing. It comes in pieces. */
+  let printing = '';
   const output: Output = (stream, bytes, runtime) => {
     // Only the runtime prints through this door, so a log line cannot fake it.
-    if (runtime) fatal = (fatal + new TextDecoder().decode(bytes)).slice(-4096);
+    if (runtime && !oom) {
+      const lines = (printing + new TextDecoder().decode(bytes)).split('\n');
+      // The reason comes first. The stack of every goroutine follows, and in a server that is long.
+      oom = lines.some((l) => /^fatal error: .*(out of memory|cannot allocate memory)/.test(l));
+      printing = lines.at(-1)?.slice(0, MAX_LINE) ?? '';
+    }
     out[stream].write(bytes);
   };
   // Set before wasm_exec.js loads, which otherwise installs versions that always fail.
@@ -209,7 +212,7 @@ async function runGo(spec: PodSpec, { module, pages }: Program & { kind: 'go' })
   post({ t: 'started' });
   watchUsage(() => memory.buffer.byteLength);
   await go.run(instance);
-  exit(code, code === 2 && isOutOfMemory(fatal));
+  exit(code, code === 2 && oom);
 }
 
 // ---- JavaScript

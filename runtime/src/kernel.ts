@@ -12,6 +12,8 @@ const PAGE = 'page';
 const RESTART_MIN = 200;
 const RESTART_MAX = 10_000;
 const STABLE = 30_000;
+/** The longest delay of a timer, about 24 days. A longer one would fire at once. */
+const MAX_DELAY = 2 ** 31 - 1;
 
 /** Someone with a side of a connection: a pod or the page. */
 interface Peer {
@@ -164,7 +166,7 @@ class Kernel {
     if (deadline < pod.deadline) {
       pod.deadline = deadline;
       clearTimeout(pod.killer);
-      pod.killer = setTimeout(() => this.#end(pod, 137, 'Killed'), graceMs);
+      pod.killer = setTimeout(() => this.#end(pod, 137, 'Killed'), Math.min(graceMs, MAX_DELAY));
     }
     if (!asked) pod.send({ t: 'stop' });
   }

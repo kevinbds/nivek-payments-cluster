@@ -14,10 +14,12 @@ describe('pod lifecycle', () => {
   });
   after(() => b?.close());
 
-  test('a pod over its memory limit is OOMKilled', async () => {
-    const { reason, code, log } = await b.run({ name: 'hog', image: 'hog', args: ['memory'], memoryMiB: 48 });
-    assert.deepEqual([reason, code], ['OOMKilled', 137], log.slice(0, 500));
-    assert.match(log, /fatal error: .*out of memory/);
+  test('a pod over its memory limit is OOMKilled, however many goroutines it has', async () => {
+    for (const how of ['parked', 'memory']) {
+      const { reason, code, log } = await b.run({ name: 'hog', image: 'hog', args: [how], memoryMiB: 48 });
+      assert.deepEqual([reason, code], ['OOMKilled', 137], log.slice(0, 500));
+      assert.match(log, /fatal error: .*out of memory/);
+    }
     const peak = await b.page.evaluate(() => Math.max(...events.flatMap((e) => (e.pod === 'hog' && e.type === 'usage' ? [e.memoryBytes!] : []))));
     assert.ok(peak > 40 << 20 && peak <= 48 << 20, `peak of ${peak >> 20} MiB with a limit of 48`);
   });
@@ -115,10 +117,10 @@ describe('pod lifecycle', () => {
       const longer = await timed(b.stopPod('go', '30s'), 'go');
       assert.equal(longer.reason, 'Killed');
       await start('go', { image: 'network', args: ['stop', 'stubborn'] });
-      await b.stopPod('go', '30s');
+      await b.stopPod('go', '720h'); // More than a timer can count.
       const shorter = await timed(b.stopPod('go', '300ms'), 'go');
       assert.deepEqual([shorter.reason, shorter.log], ['Killed', 'waiting\nasked to stop']);
-      assert.ok(longer.ms < 20_000 && shorter.ms < 20_000);
+      assert.ok(longer.ms < 20_000 && shorter.ms >= 300 && shorter.ms < 20_000, `${longer.ms} and ${shorter.ms} ms`);
     });
   });
 
@@ -154,6 +156,7 @@ describe('pod lifecycle', () => {
       assert.deepEqual(JSON.parse(res.text), { method: 'POST', query: 'pod', body: 'a body', from: 'page', greeting: 'hello' });
       assert.equal(res.headers['x-served-by'], 'script');
       assert.equal((await b.fetch('script.pod', '/asset')).text, 'from a file next to the image\n');
+      assert.equal((await b.fetch('script.pod', '/echo', { method: 'POST', body: 'x'.repeat(300_000) })).text.length, 300_000);
       assert.equal((await b.fetch('script.pod', '/throw')).status, 500);
       await b.line('script', 'on purpose');
       await b.kill('script');
@@ -164,6 +167,13 @@ describe('pod lifecycle', () => {
       assert.equal(code, 0, log);
       assert.match(log, /^asset big\.bin is split: use fetchAsset$/m);
       assert.match(log, /^22020096 bytes, intact$/m);
+    });
+
+    test('have their long lines cut', async () => {
+      await b.run({ name: 'script', image: 'script', args: ['long-line'] });
+      const lines = await b.page.evaluate(() => events.flatMap((e) => (e.pod === 'script' && e.type === 'log' ? [e.line!] : [])));
+      assert.deepEqual(lines.map((l) => l.length), [16384, 16384, 8192]);
+      assert.equal(lines.join(''), '0123456789'.repeat(4096));
     });
 
     test('exit when run ends, and fail when it throws', async () => {

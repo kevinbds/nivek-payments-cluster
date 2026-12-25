@@ -11,6 +11,11 @@ var kept [][]byte
 
 func main() {
 	switch os.Args[1] {
+	case "parked": // Like a server, where the reason of a crash is far from the end of what it prints.
+		for range 50 {
+			go func() { select {} }()
+		}
+		fallthrough
 	case "memory":
 		for {
 			b := make([]byte, 1<<20)

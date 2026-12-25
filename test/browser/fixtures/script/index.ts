@@ -24,6 +24,9 @@ export const run: JsPodMain = async (ctx) => {
       console.log(`${words.byteLength} bytes, ${words.every((w, i) => w === i) ? 'intact' : 'mixed up'}`);
       return;
     }
+    case 'long-line':
+      ctx.log('0123456789'.repeat(4096));
+      return;
     case 'hog': {
       const memory = new WebAssembly.Memory({ initial: 16 });
       for (;;) {
@@ -42,6 +45,7 @@ export const run: JsPodMain = async (ctx) => {
     case 'serve':
       serve(ctx.net, 8080, async (req) => {
         if (req.url.pathname === '/throw') throw new Error('on purpose');
+        if (req.url.pathname === '/echo') return new Response(req.body);
         if (req.url.pathname === '/asset') return new Response((await fetch(ctx.asset('files/asset.txt'))).body);
         const answer = {
           method: req.method,
