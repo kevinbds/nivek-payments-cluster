@@ -40,9 +40,10 @@ export function rowsWithin(batch: RecordBatch, bytes: number): number {
 }
 
 /** The bytes of the values from one row of a column to another, exclusive. */
-function sizeOf({ valueOffsets: at, values, children, length }: Data, from: number, to: number): number {
+function sizeOf({ type, valueOffsets: at, values, children, length }: Data, from: number, to: number): number {
   // Texts and lists of any length say where each row starts. The other types take the same for every row.
   if (at) [from, to] = [at[from] ?? 0, at[to] ?? 0];
+  else if (DataType.isFixedSizeList(type)) [from, to] = [from * type.listSize, to * type.listSize];
   if (children.length > 0) return children.reduce((sum, child) => sum + sizeOf(child, from, to), 0);
   return values && length > 0 ? (to - from) * (at ? 1 : values.byteLength / length) : 0;
 }

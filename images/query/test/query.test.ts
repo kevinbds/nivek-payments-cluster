@@ -412,6 +412,10 @@ describe('query', () => {
     assert.deepEqual([uneven.rows, uneven.truncated], [[['y'], ['y'], ['y']], true]);
     const single = await pod.query("select [repeat('x', 40000000)]");
     assert.deepEqual([single.status, single.error?.code], [413, 'out_of_memory']);
+    // An array of a fixed length only has a form in Arrow.
+    const sql = 'select range(i, i + 1000)::bigint[1000] from range(5000) t(i)';
+    const res = await fetch(`${pod.url}/v1/query`, { method: 'POST', headers: { accept: 'application/vnd.apache.arrow.stream' }, body: JSON.stringify({ sql, max_rows: 5000 }) });
+    assert.equal(tableFromIPC(await res.arrayBuffer()).numRows, Math.floor((32 << 20) / 8000));
   });
 
   test('Arrow has the same rows', async () => {
