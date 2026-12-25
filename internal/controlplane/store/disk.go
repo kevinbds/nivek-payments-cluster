@@ -60,6 +60,10 @@ func openDisk(dir string, into *snapshot) (*disk, error) {
 	var best []byte
 	var broken error
 	for slot := range uint64(2) {
+		// A file keeps the mode it was created with.
+		if err := os.Chmod(d.file(slot), 0o600); err != nil && !errors.Is(err, fs.ErrNotExist) {
+			return nil, err
+		}
 		h, body, err := readState(d.file(slot))
 		switch {
 		case errors.Is(err, fs.ErrNotExist):
@@ -113,7 +117,9 @@ func (d *disk) write(body []byte) error {
 	if err != nil {
 		return err
 	}
-	f, err := os.Create(d.file(d.turn + 1))
+	// Only for this user: the manifests have the variables of the pods, and
+	// those may be secrets.
+	f, err := os.OpenFile(d.file(d.turn+1), os.O_WRONLY|os.O_CREATE|os.O_TRUNC, 0o600)
 	if err != nil {
 		return err
 	}

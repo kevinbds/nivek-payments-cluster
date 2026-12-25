@@ -609,6 +609,22 @@ func (c *cluster) refused(env ...string) string {
 	return string(out)
 }
 
+func TestSecondControlPlaneLeavesThePodsAlone(t *testing.T) {
+	c := newCluster(t)
+	c.apply(options{name: "web", version: "v1", replicas: 1})
+	c.ready("web", 1)
+	pids := c.processes()
+	if out := c.refused("CONTROL_PLANE_PORT=" + strconv.Itoa(freePort(t))); !strings.Contains(out, "another control plane uses") {
+		t.Errorf("output %s", out)
+	}
+	if now := c.processes(); !slices.Equal(now, pids) {
+		t.Errorf("processes %v became %v", pids, now)
+	}
+	if p := c.ready("web", 1)[0]; p.Restarts != 0 {
+		t.Errorf("%d restarts", p.Restarts)
+	}
+}
+
 func TestTakenPortDoesNotEndThePods(t *testing.T) {
 	c := newCluster(t)
 	c.apply(options{name: "web", version: "v1", replicas: 1})

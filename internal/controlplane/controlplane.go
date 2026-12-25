@@ -64,15 +64,16 @@ func run(ctx context.Context, args []string) error {
 		return err
 	}
 	dir := platform.Env("STATE_DIR", "/data")
-	state, err := store.Open(dir)
-	if err != nil {
-		return err
-	}
+	// First, because it refuses a directory that another control plane uses.
 	pods, closeHost, err := newHost(dir)
 	if err != nil {
 		return err
 	}
 	defer closeHost()
+	state, err := store.Open(dir)
+	if err != nil {
+		return err
+	}
 	// Before the pods of an earlier control plane are taken over: closeHost ends
 	// them, and a port that is in use is no reason for that.
 	ln, err := listen(port)

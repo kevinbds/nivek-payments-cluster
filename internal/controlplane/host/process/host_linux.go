@@ -40,6 +40,7 @@ type Host struct {
 	dir    string // absolute, with pods/ and volumes/
 	images string // directory with one executable per image
 	subnet byte   // 127.<subnet>.0.0/16
+	lock   *os.File
 
 	emit func(host.Event)
 	wg   sync.WaitGroup
@@ -69,18 +70,28 @@ func New(dir, images string) (*Host, error) {
 		return nil, err
 	}
 	for _, d := range []string{"pods", "volumes"} {
-		if err := os.MkdirAll(filepath.Join(dir, d), 0o755); err != nil {
+		if err := os.MkdirAll(filepath.Join(dir, d), 0o700); err != nil {
 			return nil, err
 		}
+	}
+	// The files have the variables of the pods, and those may be secrets. The
+	// directory may be there from before, with another mode.
+	if err := os.Chmod(dir, 0o700); err != nil {
+		return nil, err
+	}
+	lock, err := lockDir(dir)
+	if err != nil {
+		return nil, err
 	}
 	// Two clusters on one machine should not meet on the same addresses.
 	sum := fnv.New32a()
 	_, _ = sum.Write([]byte(dir))
-	h := &Host{dir: dir, images: images, subnet: byte(16 + sum.Sum32()%224), pods: map[string]*pod{}, services: map[string]*proxy{}}
+	h := &Host{dir: dir, images: images, lock: lock, subnet: byte(16 + sum.Sum32()%224), pods: map[string]*pod{}, services: map[string]*proxy{}}
 	addresses := map[string]string{}
 	if b, err := os.ReadFile(h.addressFile()); err == nil {
 		// Pods that are still running have these in their environment.
 		if err := json.Unmarshal(b, &addresses); err != nil {
+			_ = lock.Close()
 			return nil, fmt.Errorf("%s: %w", h.addressFile(), err)
 		}
 	}
@@ -88,6 +99,21 @@ func New(dir, images string) (*Host, error) {
 		h.services[name] = newProxy(ip)
 	}
 	return h, nil
+}
+
+// lockDir keeps a second control plane away: it would adopt the pods of the
+// first one and end them when it stops. The kernel drops the lock with the
+// process, however it ends, and pods do not inherit the file.
+func lockDir(dir string) (*os.File, error) {
+	f, err := os.OpenFile(filepath.Join(dir, "lock"), os.O_RDWR|os.O_CREATE, 0o600)
+	if err != nil {
+		return nil, err
+	}
+	if err := syscall.Flock(int(f.Fd()), syscall.LOCK_EX|syscall.LOCK_NB); err != nil {
+		_ = f.Close()
+		return nil, fmt.Errorf("another control plane uses %s: %w", dir, err)
+	}
+	return f, nil
 }
 
 func (h *Host) addressFile() string           { return filepath.Join(h.dir, "services.json") }
@@ -378,4 +404,5 @@ func (h *Host) Close() {
 		h.Terminate(name, 5*time.Second)
 	}
 	h.wg.Wait()
+	_ = h.lock.Close()
 }

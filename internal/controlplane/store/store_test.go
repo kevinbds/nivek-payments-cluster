@@ -147,6 +147,40 @@ func TestDamagedVolumeIsAnError(t *testing.T) {
 	}
 }
 
+func TestStateIsPrivate(t *testing.T) {
+	dir := t.TempDir()
+	mode := func(file string) os.FileMode {
+		t.Helper()
+		info, err := os.Stat(filepath.Join(dir, file))
+		if err != nil {
+			t.Fatal(err)
+		}
+		return info.Mode().Perm()
+	}
+	s := mustOpen(t, dir)
+	for _, name := range []string{"a", "b"} {
+		addPod(t, s, name)
+		if err := s.Flush(); err != nil {
+			t.Fatal(err)
+		}
+	}
+	files := []string{"state-0.json", "state-1.json"}
+	for _, f := range files {
+		if m := mode(f); m != 0o600 {
+			t.Errorf("new %s: %o", f, m)
+		}
+		if err := os.Chmod(filepath.Join(dir, f), 0o644); err != nil {
+			t.Fatal(err)
+		}
+	}
+	mustOpen(t, dir)
+	for _, f := range files {
+		if m := mode(f); m != 0o600 {
+			t.Errorf("%s from before: %o", f, m)
+		}
+	}
+}
+
 func TestWriteErrorIsReported(t *testing.T) {
 	dir := filepath.Join(t.TempDir(), "volume")
 	s := mustOpen(t, dir)

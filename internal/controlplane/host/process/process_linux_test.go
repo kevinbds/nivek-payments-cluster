@@ -61,3 +61,26 @@ func TestRelativeImagesDirectory(t *testing.T) {
 		t.Error(err)
 	}
 }
+
+func TestOneHostForADirectory(t *testing.T) {
+	dir := t.TempDir()
+	if err := os.Chmod(dir, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	h, err := New(dir, dir)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if info, err := os.Stat(dir); err != nil || info.Mode().Perm() != 0o700 {
+		t.Errorf("other users can look into the pods: %v, %v", info.Mode(), err)
+	}
+	if _, err := New(dir, dir); err == nil || !strings.Contains(err.Error(), "another control plane uses "+dir) {
+		t.Errorf("a second one: %v", err)
+	}
+	h.Close()
+	again, err := New(dir, dir)
+	if err != nil {
+		t.Fatalf("after the first one ended: %v", err)
+	}
+	again.Close()
+}
