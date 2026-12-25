@@ -3,7 +3,8 @@
 //   node images/query/node.ts <folder with duckdb.wasm and the extensions>
 //
 // PORT is the port to listen on, default 8080. SHUTDOWN_DELAY, such as 3s or 500ms, is how long the pod still answers after
-// SIGTERM, with /readyz failing: on Kubernetes new requests arrive for a moment. config.ts lists the rest.
+// SIGTERM, with /readyz failing: on Kubernetes new requests arrive for a moment. All pods get the same value, so it has
+// the form that the Go services read. config.ts lists the rest.
 
 import './as-browser.ts';
 import { createServer, type IncomingMessage, type ServerResponse } from 'node:http';
@@ -22,9 +23,9 @@ const MAX_BODY = 4 << 20;
 
 const [folder] = process.argv.slice(2);
 if (!folder) throw new Error('usage: node node.ts <folder with the files of the image>');
-const delay = /^(\d+)(m?s)$/.exec(process.env['SHUTDOWN_DELAY'] || '0s');
-if (!delay) throw new Error(`SHUTDOWN_DELAY must be a time such as 3s or 500ms, not ${process.env['SHUTDOWN_DELAY']}`);
-const delayMs = Number(delay[1]) * (delay[2] === 's' ? 1000 : 1);
+const delay = process.env['SHUTDOWN_DELAY'] || '0';
+if (!/^(0|(\d+(\.\d+)?(ms|s|m))+)$/.test(delay)) throw new Error(`SHUTDOWN_DELAY must be a time such as 3s or 500ms, not ${delay}`);
+const delayMs = [...delay.matchAll(/([\d.]+)(ms|s|m)/g)].reduce((sum, [, n, unit]) => sum + Number(n) * (unit === 'ms' ? 1 : unit === 's' ? 1000 : 60_000), 0);
 
 let engine: Engine | null = null;
 let stopping = false;
@@ -85,6 +86,8 @@ function close(code: number): void {
 engine.died.catch((err: Error) => {
   log(err.message);
   close(1);
+  // Every query has its answer now, so a client that keeps its connection busy must not hold the restart.
+  setTimeout(() => process.exit(1), 2000);
 });
 for (const signal of ['SIGTERM', 'SIGINT'] as const) {
   process.once(signal, () => {

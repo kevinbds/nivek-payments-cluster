@@ -6,7 +6,7 @@ import assert from 'node:assert/strict';
 import { execFile, spawn, type ChildProcess } from 'node:child_process';
 import { cp, mkdir, readFile, rename } from 'node:fs/promises';
 import { createServer, request as forward, type IncomingMessage, type Server, type ServerResponse } from 'node:http';
-import type { AddressInfo } from 'node:net';
+import { connect, type AddressInfo } from 'node:net';
 import path from 'node:path';
 import { createInterface } from 'node:readline';
 import { after, before, describe, test } from 'node:test';
@@ -484,7 +484,7 @@ describe('query with files and an object store that fail', () => {
   let pod: Pod;
   before(async () => {
     await cp(path.join(work, 'assets'), assets, { recursive: true });
-    pod = await Pod.start(['-rows', '12000', '-files', '12', '-days', '12'], { SHUTDOWN_DELAY: '1s' }, assets);
+    pod = await Pod.start(['-rows', '12000', '-files', '12', '-days', '12'], { SHUTDOWN_DELAY: '0.5s500ms' }, assets);
   });
   after(() => pod?.close());
 
@@ -636,8 +636,11 @@ describe('what the builder of the models uses', () => {
   });
 
   // The last one here: the pod is gone after it.
-  test('a pod whose engine broke says so and ends', async () => {
+  test('a pod whose engine broke says so and ends', { timeout: 60_000 }, async () => {
     const exit = pod.exit();
+    // A client that never sends the rest of its request does not hold it.
+    const slow = connect(Number(new URL(pod.url).port), '127.0.0.1').on('error', () => {});
+    slow.write('POST /v1/query HTTP/1.1\r\nhost: query\r\ncontent-length: 9\r\n\r\n{');
     const first = pod.query(ENDLESS, { id: 'first' });
     await pod.until((m) => m['waiting'] === 0);
     const answers = [DEEP, 'select 1', `select count(*) from ${TABLE}`].map((sql) => pod.query(sql));
