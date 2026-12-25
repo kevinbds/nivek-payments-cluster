@@ -41,7 +41,8 @@ is away nothing leaves its queue, so what was lost since then shows after it ret
 too.
 
 Metrics (OpenTelemetry names): `ledger.updates.lost`, `invariants.violated`, `ledger.retries` by `ledger.strategy` and `reason`,
-`ledger.post.duration`, `outbox.pending`, `outbox.lag`, `payments.settlement.duration`.
+`ledger.post.duration`, `outbox.pending`, `outbox.lag`, `payments.settlement.duration`. The alert `MoneyDoesNotAddUp` fires
+when `invariants.violated` stays above zero for 30 seconds.
 
 ## Five ways to change a balance
 

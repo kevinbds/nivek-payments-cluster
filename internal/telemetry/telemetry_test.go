@@ -968,7 +968,7 @@ func TestDefaultAlerts(t *testing.T) {
 		t.Helper()
 		run(d, false, func() *metricspb.Metric {
 			return gauge("nats.consumer.pending", 3, now, "stream", "PAYMENTS", "consumer", "ledger")
-		})
+		}, func() *metricspb.Metric { return gauge("invariants.violated", 0, now, "pod", "a") })
 	}
 	healthy(6 * time.Minute)
 	if got := firing(); len(got) != 0 {
@@ -1006,6 +1006,11 @@ func TestDefaultAlerts(t *testing.T) {
 	})
 	if got := firing(); !slices.Contains(got, "ConsumerLagging") {
 		t.Errorf("lag: %v", got)
+	}
+	run(time.Minute, false, func() *metricspb.Metric { return gauge("invariants.violated", 0, now, "pod", "a") },
+		func() *metricspb.Metric { return gauge("invariants.violated", 2, now, "pod", "b") })
+	if got := firing(); !slices.Contains(got, "MoneyDoesNotAddUp") {
+		t.Errorf("lost money: %v", got)
 	}
 	for range 2 {
 		uptime = 0

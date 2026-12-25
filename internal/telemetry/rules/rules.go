@@ -20,6 +20,7 @@ import (
 
 	"github.com/prometheus/common/model"
 	"github.com/prometheus/prometheus/model/labels"
+	"github.com/prometheus/prometheus/model/value"
 	"github.com/prometheus/prometheus/promql"
 	"github.com/prometheus/prometheus/promql/parser"
 	"go.yaml.in/yaml/v3"
@@ -86,6 +87,7 @@ type rule struct {
 	Spec
 	templates map[string]template
 	active    map[uint64]*Alert
+	written   map[uint64]labels.Labels // series of the last evaluation
 
 	err  error
 	last time.Time
@@ -203,17 +205,30 @@ func (e *Engine) eval(ctx context.Context, r *rule, now time.Time) {
 	if err != nil {
 		return // keep the last known state: a failed query proves nothing
 	}
+	written := make(map[uint64]labels.Labels, len(vec))
+	write := func(l labels.Labels, v float64) {
+		written[l.Hash()] = l
+		e.write(l, now, v)
+	}
 	if r.Record != "" {
 		for _, s := range vec {
-			e.write(r.labels(s.Metric, labels.MetricName, r.Record), now, s.F)
+			write(r.labels(s.Metric, labels.MetricName, r.Record), s.F)
 		}
-		return
+	} else {
+		r.update(vec, now)
+		for _, a := range r.active {
+			b := labels.NewBuilder(a.Labels)
+			write(b.Set(labels.MetricName, "ALERTS").Set("alertstate", string(a.State)).Labels(), 1)
+		}
 	}
-	r.update(vec, now)
-	for _, a := range r.active {
-		b := labels.NewBuilder(a.Labels)
-		e.write(b.Set(labels.MetricName, "ALERTS").Set("alertstate", string(a.State)).Labels(), now, 1)
+	// What is not there any more ends now. Without a marker its last value would
+	// count for some minutes: an alert that is over would still look firing.
+	for id, l := range r.written {
+		if _, still := written[id]; !still {
+			e.write(l, now, math.Float64frombits(value.StaleNaN))
+		}
 	}
+	r.written = written
 }
 
 // labels are those of the result, plus those of the rule, plus its name.

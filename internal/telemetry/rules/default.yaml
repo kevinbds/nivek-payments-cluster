@@ -53,6 +53,21 @@ groups:
           summary: "{{ $value | humanizePercentage }} of the payments of the last hour took more than 5 s"
           description: "At this rate the budget of the day is gone in eight hours."
 
+  - name: ledger
+    interval: 10s
+    rules:
+      # Lost money leaves no other trace: the payments end as settled and no log
+      # has an error. Every payments-api pod checks on its own, so this is the
+      # maximum and not the sum.
+      - alert: MoneyDoesNotAddUp
+        expr: max(invariants_violated) > 0
+        for: 30s
+        labels:
+          severity: page
+        annotations:
+          summary: "{{ $value }} of the things that must always be true about the money are not"
+          description: "GET /v1/invariants on payments-api says which ones, and names the accounts."
+
   - name: queue
     interval: 10s
     rules:

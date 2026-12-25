@@ -4,11 +4,13 @@ import (
 	"context"
 	"encoding/json"
 	"errors"
+	"slices"
 	"strings"
 	"testing"
 	"time"
 
 	"github.com/prometheus/prometheus/model/labels"
+	"github.com/prometheus/prometheus/model/value"
 	"github.com/prometheus/prometheus/promql"
 )
 
@@ -122,6 +124,46 @@ func TestRecordingRule(t *testing.T) {
 	e.Tick(t.Context(), base)
 	if f.written[`{__name__="job:x:sum", job="api", team="core"}`] != 3 {
 		t.Errorf("%v", f.written)
+	}
+}
+
+// PromQL sees what is true now, not what was true a moment ago.
+func TestWhatEndedIsMarked(t *testing.T) {
+	f := &fake{}
+	current := func() string {
+		var out []string
+		for l, v := range f.written {
+			if !value.IsStaleNaN(v) {
+				out = append(out, l)
+			}
+		}
+		slices.Sort(out)
+		return strings.Join(out, " ")
+	}
+	e := load(t, f, lagging+`
+      - record: worst
+        expr: max(pending)
+`)
+	alert := func(consumer, state string) string {
+		return `{__name__="ALERTS", alertname="Lag", alertstate="` + state + `", consumer="` + consumer + `", severity="page"}`
+	}
+	a, b := sample(11, "consumer", "a"), sample(12, "consumer", "b")
+	for _, step := range []struct {
+		second int
+		vec    promql.Vector
+		want   string
+	}{
+		{0, promql.Vector{a}, alert("a", "pending") + ` {__name__="worst", consumer="a"}`},
+		{20, promql.Vector{a, b}, alert("a", "firing") + " " + alert("b", "pending") + ` {__name__="worst", consumer="a"} {__name__="worst", consumer="b"}`},
+		{25, promql.Vector{b}, alert("a", "firing") + " " + alert("b", "pending") + ` {__name__="worst", consumer="b"}`}, // keep_firing_for
+		{30, nil, ""},
+		{31, promql.Vector{a}, alert("a", "pending") + ` {__name__="worst", consumer="a"}`},
+	} {
+		f.vec = step.vec
+		e.Tick(t.Context(), base.Add(time.Duration(step.second)*time.Second))
+		if got := current(); got != step.want {
+			t.Errorf("second %d:\n got %s\nwant %s", step.second, got, step.want)
+		}
 	}
 }
 
