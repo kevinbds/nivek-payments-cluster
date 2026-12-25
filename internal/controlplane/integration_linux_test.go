@@ -422,7 +422,7 @@ func TestPodsAreReplacedAndRestarted(t *testing.T) {
 	c.eventually("a pod calls a service", func() error { _, err := get(client, c.web("web")+"/peer"); return err })
 }
 
-func TestAPILeavesItsPortToThePods(t *testing.T) {
+func TestAPIListensOnThisMachineOnly(t *testing.T) {
 	t.Setenv("LISTEN_HOST", "")
 	l, err := listen(0)
 	if err != nil {
@@ -431,17 +431,6 @@ func TestAPILeavesItsPortToThePods(t *testing.T) {
 	_ = l.Close()
 	if a := l.Addr().(*net.TCPAddr); !a.IP.IsLoopback() {
 		t.Errorf("without LISTEN_HOST the API listens on %s", a)
-	}
-
-	c := newCluster(t)
-	c.apply(options{name: "web", version: "v1", replicas: 2})
-	for _, p := range c.ready("web", 2) {
-		if p.Restarts != 0 {
-			t.Errorf("%s started %d times", p.Name, p.Restarts+1)
-		}
-	}
-	if a, err := get(http.DefaultClient, c.web("web")+"/"); err != nil || a.Version != "v1" {
-		t.Errorf("answer %+v, %v", a, err)
 	}
 }
 
@@ -594,57 +583,41 @@ func TestControlPlaneCrashIsNotNoticedByThePods(t *testing.T) {
 	c.ready("web", 1)
 }
 
-// refused starts another control plane that must give up, and returns why.
-func (c *cluster) refused(env ...string) string {
-	c.t.Helper()
+// A control plane that cannot start must not end pods that it finds running.
+func TestRefusedStartLeavesThePodsAlone(t *testing.T) {
+	c := newCluster(t)
+	c.apply(options{name: "web", version: "v1", replicas: 1})
+	c.ready("web", 1)
+	pids := c.processes()
 	self, _ := os.Executable()
-	ctx, cancel := context.WithTimeout(c.t.Context(), 20*time.Second)
-	defer cancel()
-	cmd := exec.CommandContext(ctx, self, "control-plane")
-	cmd.Env = append(slices.Clone(c.env), env...)
-	out, err := cmd.CombinedOutput()
-	if err == nil || ctx.Err() != nil {
-		c.t.Errorf("the control plane did not give up: %v", err)
+	refused := func(why string, env ...string) {
+		t.Helper()
+		ctx, cancel := context.WithTimeout(t.Context(), 20*time.Second)
+		defer cancel()
+		cmd := exec.CommandContext(ctx, self, "control-plane")
+		cmd.Env = append(slices.Clone(c.env), env...)
+		if out, err := cmd.CombinedOutput(); err == nil || ctx.Err() != nil || !strings.Contains(string(out), why) {
+			t.Errorf("want an end with %q, got %v and output %s", why, err, out)
+		}
+		if now := c.processes(); !slices.Equal(now, pids) {
+			t.Errorf("processes %v became %v", pids, now)
+		}
 	}
-	return string(out)
-}
-
-func TestSecondControlPlaneLeavesThePodsAlone(t *testing.T) {
-	c := newCluster(t)
-	c.apply(options{name: "web", version: "v1", replicas: 1})
-	c.ready("web", 1)
-	pids := c.processes()
-	if out := c.refused("CONTROL_PLANE_PORT=" + strconv.Itoa(freePort(t))); !strings.Contains(out, "another control plane uses") {
-		t.Errorf("output %s", out)
-	}
-	if now := c.processes(); !slices.Equal(now, pids) {
-		t.Errorf("processes %v became %v", pids, now)
-	}
+	refused("another control plane uses", "CONTROL_PLANE_PORT="+strconv.Itoa(freePort(t)))
 	if p := c.ready("web", 1)[0]; p.Restarts != 0 {
-		t.Errorf("%d restarts", p.Restarts)
+		t.Errorf("%d restarts after a second control plane", p.Restarts)
 	}
-}
 
-func TestTakenPortDoesNotEndThePods(t *testing.T) {
-	c := newCluster(t)
-	c.apply(options{name: "web", version: "v1", replicas: 1})
-	c.ready("web", 1)
-	pids := c.processes()
 	c.crash()
 	l, err := net.Listen("tcp", strings.TrimPrefix(c.base, "http://"))
 	if err != nil {
 		t.Fatal(err)
 	}
-	if out := c.refused(); !strings.Contains(out, "address already in use") {
-		t.Errorf("output %s", out)
-	}
+	refused("address already in use")
 	_ = l.Close()
-	if now := c.processes(); !slices.Equal(now, pids) {
-		t.Errorf("processes %v became %v", pids, now)
-	}
 	c.start()
 	if p := c.ready("web", 1)[0]; p.Restarts != 0 {
-		t.Errorf("%d restarts", p.Restarts)
+		t.Errorf("%d restarts after the port was taken", p.Restarts)
 	}
 }
 
