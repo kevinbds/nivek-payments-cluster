@@ -426,13 +426,16 @@ func completed(body []byte) error {
 		XMLName             xml.Name
 		Code, Message, ETag string
 	}
-	if err := xml.Unmarshal(body, &answer); err != nil {
-		return &Error{Status: http.StatusInternalServerError, Code: "MalformedXML", Message: err.Error()}
+	switch err := xml.Unmarshal(body, &answer); {
+	case err != nil:
+		answer.Code, answer.Message = "MalformedXML", err.Error()
+	case answer.XMLName.Local == "Error":
+	case answer.ETag == "":
+		answer.Code, answer.Message = "MalformedXML", "no ETag"
+	default:
+		return nil
 	}
-	if answer.XMLName.Local == "Error" || answer.ETag == "" {
-		return &Error{Status: http.StatusInternalServerError, Code: answer.Code, Message: answer.Message}
-	}
-	return nil
+	return &Error{Status: http.StatusInternalServerError, Code: answer.Code, Message: answer.Message}
 }
 
 // Abort gives up and removes the parts. It is safe after Close.

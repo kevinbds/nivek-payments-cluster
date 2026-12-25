@@ -79,7 +79,7 @@ func TestUploadEndsWithTheBody(t *testing.T) {
 	}{
 		"it worked":              {200, result, "", false},
 		"an error after the 200": {200, `<Error><Code>InternalError</Code><Message>try again</Message></Error>`, "s3: 500 InternalError: try again", true},
-		"a result without ETag":  {200, `<CompleteMultipartUploadResult/>`, "s3: 500", true},
+		"a result without ETag":  {200, `<CompleteMultipartUploadResult/>`, "s3: 500 MalformedXML: no ETag", true},
 		"half an answer":         {200, result[:60], "s3: 500 MalformedXML", true},
 		"a part that is gone":    {400, `<Error><Code>InvalidPart</Code></Error>`, "s3: 400 InvalidPart", true},
 		"no answer":              {0, "", "context canceled", false},
