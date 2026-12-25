@@ -761,7 +761,7 @@ func TestConfigFromEnv(t *testing.T) {
 		for _, v := range values {
 			t.Run(name+"="+v, func(t *testing.T) {
 				t.Setenv(name, v)
-				if _, err := ConfigFromEnv(); err == nil || !strings.HasPrefix(err.Error(), name+": want ") || !strings.HasSuffix(err.Error(), strconv.Quote(v)) {
+				if _, err := ConfigFromEnv(); err == nil || !strings.HasPrefix(err.Error(), name+"="+strconv.Quote(v)+": choose ") {
 					t.Errorf("error %v", err)
 				}
 			})
