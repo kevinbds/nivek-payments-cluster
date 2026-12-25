@@ -147,8 +147,9 @@ class Worker:
         failures = silent = 0
         while not self._stop.is_set():
             if self._nc.is_closed:
-                # The client gives up for good after some errors of the broker, such as a refused login. Only a new process connects again.
-                raise RuntimeError("the connection to the queue is closed")
+                # The client gives up for good after some errors of the broker, such as a refused login, and no
+                # callback gets the reason. Only a new process connects again.
+                raise RuntimeError("the connection to the queue is closed") from self._nc.last_error
             if not self._nc.is_connected:
                 # A request made now would wait in the client, and all of them would reach the broker together.
                 await self._sleep(0.25)

@@ -10,7 +10,7 @@ from uuid import uuid4
 import nats
 from nats.aio.client import Client
 from nats.aio.msg import Msg
-from nats.errors import ConnectionClosedError
+from nats.errors import AuthorizationError, ConnectionClosedError
 from nats.js import JetStreamContext
 from nats.js.api import ConsumerConfig
 from nats.js.errors import BadRequestError, NotFoundError, ServerError, ServiceUnavailableError
@@ -222,11 +222,13 @@ class WorkerTest(unittest.IsolatedAsyncioTestCase):
         task = self.start(handle)
         await self.send()
         await asyncio.wait_for(handled.wait(), 5)
-        # What the client does by itself when the broker refuses its login.
-        await self.nc.close()
+        # The answer of a broker that refuses the login. A real one also ends the connection, which may be seen first.
+        await self.nc._process_err("'authorization violation'")
         with self.assertRaises(ExceptionGroup) as caught:
             await asyncio.wait_for(task, 10)
-        self.assertRegex(str(caught.exception.exceptions[0]), "the connection to the queue is closed")
+        ended = caught.exception.exceptions[0]
+        self.assertRegex(str(ended), "the connection to the queue is closed")
+        self.assertIsInstance(ended.__cause__, AuthorizationError)
 
     async def test_asks_for_nothing_while_the_broker_is_away(self) -> None:
         await attach(self.js, SPEC)
