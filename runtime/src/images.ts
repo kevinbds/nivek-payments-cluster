@@ -81,16 +81,20 @@ export function joined({ urls, size, sha256 }: Download): ReadableStream<Uint8Ar
   // The reader gets views of this copy, so nothing is held twice while the hash waits for the end.
   const bytes = new Uint8Array(size);
   let at = 0;
-  const wrong = (what: string): Error => new Error(`${new URL(urls[0] ?? '').pathname}: ${what}. If the site was updated, reload the page`);
+  const refuse = async (what: string): Promise<never> => {
+    // The browser may keep a wrong copy for as long as a right one. It asks the site again now, so that the next try can succeed.
+    await Promise.allSettled(urls.map(async (url) => (await fetch(url, { cache: 'no-cache' })).arrayBuffer()));
+    throw new Error(`${new URL(urls[0] ?? '').pathname}: ${what}. If the site was updated, reload the page`);
+  };
   const { readable, writable } = new TransformStream<Uint8Array, Uint8Array>({
     transform(chunk, out) {
-      if (at + chunk.byteLength > size) throw wrong(`more than the ${size} bytes of the build`);
+      if (at + chunk.byteLength > size) return refuse(`more than the ${size} bytes of the build`);
       bytes.set(chunk, at);
       out.enqueue(bytes.subarray(at, (at += chunk.byteLength)));
     },
     async flush() {
-      if (at < size) throw wrong(`${at} bytes instead of ${size}`);
-      if (hex(await crypto.subtle.digest('SHA-256', bytes)) !== sha256) throw wrong('not the bytes of the build');
+      if (at < size) await refuse(`${at} bytes instead of ${size}`);
+      if (hex(await crypto.subtle.digest('SHA-256', bytes)) !== sha256) await refuse('not the bytes of the build');
     },
   });
   void (async () => {
