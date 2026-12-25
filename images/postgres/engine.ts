@@ -7,6 +7,8 @@ import { concat, messages, query, startup } from './protocol.ts';
 
 /** Exit status PGlite uses for the longjmp of an ordinary SQL error. */
 const LONGJMP = 100;
+/** Lines of its log that go into the message of a crash. */
+const SAID = 3;
 
 const settings: Record<string, string> = {
   search_path: 'public',
@@ -15,6 +17,9 @@ const settings: Record<string, string> = {
   // The memory of a WebAssembly instance never shrinks, so one big sort would stay forever.
   work_mem: '2MB',
   maintenance_work_mem: '16MB',
+  // The smallest value Postgres accepts. It measures its own stack, but the one of the
+  // browser, about 500 KB in a worker, may be full first, and that ends the whole server.
+  max_stack_depth: '100kB',
   // Our filesystem implements fsync and not fdatasync.
   fsync: 'on',
   wal_sync_method: 'fsync',
@@ -38,8 +43,11 @@ export interface EngineAssets {
 
 /** Postgres stopped working. Only a new process can help, and the volume is safe. */
 export class EngineCrash extends Error {
-  constructor(cause: unknown) {
-    super(`postgres crashed: ${cause instanceof Error ? cause.message : String(cause)}`, { cause });
+  /** `said` is what Postgres wrote to its log. */
+  constructor(cause: unknown, said: string[] = []) {
+    // An exit of Emscripten has a message and is not an Error.
+    const why = (cause as { message?: string } | null)?.message ?? String(cause);
+    super(`postgres crashed: ${[why, ...said].join('; ')}`, { cause });
     this.name = 'EngineCrash';
   }
 }
@@ -48,21 +56,31 @@ export class Engine {
   /** ParameterStatus messages of a new session. */
   readonly parameters: Uint8Array[];
   readonly #db: PGlite;
+  /** The end of the log of Postgres, from the current call only. */
+  readonly #said: string[];
   #crash: EngineCrash | null = null;
 
-  private constructor(db: PGlite, parameters: Uint8Array[]) {
+  private constructor(db: PGlite, parameters: Uint8Array[], said: string[]) {
     this.#db = db;
     this.parameters = parameters;
+    this.#said = said;
   }
 
   static async start(files: PgData, assets?: EngineAssets, overrides: Record<string, string> = {}): Promise<Engine> {
+    const said: string[] = [];
     const db = await PGlite.create({
       fs: files,
+      onStderr: (line) => {
+        // Not the lines with the statement and its values.
+        const [text] = /\b(WARNING|ERROR|LOG|FATAL|PANIC): .*/.exec(line) ?? [];
+        if (text && said.push(text) > SAID) said.shift();
+        return false;
+      },
       startParams: ['--single', '-O', '-j', ...Object.entries({ ...settings, ...overrides }).flatMap(([k, v]) => ['-c', `${k}=${v}`])],
       // The data directory always exists, but PGlite downloads initdb anyway unless it gets a module.
       ...(assets && { pgliteWasmModule: assets.wasm, fsBundle: assets.bundle, initdbWasmModule: new WebAssembly.Module(EMPTY_MODULE) }),
     });
-    const engine = new Engine(db, []);
+    const engine = new Engine(db, [], said);
     engine.#watch();
     const hello = await engine.run(startup({ user: 'postgres', database: 'postgres' }));
     for (const m of messages(hello)) if (m.type === 'S') engine.parameters.push(m.bytes.slice());
@@ -75,6 +93,7 @@ export class Engine {
    */
   async run(input: Uint8Array): Promise<Uint8Array> {
     if (this.#crash) throw this.#crash;
+    this.#said.length = 0;
     const out: Uint8Array[] = [];
     try {
       // The plain execProtocolRaw keeps a parsed copy of every answer forever.
@@ -105,7 +124,7 @@ export class Engine {
   }
 
   #failed(cause: unknown): EngineCrash {
-    return (this.#crash = new EngineCrash(cause));
+    return (this.#crash = new EngineCrash(cause, this.#said));
   }
 
   /**

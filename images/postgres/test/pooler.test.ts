@@ -418,6 +418,16 @@ test('garbage and huge messages end only their own connection', async () => {
   assert.equal(metrics(p).clients, 1);
 });
 
+test('recursion without end and very long expressions fail alone', async () => {
+  const p = pooler();
+  const [a, b] = [await Client.connect(p), await Client.connect(p)];
+  await a.query('create function deeper(i int) returns int language plpgsql as $$ begin return case i when 0 then 0 else deeper(i - 1) end; end $$');
+  assert.deepEqual((await a.query('select deeper(50)')).rows, [['0']]);
+  for (const sql of ['select deeper(-1)', `select ${'1+'.repeat(1000)}1`]) assert.equal((await a.query(sql)).code, '54001');
+  assert.deepEqual((await b.query('select 1')).rows, [['1']]);
+  await a.query('drop function deeper');
+});
+
 test('answers never mix: many clients, each checks its own', async () => {
   const p = pooler();
   await Promise.all(

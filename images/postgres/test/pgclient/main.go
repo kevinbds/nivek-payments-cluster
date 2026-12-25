@@ -78,6 +78,16 @@ func check(ctx context.Context, pool *pgxpool.Pool, _ []string) error {
 		return fmt.Errorf("%d rows after the batches: %w", count, err)
 	}
 
+	// Too deep for the stack. That is an error of the statement, and the server lives on.
+	if _, err := pool.Exec(ctx, "create or replace function deeper() returns int language plpgsql as 'begin return deeper(); end'"); err != nil {
+		return err
+	}
+	for _, sql := range []string{"select deeper()", "select " + strings.Repeat("1+", 1000) + "1"} {
+		if _, err := pool.Exec(ctx, sql); code(err) != "54001" {
+			return fmt.Errorf("recursion without end gave %w", err)
+		}
+	}
+
 	// A context that ends in the middle of a transaction closes the connection. The pool must recover.
 	short, cancel := context.WithCancel(ctx)
 	defer cancel()

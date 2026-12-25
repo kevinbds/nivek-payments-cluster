@@ -49,9 +49,13 @@ effect at the reset, without harm to other clients.
 | long transaction (`TRANSACTION_MS`, 30000), checked between statements | rollback, `25P04`, connection closed |
 | client gone in a transaction | rollback |
 | message or batch too big (`MAX_MESSAGE_BYTES`, 32 MiB) | `08P01` or `54000`, connection closed |
+| PL/pgSQL that calls itself some 100 times, a sum of some 500 terms | `54001` |
 | cancel request for a client in the queue | `57014` |
 | cancel request for a query that runs | nothing: it cannot be interrupted, and `statement_timeout` does not fire either |
 | Postgres died | `57P02` to everybody, the pod ends and starts again |
+
+The limit for recursion is that low because the stack of a worker is small. Postgres measures only a part of it, so what goes thousands of
+levels deep can still kill it instead of failing: an expression, `union all`, JSON, or a function in SQL that calls itself without end.
 
 There is no authentication: the network of the cluster exists only inside one page. The only user and database is `postgres`.
 

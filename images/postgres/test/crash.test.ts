@@ -4,11 +4,13 @@
 
 import assert from 'node:assert/strict';
 import { test } from 'node:test';
+import { MemoryDevice } from '../../../runtime/src/memory.ts';
 import { type Files, Volume } from '../../../runtime/src/volume.ts';
 import { initdb } from '../build.ts';
-import { Engine } from '../engine.ts';
+import { Engine, EngineCrash } from '../engine.ts';
 import { ordered } from '../ordered.ts';
 import { PgData } from '../pgdata.ts';
+import { message } from '../protocol.ts';
 import { FaultyFiles, randomFrom } from './faulty.ts';
 
 const POINTS = Number(process.env['CRASH_POINTS'] ?? 12);
@@ -121,4 +123,16 @@ test('a flush that fails once is an error, and the last one', async () => {
   const next = await Engine.start(new PgData(Volume.mount(ordered(left))));
   assert.deepEqual(await next.command('select v, count(*) from big group by v'), [['0', '5000']]);
   await next.close();
+});
+
+test('a crash is reported with its cause and the last words of Postgres', async () => {
+  const { seed, blob } = await image;
+  const data = new PgData(Volume.memory(new MemoryDevice()));
+  data.create(seed, blob);
+  const engine = await Engine.start(data);
+  await assert.rejects(engine.command('select nope'), /column "nope" does not exist/);
+  // Postgres ends its process when a Sync is this long.
+  const crash = new EngineCrash('Program terminated with exit(99); LOG:  invalid message length');
+  await assert.rejects(engine.run(message('S', new Uint8Array(10_001))), { name: crash.name, message: crash.message });
+  await engine.close();
 });
