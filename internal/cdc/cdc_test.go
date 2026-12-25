@@ -485,7 +485,7 @@ func TestFailover(t *testing.T) {
 		want := uint64(rows / 8 * (round + 1))
 		eventually(t, "progress", func() bool { return messages(t, mq) >= want })
 		if round%2 == 0 { // a crash: nobody releases the lease, which runs out alone
-			exec(t, pool, `update cdc.offsets set epoch = epoch + 1, pos = pos - 40`) // and the last save is lost
+			loseSave(t, pool, mq, rows)
 		}
 		stops[0]()
 		stops = append(stops[1:], start(t, pool, mq, "public.t"))
@@ -499,6 +499,28 @@ func TestFailover(t *testing.T) {
 	}
 	if len(all) != rows {
 		t.Fatalf("%d messages for %d rows", len(all), rows)
+	}
+}
+
+// loseSave takes the lease away between a publish and the save of its position.
+// Putting an older position in the table is not the same: a save also trims the
+// log, so the changes after the position that counts are always in it.
+func loseSave(t *testing.T, pool *pgxpool.Pool, mq *natsx.Client, rows uint64) {
+	t.Helper()
+	err := pgx.BeginFunc(t.Context(), pool, func(tx pgx.Tx) error {
+		var saved int64
+		if err := tx.QueryRow(t.Context(), `select pos from cdc.offsets for update`).Scan(&saved); err != nil {
+			return err
+		}
+		eventually(t, "a publish without its save", func() bool {
+			last, err := (&publisher{mq: mq}).resume(t.Context())
+			return err == nil && last.Source.LSN > saved || messages(t, mq) >= rows
+		})
+		_, err := tx.Exec(t.Context(), `update cdc.offsets set epoch = epoch + 1`)
+		return err
+	})
+	if err != nil {
+		t.Error(err)
 	}
 }
 
