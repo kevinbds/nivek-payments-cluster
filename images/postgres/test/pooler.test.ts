@@ -132,6 +132,40 @@ test('startup: a newer minor version is negotiated down', async () => {
   assert.equal((await c.answer()).status, 'I');
 });
 
+test('startup: a login waits in line like a query, for as long as it takes', async (t) => {
+  t.mock.timers.enable({ apis: ['setTimeout'] });
+  const p = pooler({ idleInTransactionMs: 60_000, transactionMs: 60_000 });
+  const a = await Client.connect(p);
+  await take(a);
+  const login = Client.connect(p, { application_name: 'patient' });
+  while (metrics(p).waiting === 0) await new Promise(setImmediate);
+  t.mock.timers.tick(30_000);
+  await a.query('commit');
+  assert.deepEqual((await (await login).query('show application_name')).rows, [['patient']]);
+});
+
+test('startup: logins that wait for the session count, until they give up', async () => {
+  const p = pooler({ maxClients: 3 });
+  const a = await Client.connect(p);
+  await take(a);
+  const hello = pg.startup({ user: 'postgres', database: 'postgres', application_name: 'waits' });
+  for (let i = 0; i < 6; i++) {
+    const c = new Client(p);
+    c.send(hello);
+    await until(() => metrics(p).waiting === 1, 'the login waits');
+    c.stream.close();
+    await c.served;
+  }
+  assert.equal(metrics(p).clients, 1);
+  const logins = Array.from({ length: 10 }, () => new Client(p));
+  for (const c of logins) c.send(hello);
+  await until(() => metrics(p).waiting === 2, 'two logins wait');
+  await a.query('commit');
+  const answers = await Promise.all(logins.map((c) => c.answer()));
+  assert.deepEqual(answers.map((x) => x.status ?? x.code).sort(), [...Array.from({ length: 8 }, () => '53300'), 'I', 'I']);
+  assert.equal(metrics(p).clients, 3);
+});
+
 test('messages split at every byte, and all in one chunk, give the same answers', async () => {
   const p = pooler();
   const input = pg.concat([
@@ -228,6 +262,20 @@ test('a client that dies in a transaction leaves nothing behind', async () => {
     assert.deepEqual((await waiting).rows, [['0']], how);
   }
   assert.equal(metrics(p).rollbacksForced, 3);
+});
+
+test('the rest of a transaction does not run after its client left', async () => {
+  const p = pooler();
+  const [a, b] = [await Client.connect(p), await Client.connect(p)];
+  for (const sql of ['begin', 'insert into t values (250, 1)', "select repeat('x', 3000000)", 'insert into t values (251, 1)', 'commit']) a.send(pg.query(sql));
+  for (let i = 0; i < 2; i++) await a.answer();
+  // This answer is larger than the window: the pooler waits for the client to read the rest.
+  assert.equal((await a.next())?.type, 'T');
+  a.stream.closeWrite();
+  await until(() => metrics(p).rollbacksForced === 1, 'the rollback');
+  while (await a.next());
+  await a.served;
+  assert.deepEqual((await b.query('select count(*) from t where id in (250, 251)')).rows, [['0']]);
 });
 
 test('a pipeline that lost its client before Sync is not committed', async () => {
@@ -709,16 +757,21 @@ test('kept statements have a limit and survive a client that drops them', async 
 test('closing lets the transactions in line finish and says goodbye', async () => {
   const p = pooler();
   const [a, b, c] = [await Client.connect(p), await Client.connect(p), await Client.connect(p)];
+  const late = new Client(p);
   await take(a);
   const waiting = b.query('insert into t values (900, 1)');
   await until(() => metrics(p).waiting === 1, 'b waits');
   const closed = p.close();
+  const login = new Client(p);
+  login.send(pg.startup({ user: 'postgres', database: 'postgres', application_name: 'after the end' }));
+  await until(() => metrics(p).waiting === 3, 'the login waits');
   await a.query('insert into t values (901, 1)');
   assert.equal((await a.query('commit')).status, 'I');
   assert.equal((await waiting).code, undefined);
   await closed;
   assert.equal(data.owesFlush, false);
-  assert.match((await c.answer()).log.join(), /^E FATAL 57P01 .*closed$/);
+  late.send(pg.startup({ user: 'postgres', database: 'postgres' }));
+  for (const x of [c, login, late]) assert.match((await x.answer()).log.join(), /^E FATAL 57P01 .*closed$/);
   assert.deepEqual((await new Client(p).answer()).log, ['closed']);
   assert.deepEqual(await engine.command('select count(*) from t where id in (900, 901)'), [['2']]);
 });

@@ -124,7 +124,8 @@ export class Pooler {
   #timer: ReturnType<typeof setTimeout> | undefined;
   #held: (() => void)[] = [];
   #pumping = false;
-  #dead = false;
+  /** What clients hear after the end of the pooler. */
+  #ended: pg.PgError | null = null;
   #lastPid = 0;
   #crash: (err: Error) => void = () => {};
   readonly #count = { connections: 0, transactions: 0, rollbacksForced: 0, refused: 0, cancelled: 0, waitMs: 0, busyMs: 0, longestWaitMs: 0 };
@@ -140,7 +141,7 @@ export class Pooler {
   /** Serves a connection until it ends. */
   async accept(conn: PodConn, from: string): Promise<void> {
     const stream = new Stream(conn);
-    if (this.#dead) return stream.close();
+    if (this.#ended) return stream.close();
     const client: Client = {
       pid: ++this.#lastPid,
       secret: crypto.getRandomValues(new Int32Array(1))[0] ?? 0,
@@ -185,7 +186,7 @@ export class Pooler {
 
   /** Lets who is already in line finish, then disconnects everybody. Nothing uses Postgres after it. */
   async close(): Promise<void> {
-    if (this.#dead) return;
+    if (this.#ended) return;
     await this.exclusive(async () => {
       await this.#session.run(DISCARD_ALL);
       this.#acknowledge();
@@ -226,6 +227,8 @@ export class Pooler {
           this.#cancel(view.getInt32(0), view.getInt32(4));
           return false;
         } else if (code >> 16 === 3) {
+          // From here on it waits like any other client.
+          clearTimeout(late);
           await this.#login(client, code & 0xffff, body);
           return true;
         } else {
@@ -238,7 +241,10 @@ export class Pooler {
   }
 
   async #login(client: Client, minor: number, body: Uint8Array): Promise<void> {
+    if (this.#ended) throw new Refusal(this.#ended);
     if (this.#clients.size >= this.#options.maxClients) throw new Refusal({ code: '53300', message: 'sorry, too many clients already' });
+    // Now, and not after the wait for the session: it may leave in the meantime, and others count too.
+    this.#clients.add(client);
     const words = pg.cstrings(body, Infinity);
     const given = new Map<string, string>();
     for (let i = 0; i + 1 < words.length && words[i]; i += 2) given.set(words[i] ?? '', words[i + 1] ?? '');
@@ -262,6 +268,7 @@ export class Pooler {
         if (m.type === 'S') told.push(m.bytes);
         if (m.type === 'E') throw new Refusal({ code: m.fields()['C'] ?? 'XX000', message: m.fields()['M'] ?? 'invalid startup parameter' });
       }
+      if (client.gone) return;
       const others = [...settings].filter(([k]) => k !== 'application_name');
       const set = others.map(([k, v]) => `set_config(${literal(k)}, ${literal(v)}, false)`).join(', ');
       // SET costs a quarter of a SELECT, but it reads a list as one name.
@@ -271,7 +278,6 @@ export class Pooler {
     for (const bytes of told) for (const m of pg.messages(bytes)) client.parameters.set(...pair(m));
     client.parameters.set('session_authorization', user);
 
-    this.#clients.add(client);
     this.#count.connections++;
     const negotiation = minor > 0 || extensions.length ? [pg.negotiateProtocolVersion(extensions)] : [];
     const parameters = Array.from(client.parameters, ([k, v]) => pg.parameterStatus(k, v));
@@ -283,7 +289,8 @@ export class Pooler {
     let size = 0;
     for (;;) {
       const m = await client.reader.message();
-      if (!m || m.type === 'X') return;
+      // What a client sent before it left may be the rest of a transaction that was rolled back.
+      if (!m || m.type === 'X' || client.gone) return;
       // The rows of a COPY that was refused may still be on their way.
       if ('dcf'.includes(m.type)) continue;
       if (client.skipping && m.type !== 'S') continue;
@@ -387,7 +394,7 @@ export class Pooler {
 
   /** A client has one piece of work at a time, so the queue is fair. */
   #submit(client: Client, batch: pg.Message[]): Promise<Uint8Array> {
-    if (this.#dead) return Promise.reject(new Refusal(CRASHED));
+    if (this.#ended) return Promise.reject(new Refusal(this.#ended));
     return new Promise((resolve, reject) => {
       const work: Work = { client, run: () => this.#run(client, batch), answer: resolve, since: performance.now() };
       if (this.#owner === client) {
@@ -407,7 +414,7 @@ export class Pooler {
     if (this.#pumping) return;
     this.#pumping = true;
     try {
-      while (!this.#dead || this.#held.length > 0) {
+      while (!this.#ended || this.#held.length > 0) {
         if (this.#owner?.gone) await this.#rollback(this.#owner);
         const work = this.#take();
         if (!work && this.#held.length === 0) return;
@@ -469,7 +476,8 @@ export class Pooler {
     let status: pg.TransactionStatus | null = null;
     for (const m of pg.messages(out)) {
       if (m.type === 'Z') status = String.fromCharCode(m.bytes[5] ?? 0) as pg.TransactionStatus;
-      if (m.type === 'S' && this.#clients.has(client)) client.changed.add(pair(m)[0]);
+      // None are known during the login, which sets them.
+      if (m.type === 'S' && client.parameters.size > 0) client.changed.add(pair(m)[0]);
     }
     if (status === null && batch.at(-1)?.type !== 'H') throw new EngineCrash('no answer to a query');
     this.#status = status ?? 'T';
@@ -526,7 +534,7 @@ export class Pooler {
   }
 
   #die(cause: unknown): void {
-    if (this.#dead) return;
+    if (this.#ended) return;
     // What is held was never acknowledged and must not be: it may not be on the disk.
     this.#held = [];
     this.#end(CRASHED);
@@ -535,7 +543,7 @@ export class Pooler {
   }
 
   #end(reason: pg.PgError): void {
-    this.#dead = true;
+    this.#ended = reason;
     clearTimeout(this.#timer);
     for (const client of [...this.#clients]) {
       client.gone = true;
