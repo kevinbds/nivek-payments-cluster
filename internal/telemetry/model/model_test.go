@@ -79,7 +79,7 @@ func TestLongNamesAreCut(t *testing.T) {
 	s, l := spans[0], records[0]
 	for name, text := range map[string]string{"service": s.Service, "instance": s.Instance, "scope": s.Scope, "key": s.Attributes[0].Key,
 		"service of a log": l.Service, "instance of a log": l.Instance, "severity": l.Severity, "key of a log": l.Attributes[0].Key} {
-		if len(text) > maxName+16 || !strings.HasSuffix(text, "é...[cut]") {
+		if len(text) > MaxName+16 || !strings.HasSuffix(text, "é...[cut]") {
 			t.Errorf("%s: %d bytes, ends in %q", name, len(text), text[max(0, len(text)-12):])
 		}
 	}

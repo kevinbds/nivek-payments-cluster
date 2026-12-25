@@ -21,8 +21,8 @@ import (
 const (
 	// maxValue is where a text value is cut. Longer ones are payloads, not telemetry.
 	maxValue = 16 << 10
-	// maxName is where names are cut: of services, scopes, attributes.
-	maxName = 256
+	// MaxName is where names are cut: of services, scopes, attributes.
+	MaxName = 256
 	// Strings up to maxShared are kept once, however many spans repeat them.
 	maxShared      = 256
 	sharedCapacity = 8192
@@ -62,7 +62,7 @@ func Cut(s string, limit int) string {
 }
 
 func (d *Decoder) text(s string) string { return d.share(Cut(s, maxValue)) }
-func (d *Decoder) name(s string) string { return d.share(Cut(s, maxName)) }
+func (d *Decoder) name(s string) string { return d.share(Cut(s, MaxName)) }
 
 func (d *Decoder) attrs(kvs []*commonpb.KeyValue) Attrs {
 	if len(kvs) == 0 {

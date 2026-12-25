@@ -6,6 +6,7 @@ import (
 	"maps"
 	"math"
 	"slices"
+	"sort"
 	"strconv"
 	"strings"
 	"sync"
@@ -25,7 +26,14 @@ const (
 	maxSources    = 1_000
 	sourceExpires = 10 * time.Minute
 	maxNames      = 4_096
+	maxHelp       = 1 << 10
+	// maxLabels bounds the text of the attributes of a point, which every bucket
+	// of a histogram repeats, and of a resource.
+	maxLabels = 4 << 10
 )
+
+// reasonLabels refuses a point. Cutting its labels could make one series of two.
+const reasonLabels = "labels_too_long"
 
 // Writer turns OTLP metrics into series, with the names and labels of the
 // OpenTelemetry specification for Prometheus: job and instance come from the
@@ -95,6 +103,7 @@ func (w *Writer) Write(in []*metricspb.ResourceMetrics) Report {
 	for _, rm := range in {
 		w.resource(rm, &rep)
 	}
+	clear(w.point[:cap(w.point)]) // or the labels of the largest point stay
 	return rep
 }
 
@@ -114,9 +123,9 @@ func (w *Writer) resource(rm *metricspb.ResourceMetrics, rep *Report) {
 	for _, sm := range rm.GetScopeMetrics() {
 		sc := scope{w: w, rep: rep, common: identity, previous: src.previous, newest: newest}
 		if s := sm.GetScope(); s.GetName() != "" {
-			sc.common = append(slices.Clone(identity), labels.Label{Name: "otel_scope_name", Value: s.GetName()})
+			sc.common = append(slices.Clone(identity), labels.Label{Name: "otel_scope_name", Value: model.Cut(s.GetName(), model.MaxName)})
 			if s.GetVersion() != "" {
-				sc.common = append(sc.common, labels.Label{Name: "otel_scope_version", Value: s.GetVersion()})
+				sc.common = append(sc.common, labels.Label{Name: "otel_scope_version", Value: model.Cut(s.GetVersion(), model.MaxName)})
 			}
 		}
 		for _, m := range sm.GetMetrics() {
@@ -138,11 +147,11 @@ func (w *Writer) identity(r *resourcepb.Resource) (id, info []labels.Label) {
 	for _, kv := range r.GetAttributes() {
 		switch kv.GetKey() {
 		case "service.name":
-			name = model.Text(kv.GetValue())
+			name = model.Cut(model.Text(kv.GetValue()), model.MaxName)
 		case "service.namespace":
-			namespace = model.Text(kv.GetValue())
+			namespace = model.Cut(model.Text(kv.GetValue()), model.MaxName)
 		case "service.instance.id":
-			instance = model.Text(kv.GetValue())
+			instance = model.Cut(model.Text(kv.GetValue()), model.MaxName)
 		default:
 			rest = append(rest, kv)
 		}
@@ -155,7 +164,8 @@ func (w *Writer) identity(r *resourcepb.Resource) (id, info []labels.Label) {
 		id = append(id, labels.Label{Name: "instance", Value: instance})
 	}
 	id = append(id, labels.Label{Name: "job", Value: name})
-	return id, w.attributes(rest)
+	info, _ = w.attributes(rest)
+	return id, info
 }
 
 func (w *Writer) source(identity []labels.Label) *source {
@@ -181,18 +191,26 @@ func (w *Writer) source(identity []labels.Label) *source {
 
 // attributes converts names and values, sorted by label name. When two names
 // become the same label, the values are joined in the order of the original
-// names, as the specification says.
-func (w *Writer) attributes(kvs []*commonpb.KeyValue) []labels.Label {
+// names, as the specification says. It leaves out what does not fit in
+// maxLabels, and then whole is false.
+func (w *Writer) attributes(kvs []*commonpb.KeyValue) (out []labels.Label, whole bool) {
 	if len(kvs) == 0 {
-		return nil
+		return nil, true
 	}
 	if !slices.IsSortedFunc(kvs, compareKeys) {
 		kvs = slices.SortedStableFunc(slices.Values(kvs), compareKeys)
 	}
-	out := make([]labels.Label, 0, len(kvs)+4)
+	out, whole = make([]labels.Label, 0, len(kvs)+4), true
+	left := maxLabels
 	for _, kv := range kvs {
-		name := w.labelName(kv.GetKey())
 		text := model.Text(kv.GetValue())
+		size := len(kv.GetKey()) + len(text)
+		if size > left {
+			whole = false
+			continue
+		}
+		left -= size
+		name := w.labelName(kv.GetKey())
 		if name == "" || text == "" {
 			continue
 		}
@@ -202,7 +220,7 @@ func (w *Writer) attributes(kvs []*commonpb.KeyValue) []labels.Label {
 		}
 		out = append(out, labels.Label{Name: name, Value: text})
 	}
-	return out
+	return out, whole
 }
 
 func compareKeys(a, b *commonpb.KeyValue) int { return strings.Compare(a.GetKey(), b.GetKey()) }
@@ -215,7 +233,7 @@ func (w *Writer) labelName(key string) string {
 	if err != nil || strings.HasPrefix(name, "__") {
 		name = "" // reserved for the database itself
 	}
-	if len(w.names) < maxNames {
+	if len(w.names) < maxNames && len(key) <= model.MaxName {
 		w.names[strings.Clone(key)] = name
 	}
 	return name
@@ -256,7 +274,7 @@ func (sc *scope) add(point []Sample) {
 func (sc *scope) write(m *metricspb.Metric) {
 	points := len(m.GetGauge().GetDataPoints()) + len(m.GetSum().GetDataPoints()) + len(m.GetHistogram().GetDataPoints()) +
 		len(m.GetExponentialHistogram().GetDataPoints()) + len(m.GetSummary().GetDataPoints())
-	if _, err := sc.w.metric.Build(otlptranslator.Metric{Name: m.GetName()}); err != nil {
+	if _, err := sc.w.metric.Build(otlptranslator.Metric{Name: m.GetName()}); err != nil || len(m.GetName()) > model.MaxName {
 		sc.refuse(points, "invalid_name")
 		return
 	}
@@ -321,9 +339,10 @@ func kindOf(t metricspb.AggregationTemporality) (Kind, bool) {
 
 func (sc *scope) name(m *metricspb.Metric, t otlptranslator.MetricType, typeName string) string {
 	// write already refused the names that cannot be converted.
-	name, _ := sc.w.metric.Build(otlptranslator.Metric{Name: m.GetName(), Unit: m.GetUnit(), Type: t})
+	unit := model.Cut(m.GetUnit(), model.MaxName)
+	name, _ := sc.w.metric.Build(otlptranslator.Metric{Name: m.GetName(), Unit: unit, Type: t})
 	if _, ok := sc.w.meta[name]; !ok && len(sc.w.meta) < maxNames {
-		sc.w.meta[name] = Metadata{Type: typeName, Help: strings.Clone(m.GetDescription()), Unit: strings.Clone(m.GetUnit())}
+		sc.w.meta[name] = Metadata{Type: typeName, Help: strings.Clone(model.Cut(m.GetDescription(), maxHelp)), Unit: strings.Clone(unit)}
 	}
 	return name
 }
@@ -356,8 +375,15 @@ func (sc *scope) numbers(name string, points []*metricspb.NumberDataPoint, kind 
 		if noValue(p.GetFlags()) {
 			s.V, s.Kind = staleNaN, Gauge
 		}
-		s.Labels = sc.labels(name, sc.w.attributes(p.GetAttributes()), "", "")
-		s.Exemplar = newest(p.GetExemplars(), func(float64) bool { return true })
+		attrs, whole := sc.w.attributes(p.GetAttributes())
+		if !whole {
+			sc.refuse(1, reasonLabels)
+			continue
+		}
+		s.Labels = sc.labels(name, attrs, "", "")
+		for _, e := range p.GetExemplars() {
+			s.Exemplar = newer(s.Exemplar, e)
+		}
 		sc.w.point = append(sc.w.point[:0], s)
 		sc.add(sc.w.point)
 	}
@@ -369,7 +395,14 @@ func (sc *scope) histogram(name string, p *metricspb.HistogramDataPoint, kind Ki
 		sc.refuse(1, "malformed_histogram")
 		return
 	}
-	attrs := sc.w.attributes(p.GetAttributes())
+	attrs, whole := sc.w.attributes(p.GetAttributes())
+	if !whole {
+		sc.refuse(1, reasonLabels)
+		return
+	}
+	// The store counts and refuses a point with more buckets than a metric may
+	// have series. One too many is enough for that.
+	bounds = bounds[:min(len(bounds), sc.w.store.lim.MaxSeriesPerMetric)]
 	base := Sample{T: sc.when(p.GetTimeUnixNano()), Kind: kind, Start: millis(p.GetStartTimeUnixNano()), Previous: sc.previous}
 	stale := noValue(p.GetFlags())
 	if stale {
@@ -389,16 +422,19 @@ func (sc *scope) histogram(name string, p *metricspb.HistogramDataPoint, kind Ki
 		}
 		point = append(point, s)
 	}
-	total, below := uint64(0), math.Inf(-1)
+	examples := make([]*Exemplar, len(bounds)+1)
+	for _, e := range p.GetExemplars() {
+		i := sort.SearchFloat64s(bounds, exemplarValue(e))
+		examples[i] = newer(examples[i], e)
+	}
+	total := uint64(0)
 	for i, bound := range bounds {
 		if i < len(counts) {
 			total += counts[i]
 		}
-		put(name+"_bucket", strconv.FormatFloat(bound, 'f', -1, 64), float64(total),
-			newest(p.GetExemplars(), func(v float64) bool { return v > below && v <= bound }))
-		below = bound
+		put(name+"_bucket", strconv.FormatFloat(bound, 'f', -1, 64), float64(total), examples[i])
 	}
-	put(name+"_bucket", "+Inf", float64(p.GetCount()), newest(p.GetExemplars(), func(v float64) bool { return v > below }))
+	put(name+"_bucket", "+Inf", float64(p.GetCount()), examples[len(bounds)])
 	put(name+"_count", "", float64(p.GetCount()), nil)
 	if p.Sum != nil {
 		put(name+"_sum", "", p.GetSum(), nil)
@@ -408,13 +444,19 @@ func (sc *scope) histogram(name string, p *metricspb.HistogramDataPoint, kind Ki
 }
 
 func (sc *scope) summary(name string, p *metricspb.SummaryDataPoint) {
-	attrs := sc.w.attributes(p.GetAttributes())
+	attrs, whole := sc.w.attributes(p.GetAttributes())
+	if !whole {
+		sc.refuse(1, reasonLabels)
+		return
+	}
+	quantiles := p.GetQuantileValues()
+	quantiles = quantiles[:min(len(quantiles), sc.w.store.lim.MaxSeriesPerMetric+1)] // as in histogram
 	base := Sample{T: sc.when(p.GetTimeUnixNano()), Kind: Counter, Start: millis(p.GetStartTimeUnixNano()), Previous: sc.previous}
 	count, sum := base, base
 	count.Labels, count.V = sc.labels(name+"_count", attrs, "", ""), float64(p.GetCount())
 	sum.Labels, sum.V = sc.labels(name+"_sum", attrs, "", ""), p.GetSum()
 	point := append(sc.w.point[:0], count, sum)
-	for _, q := range p.GetQuantileValues() {
+	for _, q := range quantiles {
 		point = append(point, Sample{T: base.T, V: q.GetValue(),
 			Labels: sc.labels(name, attrs, "quantile", strconv.FormatFloat(q.GetQuantile(), 'f', -1, 64))})
 	}
@@ -422,20 +464,21 @@ func (sc *scope) summary(name string, p *metricspb.SummaryDataPoint) {
 	sc.add(point)
 }
 
-// newest picks the latest exemplar with a trace among those that match.
-func newest(list []*metricspb.Exemplar, match func(float64) bool) *Exemplar {
-	var best *Exemplar
-	for _, e := range list {
-		v := e.GetAsDouble()
-		if i, ok := e.GetValue().(*metricspb.Exemplar_AsInt); ok {
-			v = float64(i.AsInt)
-		}
-		if len(e.GetTraceId()) != 16 || len(e.GetSpanId()) != 8 || !match(v) || best != nil && best.T >= millis(e.GetTimeUnixNano()) {
-			continue
-		}
-		best = &Exemplar{TraceID: trace.TraceID(e.GetTraceId()), SpanID: trace.SpanID(e.GetSpanId()), T: millis(e.GetTimeUnixNano()), Value: v}
+func exemplarValue(e *metricspb.Exemplar) float64 {
+	if i, ok := e.GetValue().(*metricspb.Exemplar_AsInt); ok {
+		return float64(i.AsInt)
 	}
-	return best
+	return e.GetAsDouble()
+}
+
+// newer returns the later of two exemplars. One without a trace, or with a value
+// that JSON cannot write, is never later.
+func newer(best *Exemplar, e *metricspb.Exemplar) *Exemplar {
+	v, at := exemplarValue(e), millis(e.GetTimeUnixNano())
+	if len(e.GetTraceId()) != 16 || len(e.GetSpanId()) != 8 || math.IsNaN(v) || math.IsInf(v, 0) || best != nil && best.T >= at {
+		return best
+	}
+	return &Exemplar{TraceID: trace.TraceID(e.GetTraceId()), SpanID: trace.SpanID(e.GetSpanId()), T: at, Value: v}
 }
 
 // Metadata returns type, description and unit of the metrics seen so far.

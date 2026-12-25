@@ -3,6 +3,7 @@ package series
 import (
 	"context"
 	"fmt"
+	"maps"
 	"math"
 	"math/rand/v2"
 	"runtime"
@@ -296,6 +297,79 @@ func TestHistogramIsStoredWholeOrNotAtAll(t *testing.T) {
 	}
 }
 
+// One point must not take more than its share, before or after it is refused.
+func TestPointsThatDoNotFitAreRefused(t *testing.T) {
+	l := newLab(t, Limits{})
+	bounds, quantiles := make([]float64, 100_000), make([]*metricspb.SummaryDataPoint_ValueAtQuantile, 100_000)
+	for i := range bounds {
+		bounds[i], quantiles[i] = float64(i), &metricspb.SummaryDataPoint_ValueAtQuantile{Quantile: float64(i) / 1e6}
+	}
+	many := []*commonpb.KeyValue{}
+	for i := range 10_000 {
+		many = append(many, kvs(fmt.Sprint("k", i), "v")...)
+	}
+	long, whole := kvs("query", strings.Repeat("x", maxLabels)), kvs("query", strings.Repeat("x", maxLabels/2))
+	gauge := func(name string, attrs []*commonpb.KeyValue) *metricspb.Metric {
+		p := number(time.Time{}, base, 1)
+		p.Attributes = attrs
+		return &metricspb.Metric{Name: name, Data: &metricspb.Metric_Gauge{Gauge: &metricspb.Gauge{DataPoints: []*metricspb.NumberDataPoint{p}}}}
+	}
+	histogram := func(bounds []float64, attrs []*commonpb.KeyValue) *metricspb.Metric {
+		return &metricspb.Metric{Name: "h", Data: &metricspb.Metric_Histogram{Histogram: &metricspb.Histogram{AggregationTemporality: cumulative,
+			DataPoints: []*metricspb.HistogramDataPoint{{TimeUnixNano: ns(base), Attributes: attrs, ExplicitBounds: bounds}}}}}
+	}
+	summary := func(q []*metricspb.SummaryDataPoint_ValueAtQuantile, attrs []*commonpb.KeyValue) *metricspb.Metric {
+		return &metricspb.Metric{Name: "s", Data: &metricspb.Metric_Summary{Summary: &metricspb.Summary{
+			DataPoints: []*metricspb.SummaryDataPoint{{TimeUnixNano: ns(base), Attributes: attrs, QuantileValues: q}}}}}
+	}
+	for _, tc := range []struct {
+		name   string
+		metric *metricspb.Metric
+		reason string
+	}{
+		{"buckets", histogram(bounds, nil), ReasonMetricLimit},
+		{"quantiles", summary(quantiles, nil), ReasonMetricLimit},
+		{"long label", gauge("g", long), reasonLabels},
+		{"long label of a histogram", histogram(nil, long), reasonLabels},
+		{"long label of a summary", summary(nil, long), reasonLabels},
+		{"many labels", gauge("g", many), reasonLabels},
+		{"long name", gauge(strings.Repeat("x", 1<<20), nil), "invalid_name"},
+	} {
+		rep := l.writer.Write(request(nil, tc.metric))
+		if rep.Rejected != 1 || rep.Reasons[tc.reason] != 1 || l.store.Stats().Series != 0 {
+			t.Errorf("%s: %+v, %d series", tc.name, rep, l.store.Stats().Series)
+		}
+	}
+	if n := cap(l.writer.point); n > 3*l.store.lim.MaxSeriesPerMetric {
+		t.Errorf("room for %d samples stays", n)
+	}
+	for _, s := range l.writer.point[:cap(l.writer.point)] {
+		if s.Labels.Len() > 0 {
+			t.Fatal("labels of a refused point stay")
+		}
+	}
+	if rep := l.writer.Write(request(nil, gauge("g", whole))); rep.Rejected != 0 {
+		t.Errorf("a label that fits: %+v", rep)
+	}
+}
+
+func TestLongTextsAreCut(t *testing.T) {
+	l := newLab(t, Limits{})
+	long := strings.Repeat("x", 1<<20)
+	m := sum("m", long, false, cumulative, number(time.Time{}, base, 1))
+	m.Description = long
+	l.writer.Write(request(kvs("service.name", long, "service.namespace", long, "service.instance.id", long, "process.command_line", long, "service.version", "1.2.3"), m))
+	for name, meta := range l.writer.Metadata() {
+		if len(name) > 1_000 || len(meta.Help) > 2_000 || len(meta.Unit) > 1_000 {
+			t.Errorf("name of %d bytes, help of %d, unit of %d", len(name), len(meta.Help), len(meta.Unit))
+		}
+	}
+	if st := l.store.Stats(); st.Series != 2 || st.Bytes > 10_000 {
+		t.Errorf("%d series in %d bytes", st.Series, st.Bytes)
+	}
+	l.want(`count(target_info{service_version="1.2.3", process_command_line=""})`, 0, map[string]float64{`{}`: 1})
+}
+
 // A counter refused for some time and accepted later must not look as if
 // everything it counted had just happened.
 func TestReturningCounterIsNotAJump(t *testing.T) {
@@ -387,6 +461,26 @@ func TestExemplarsLeadToKeptTraces(t *testing.T) {
 	res := l.store.Exemplars(0, math.MaxInt64, kept, sel)
 	if len(res) != 1 || res[0].SeriesLabels.Get("le") != "1" || len(res[0].Exemplars) != 1 || res[0].Exemplars[0].Labels.Get("trace_id") != pinned[1].String() {
 		t.Errorf("%+v", res)
+	}
+}
+
+func TestExemplarsFindTheirBucket(t *testing.T) {
+	l := newLab(t, Limits{})
+	h := &metricspb.HistogramDataPoint{TimeUnixNano: ns(base), Count: 9, ExplicitBounds: []float64{1, 1, 2, 4}, BucketCounts: []uint64{9, 0, 0, 0, 0}}
+	for i, v := range []float64{0.5, 1, 1.5, 2, 1.7, 100, math.NaN(), math.Inf(1)} {
+		at := base.Add(time.Duration(i) * time.Millisecond)
+		if v == 1.7 {
+			at = base // older than the one before it
+		}
+		h.Exemplars = append(h.Exemplars, &metricspb.Exemplar{TimeUnixNano: ns(at), Value: &metricspb.Exemplar_AsDouble{AsDouble: v}, TraceId: append(make([]byte, 15), 1), SpanId: append(make([]byte, 7), 1)})
+	}
+	l.writer.Write(request(nil, &metricspb.Metric{Name: "h", Data: &metricspb.Metric_Histogram{Histogram: &metricspb.Histogram{AggregationTemporality: cumulative, DataPoints: []*metricspb.HistogramDataPoint{h}}}}))
+	got := map[string]float64{}
+	for _, r := range l.store.Exemplars(0, math.MaxInt64, func(trace.TraceID) bool { return true }, nil) {
+		got[r.SeriesLabels.Get("le")] = r.Exemplars[0].Value
+	}
+	if want := map[string]float64{"1": 1, "2": 2, "+Inf": 100}; !maps.Equal(got, want) {
+		t.Errorf("got %v, want %v", got, want)
 	}
 }
 

@@ -379,6 +379,7 @@ A table counts from its first version, so 200 with no rows means that there is n
 - OTLP/HTTP protobuf to `telemetry:4318`. Semantic conventions of OpenTelemetry for names.
   A request has at most 4 MiB after decompression and 24 MiB once decoded, about 8,000 spans with nine attributes. More is 413, which senders
   do not repeat: use smaller batches.
+  A metric point with more than 4 KiB of attributes is refused: `labels_too_long` in the partial success.
 - Compatible with Prometheus: `/api/v1/query`, `query_range`, `query_exemplars`, `series`, `labels`, `label/{name}/values`, `metadata`, `alerts`, `rules`.
   Two requests that read series run at a time, `/api/graph` included, and each has 10 s with the wait: after that 503. An expression has at most 8 KiB.
 - `/api/traces?service=&min_duration_ms=&error=&limit=` and `/api/traces/{trace_id}`, whose `linked_from` lists the traces that point to it: this is
