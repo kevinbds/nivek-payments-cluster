@@ -10,7 +10,8 @@
 //   LICENSES.txt     our license and the ones of everything that is in the images
 
 import { execFile } from 'node:child_process';
-import { copyFile, mkdir, readdir, readFile, rm, stat, writeFile } from 'node:fs/promises';
+import { copyFile, mkdir, mkdtemp, readdir, readFile, rm, stat, writeFile } from 'node:fs/promises';
+import { tmpdir } from 'node:os';
 import path from 'node:path';
 import { promisify } from 'node:util';
 import { render, unzip } from './notices.mjs';
@@ -53,10 +54,16 @@ export async function finish(out, images, contents, manifests = path.join(root, 
 
 /** The types of client.js in one file: the interfaces that client.ts takes from types.ts are copied into it. */
 export async function clientTypes() {
-  const { default: ts } = await import('typescript'); // Slow to load, and only a release needs it.
-  const read = (f) => readFile(path.join(root, 'runtime/src', f), 'utf8');
-  const types = await read('types.ts');
-  const { outputText } = ts.transpileDeclaration(await read('client.ts'), { fileName: 'client.ts', compilerOptions: { target: ts.ScriptTarget.ES2024 } });
+  const types = await readFile(path.join(root, 'runtime/src/types.ts'), 'utf8');
+  const to = await mkdtemp(path.join(tmpdir(), 'client-types-'));
+  let outputText;
+  try {
+    const tsc = path.join(root, 'node_modules/typescript/bin/tsc');
+    await run(process.execPath, [tsc, '--project', root, '--noEmit', 'false', '--declaration', '--emitDeclarationOnly', '--rootDir', root, '--outDir', to]);
+    outputText = await readFile(path.join(to, 'runtime/src/client.d.ts'), 'utf8');
+  } finally {
+    await rm(to, { recursive: true, force: true });
+  }
   const copy = (name) => new RegExp(`^export interface ${name} \\{.*?^\\}\\n`, 'ms').exec(types)[0];
   return outputText
     .replace(/^export type \{.*\} from '\.\/types\.ts';\n/m, '')
