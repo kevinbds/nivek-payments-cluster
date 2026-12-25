@@ -346,6 +346,10 @@ func (h Handler) get(w http.ResponseWriter, r *http.Request, bucketName, key str
 		return err
 	}
 	defer func() { _ = body.Close() }()
+	// Nothing is read here, but the file is opened while 500 is still possible.
+	if _, err := body.Read(nil); err != nil && err != io.EOF {
+		return err
+	}
 	head := w.Header()
 	head.Set("ETag", quote(o.ETag))
 	head.Set("Content-Type", o.Type)
@@ -353,8 +357,26 @@ func (h Handler) get(w http.ResponseWriter, r *http.Request, bucketName, key str
 		head.Set("Content-Type", "binary/octet-stream")
 	}
 	// ServeContent implements Range, If-Match, If-None-Match and HEAD.
-	http.ServeContent(w, r, "", time.UnixMilli(o.Modified), body)
+	content := &watched{ReadSeeker: body}
+	http.ServeContent(w, r, "", time.UnixMilli(o.Modified), content)
+	if content.err != nil {
+		slog.ErrorContext(r.Context(), "the object was cut short", "path", r.URL.Path, "err", content.err)
+	}
 	return nil
+}
+
+// watched keeps the error of a Read, which ServeContent does not report.
+type watched struct {
+	io.ReadSeeker
+	err error
+}
+
+func (c *watched) Read(p []byte) (int, error) {
+	n, err := c.ReadSeeker.Read(p)
+	if err != nil && err != io.EOF {
+		c.err = err
+	}
+	return n, err
 }
 
 func (h Handler) multipart(w http.ResponseWriter, r *http.Request, bucketName, key, id string, q url.Values) error {

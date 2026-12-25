@@ -8,9 +8,12 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"log"
+	"log/slog"
 	"net"
 	"net/http"
 	"net/http/httptest"
+	"os"
 	"slices"
 	"strconv"
 	"strings"
@@ -308,6 +311,35 @@ func TestUploadIsWhatWasAnnounced(t *testing.T) {
 		if w := send(t, h, x[0], "/lake/k?uploadId="+id+x[1], "", x[2:]...); w.Code != 501 {
 			t.Errorf("%v: %d %s", x, w.Code, w.Body)
 		}
+	}
+}
+
+// A store that lost bytes says so, to the client as long as it can and always
+// in the log.
+func TestDamagedObject(t *testing.T) {
+	var said bytes.Buffer
+	before, output, flags := slog.Default(), log.Writer(), log.Flags()
+	slog.SetDefault(slog.New(slog.NewTextHandler(&said, nil))) // also changes package log
+	t.Cleanup(func() { slog.SetDefault(before); log.SetOutput(output); log.SetFlags(flags) })
+	s := open(t, t.TempDir())
+	file := s.blobPath(put(t, s, "k", "0123456789").Blobs[0].ID)
+	put(t, s, "empty", "")
+
+	if w := send(t, Handler{Store: s}, "GET", "/lake/empty", ""); w.Code != 200 || said.Len() > 0 {
+		t.Errorf("an empty object: %d %s, log %q", w.Code, w.Body, &said)
+	}
+	if err := os.Truncate(file, 4); err != nil {
+		t.Fatal(err)
+	}
+	if w := send(t, Handler{Store: s}, "GET", "/lake/k", ""); w.Body.String() != "0123" || !strings.Contains(said.String(), "path=/lake/k") {
+		t.Errorf("a short blob: %q, log %q", w.Body, &said)
+	}
+	said.Reset()
+	if err := os.Remove(file); err != nil {
+		t.Fatal(err)
+	}
+	if w := send(t, Handler{Store: s}, "GET", "/lake/k", ""); w.Code != 500 || !strings.Contains(said.String(), "path=/lake/k") {
+		t.Errorf("a missing blob: %d, log %q", w.Code, &said)
 	}
 }
 
