@@ -225,7 +225,8 @@ pods of the namespace reach the broker, the database and the object store.
 - Durable, explicit ack, no delivery limit in the broker, `AckWait` 10 s. Ask for one message at a time per handler, because `AckWait`
   runs from the delivery. The handler gets nine tenths of it.
 - After an error, NAK with a delay of 100 ms that doubles up to 10 s. After 20 deliveries (about two minutes), or at once for an error that
-  no retry can fix, the message is dead. A message that arrives for the 21st time killed every pod that tried it: bury it without running it.
+  no retry can fix, the message is dead. A message that arrives for the 21st time was never finished: the pods that tried it died, or its dead
+  letter could not be written. Bury it without running it. The log of the consumer has its last error, if there was one.
 - When everything fails, take messages more slowly. The backlog is safer in the stream than spending its attempts.
 - A retry changes the order.
 
@@ -377,7 +378,8 @@ A table counts from its first version, so 200 with no rows means that there is n
 - `/api/logs?trace_id=&service=&severity=&limit=`, `/api/graph?window=` (calls between services, queues included) and
   `/api/stream?service=&trace_id=` (spans and logs as they arrive).
 - Every consumer counts `messaging.client.consumed.messages` with `outcome` (`ack`, `retry`, `dead`) and records `messaging.process.duration` in seconds,
-  in any language: the alert rules and the panels read these names.
+  in any language: the alert rules and the panels read these names. `lake-writer` reads `CDC` in batches: it counts only `dead`, and
+  `lake.bronze.rows` has the rest.
 - Each service that decides something about a payment writes one line in its trace, with `payment_id`: `payment received` (`payments-api`),
   `payment scored` (`antifraud`), `money moved` or `transfer refused` (`ledger`), `payment settled`, `payment declined` or `payment failed`
   (`processor`). A payment that is not traced has none: an import traces the first of each batch.

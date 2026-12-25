@@ -6,7 +6,9 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"log/slog"
 	"slices"
+	"strings"
 	"sync"
 	"sync/atomic"
 	"testing"
@@ -19,6 +21,8 @@ import (
 	"github.com/nats-io/nats.go/jetstream"
 	"go.opentelemetry.io/otel"
 	"go.opentelemetry.io/otel/propagation"
+	sdkmetric "go.opentelemetry.io/otel/sdk/metric"
+	"go.opentelemetry.io/otel/sdk/metric/metricdata"
 	"go.opentelemetry.io/otel/trace"
 	"golang.org/x/sync/errgroup"
 )
@@ -403,6 +407,101 @@ func TestTooLargeToBury(t *testing.T) {
 		t.Fatal(err)
 	}
 }
+
+// deaths counts the dead messages of a consumer that the metrics know.
+func deaths(t *testing.T, metrics *sdkmetric.ManualReader, consumer string) (n int64) {
+	t.Helper()
+	var all metricdata.ResourceMetrics
+	if err := metrics.Collect(t.Context(), &all); err != nil {
+		t.Fatal(err)
+	}
+	for _, scope := range all.ScopeMetrics {
+		for _, m := range scope.Metrics {
+			if m.Name != "messaging.client.consumed.messages" {
+				continue
+			}
+			for _, p := range m.Data.(metricdata.Sum[int64]).DataPoints {
+				name, _ := p.Attributes.Value("messaging.consumer.group.name")
+				if outcome, _ := p.Attributes.Value("outcome"); outcome.AsString() == "dead" && name.AsString() == consumer {
+					n += p.Value
+				}
+			}
+		}
+	}
+	return n
+}
+
+// The alert for dead letters reads this metric.
+func TestEachDeathCountsOnce(t *testing.T) {
+	testkit.NATS(t)
+	metrics := sdkmetric.NewManualReader()
+	otel.SetMeterProvider(sdkmetric.NewMeterProvider(sdkmetric.WithReader(metrics)))
+	ctx, c := connect(t)
+	stop := consume(t, c, requests, func(context.Context, natsx.Message) error { return natsx.Permanent(errors.New("no")) })
+	if err := c.Publish(ctx, "payments.requested", "1", []byte("{}")); err != nil {
+		t.Fatal(err)
+	}
+	eventually(t, "a dead letter", func() bool { return stored(t, c, "DLQ") == 1 })
+	stop()
+	if n := deaths(t, metrics, "t"); n != 1 {
+		t.Fatalf("one death counted %d times", n)
+	}
+	// A reader without acks buries what it reads again.
+	if err := c.Publish(ctx, "cdc.payments.payments", "cdc:7", []byte("not json")); err != nil {
+		t.Fatal(err)
+	}
+	for range 2 {
+		cons, err := c.JS.OrderedConsumer(ctx, "CDC", jetstream.OrderedConsumerConfig{})
+		if err != nil {
+			t.Fatal(err)
+		}
+		m, err := cons.Next()
+		if err != nil {
+			t.Fatal(err)
+		}
+		if err := c.Bury(ctx, "lake-bronze", m, errors.New("bad payload")); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if n := deaths(t, metrics, "lake-bronze"); n != 1 {
+		t.Fatalf("one death counted %d times", n)
+	}
+}
+
+// While the dead letter cannot be written, the log is the only place with the
+// reason.
+func TestFailedBurialLogsTheCause(t *testing.T) {
+	testkit.NATS(t)
+	ctx, c := connect(t)
+	lines := make(chan string, 100)
+	before := slog.Default()
+	slog.SetDefault(slog.New(slog.NewTextHandler(lineWriter(lines), nil)))
+	t.Cleanup(func() { slog.SetDefault(before) })
+	if err := c.JS.DeleteStream(ctx, "DLQ"); err != nil {
+		t.Fatal(err)
+	}
+	consume(t, c, requests, func(context.Context, natsx.Message) error { return natsx.Permanent(errors.New("the real cause")) })
+	if err := c.Publish(ctx, "payments.requested", "1", []byte("{}")); err != nil {
+		t.Fatal(err)
+	}
+	for {
+		select {
+		case line := <-lines:
+			if strings.Contains(line, "dead letter not written") {
+				if !strings.Contains(line, "the real cause") {
+					t.Fatal(line)
+				}
+				return
+			}
+		case <-ctx.Done():
+			t.Fatal("no line")
+		}
+	}
+}
+
+type lineWriter chan<- string
+
+func (w lineWriter) Write(b []byte) (int, error) { w <- string(b); return len(b), nil }
 
 func TestPermanentNil(t *testing.T) {
 	if natsx.Permanent(nil) != nil {

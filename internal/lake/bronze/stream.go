@@ -17,7 +17,6 @@ import (
 	"go.opentelemetry.io/otel/attribute"
 	"go.opentelemetry.io/otel/codes"
 	"go.opentelemetry.io/otel/metric"
-	"go.opentelemetry.io/otel/propagation"
 	"go.opentelemetry.io/otel/trace"
 )
 
@@ -228,8 +227,7 @@ func (r *reader) commit(ctx context.Context, msgs []received) (err error) {
 			continue
 		}
 		c.seq = m.seq
-		// Not HeaderCarrier: names are case-sensitive in the queue.
-		c.from = trace.SpanContextFromContext(otel.GetTextMapPropagator().Extract(context.Background(), propagation.MapCarrier{"traceparent": m.Headers().Get("traceparent")}))
+		c.from = trace.SpanContextFromContext(natsx.Extract(context.Background(), m.Headers()))
 		groups[table] = append(groups[table], c)
 	}
 	last := msgs[len(msgs)-1].position

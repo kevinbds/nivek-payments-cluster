@@ -25,6 +25,9 @@ import (
 	"github.com/kevinbds/nivek-payments-cluster/internal/payments"
 	"github.com/kevinbds/nivek-payments-cluster/internal/pgxx"
 	"github.com/kevinbds/nivek-payments-cluster/internal/testkit"
+	"go.opentelemetry.io/otel"
+	"go.opentelemetry.io/otel/propagation"
+	"go.opentelemetry.io/otel/trace"
 )
 
 type fixture struct {
@@ -759,7 +762,9 @@ func (c *counted) count() int64 { c.mu.Lock(); defer c.mu.Unlock(); return c.n }
 func TestDeadLetters(t *testing.T) {
 	testkit.NATS(t)
 	f := start(t)
-	ctx, cancel := context.WithCancel(t.Context())
+	otel.SetTextMapPropagator(propagation.TraceContext{})
+	origin := trace.NewSpanContext(trace.SpanContextConfig{TraceID: trace.TraceID{1}, SpanID: trace.SpanID{2}, TraceFlags: trace.FlagsSampled})
+	ctx, cancel := context.WithCancel(trace.ContextWithSpanContext(t.Context(), origin))
 	defer cancel()
 	q, err := natsx.Connect(ctx, "test")
 	if err != nil {
@@ -799,7 +804,8 @@ func TestDeadLetters(t *testing.T) {
 		f.get("/v1/dead-letters").decode(t, &l)
 	}
 	for _, d := range l.Dead {
-		if d.Consumer != "picky" || d.Subject != "payments.scored" || d.Reason != "cannot read this" || !strings.HasPrefix(d.MessageID, "id-") {
+		if d.Consumer != "picky" || d.Subject != "payments.scored" || d.Reason != "cannot read this" || !strings.HasPrefix(d.MessageID, "id-") ||
+			d.TraceID != origin.TraceID().String() {
 			t.Fatalf("%+v", d)
 		}
 	}

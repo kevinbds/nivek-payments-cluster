@@ -124,6 +124,12 @@ func (c *Client) declare(ctx context.Context, cfg jetstream.StreamConfig) error 
 	return err
 }
 
+// labels of messaging.client.consumed.messages, which the alert rules read.
+func labels(consumer, subject, outcome string) metric.MeasurementOption {
+	return metric.WithAttributes(attribute.String("messaging.consumer.group.name", consumer),
+		attribute.String("messaging.destination.name", subject), attribute.String("outcome", outcome))
+}
+
 func version() map[string]string { return map[string]string{versionKey: strconv.Itoa(configVersion)} }
 
 func newer(metadata map[string]string) bool {
@@ -187,6 +193,11 @@ func (c *Client) PublishJSON(ctx context.Context, subject, id string, v any) err
 		return err
 	}
 	return c.Publish(ctx, subject, id, b)
+}
+
+// Extract returns ctx with the trace that a message carries.
+func Extract(ctx context.Context, h nats.Header) context.Context {
+	return otel.GetTextMapPropagator().Extract(ctx, carrier(h))
 }
 
 // carrier keeps names as they are. NATS headers are case-sensitive, and the

@@ -12,8 +12,6 @@ import (
 
 	"github.com/kevinbds/nivek-payments-cluster/internal/natsx"
 	"github.com/nats-io/nats.go/jetstream"
-	"go.opentelemetry.io/otel"
-	"go.opentelemetry.io/otel/propagation"
 	"go.opentelemetry.io/otel/trace"
 )
 
@@ -102,8 +100,7 @@ func describeDead(m *jetstream.RawStreamMsg) deadLetter {
 }
 
 func originalTrace(m *jetstream.RawStreamMsg) trace.SpanContext {
-	ctx := otel.GetTextMapPropagator().Extract(context.Background(), propagation.HeaderCarrier(m.Header))
-	return trace.SpanContextFromContext(ctx)
+	return trace.SpanContextFromContext(natsx.Extract(context.Background(), m.Header))
 }
 
 // replayDeadLetter puts the message back in its queue, in the trace it was

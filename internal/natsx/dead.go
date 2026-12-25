@@ -35,7 +35,7 @@ func messageID(h nats.Header) string {
 // Bury copies a message to dlq.<consumer>.<subject>, with the reason, and
 // returns after the broker confirmed it. The original stays where it is: only
 // then may the caller TERM it, or move past it when it reads without acks.
-// Consume does all of this by itself.
+// Consume does all of this by itself. The message is counted here, as dead.
 func (c *Client) Bury(ctx context.Context, consumer string, m jetstream.Msg, cause error) error {
 	meta, err := m.Metadata()
 	if err != nil {
@@ -49,7 +49,11 @@ func (c *Client) Bury(ctx context.Context, consumer string, m jetstream.Msg, cau
 	msg.Header.Set(HeaderDeadConsumer, consumer)
 	msg.Header.Set(HeaderDeadReason, short(cause.Error()))
 	msg.Header.Set(HeaderDeadAttempts, strconv.FormatUint(meta.NumDelivered, 10))
-	_, err = c.JS.PublishMsg(ctx, msg)
+	ack, err := c.JS.PublishMsg(ctx, msg)
+	// A reader without acks buries again what it reads again.
+	if err == nil && !ack.Duplicate {
+		c.handled.Add(ctx, 1, labels(consumer, m.Subject(), "dead"))
+	}
 	return err
 }
 

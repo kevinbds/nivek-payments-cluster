@@ -11,10 +11,8 @@ import (
 	"github.com/kevinbds/nivek-payments-cluster/internal/platform"
 	"github.com/nats-io/nats.go"
 	"github.com/nats-io/nats.go/jetstream"
-	"go.opentelemetry.io/otel"
 	"go.opentelemetry.io/otel/attribute"
 	"go.opentelemetry.io/otel/codes"
-	"go.opentelemetry.io/otel/metric"
 	"go.opentelemetry.io/otel/trace"
 	"golang.org/x/sync/errgroup"
 	"golang.org/x/sync/semaphore"
@@ -170,7 +168,7 @@ func (w worker) handle(ctx context.Context, m jetstream.Msg) bool {
 	defer cancel()
 
 	attempt := int(meta.NumDelivered)
-	ctx = otel.GetTextMapPropagator().Extract(ctx, carrier(m.Headers()))
+	ctx = Extract(ctx, m.Headers())
 	ctx, span := w.tracer.Start(ctx, "process "+m.Subject(), trace.WithSpanKind(trace.SpanKindConsumer), trace.WithAttributes(
 		attribute.String("messaging.system", "nats"), attribute.String("messaging.destination.name", m.Subject()),
 		attribute.String("messaging.consumer.group.name", w.spec.Name), attribute.Int("messaging.nats.attempt", attempt),
@@ -180,13 +178,15 @@ func (w worker) handle(ctx context.Context, m jetstream.Msg) bool {
 
 	start, outcome := time.Now(), "ack"
 	defer func() {
-		attrs := metric.WithAttributes(attribute.String("messaging.consumer.group.name", w.spec.Name), attribute.String("messaging.destination.name", m.Subject()), attribute.String("outcome", outcome))
-		w.handled.Add(ctx, 1, attrs)
+		attrs := labels(w.spec.Name, m.Subject(), outcome)
+		if outcome != "dead" { // Bury counts those
+			w.handled.Add(ctx, 1, attrs)
+		}
 		w.duration.Record(ctx, time.Since(start).Seconds(), attrs)
 	}()
 
 	if attempt > w.spec.MaxDeliver {
-		// Every delivery ended without an answer: the pod died each time.
+		// The pods that tried it died, or could not write its dead letter.
 		err = Permanent(fmt.Errorf("delivered %d times without an answer", attempt-1))
 	} else {
 		err = w.call(limited, Message{Subject: m.Subject(), ID: messageID(m.Headers()), Data: m.Data(),
@@ -204,7 +204,7 @@ func (w worker) handle(ctx context.Context, m jetstream.Msg) bool {
 	var fatal permanent
 	if errors.As(err, &fatal) || attempt >= w.spec.MaxDeliver {
 		if dlq := w.Bury(ctx, w.spec.Name, m, err); dlq != nil {
-			slog.ErrorContext(ctx, "dead letter not written, retrying the message", "err", dlq)
+			slog.ErrorContext(ctx, "dead letter not written, retrying the message", "subject", m.Subject(), "consumer", w.spec.Name, "err", dlq, "cause", err)
 			outcome = "retry"
 			_ = m.NakWithDelay(30 * time.Second)
 			return false
