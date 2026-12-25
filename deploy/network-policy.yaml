@@ -1,0 +1,32 @@
+# Postgres, NATS and the object store trust whoever reaches them, so only the
+# pods of the same namespace may. This needs a network plugin that enforces it,
+# as the ones of k3s and of most clusters do.
+apiVersion: networking.k8s.io/v1
+kind: NetworkPolicy
+metadata:
+  name: data-stores
+spec:
+  podSelector:
+    matchExpressions:
+      - key: app
+        operator: In
+        values: [nats, object-store, postgres]
+  policyTypes: [Ingress]
+  ingress:
+    - from:
+        - podSelector: {}
+---
+# The adapter that gives nats_consumer_pending to the autoscalers may run in
+# another namespace. It reads the monitoring port, which changes nothing.
+apiVersion: networking.k8s.io/v1
+kind: NetworkPolicy
+metadata:
+  name: nats-monitor
+spec:
+  podSelector:
+    matchLabels:
+      app: nats
+  policyTypes: [Ingress]
+  ingress:
+    - ports:
+        - port: 8080

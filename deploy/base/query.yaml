@@ -34,7 +34,8 @@ spec:
           envFrom:
             - configMapRef:
                 name: platform
-          # The prototype used from 170 to 260 MB for the whole process.
+          # For the wasm memory alone, as in every JavaScript image. A Node process
+          # rests at about 360 MiB, so deploy/kustomization.yaml raises it on Linux.
           resources:
             limits:
               memory: 384Mi

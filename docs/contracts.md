@@ -214,6 +214,10 @@ Message ids: `<event id from outbox>`; for `payments.scored` it is `scored:<paym
 repeated id for two minutes and may forget it when it restarts. That saves work, it does not guarantee anything: consumers are idempotent
 by what is in the payload.
 
+The broker has no `authorization`: who reaches its port can publish an approved payment, and the ledger moves the money. Real data needs
+a user per service, with the password from a Secret; `NATS_URL` accepts both. On Kubernetes, `deploy/network-policy.yaml` lets only the
+pods of the namespace reach the broker, the database and the object store.
+
 ### Consumers
 
 `natsx.Consume` does all of this. A consumer in another language does the same:

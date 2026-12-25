@@ -48,6 +48,11 @@ spec:
           # sync_interval has no flag, so the server needs a file. By default the
           # server acks before the message is synced to the disk, and the outbox
           # deletes an event when it gets the ack.
+          #
+          # There is no authorization: who reaches the port can publish an approved
+          # payment, and the ledger moves the money. The messages here are about
+          # generated payments. Real data needs `authorization` with a user per
+          # service, and NATS_URL with its password, both from a Secret.
           args:
             - sh
             - -c

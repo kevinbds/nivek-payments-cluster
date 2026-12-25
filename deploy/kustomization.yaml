@@ -3,6 +3,26 @@
 # Only what a browser does not need is here. It still takes images named like in
 # the files, and an adapter that serves nats_consumer_pending (num_pending +
 # num_ack_pending of a consumer) as an external metric to the autoscalers.
+#
+# Give it a namespace of its own, with kubectl -n: names such as postgres and
+# nats may be taken in another one, and every pod in it can reach the data.
+#
+# The object store takes every request until it has credentials. Generate the
+# Secret in an overlay, and give it to object-store, lake-writer and query:
+#
+#   secretGenerator:
+#     - name: lake-credentials
+#       envs: [lake-credentials.env] # AWS_ACCESS_KEY_ID and AWS_SECRET_ACCESS_KEY
+#   patches:
+#     - target:
+#         kind: Deployment
+#         name: object-store|lake-writer|query
+#       patch: |
+#         - op: add
+#           path: /spec/template/spec/containers/0/envFrom/-
+#           value:
+#             secretRef:
+#               name: lake-credentials
 apiVersion: kustomize.config.k8s.io/v1beta1
 kind: Kustomization
 resources:
@@ -21,6 +41,7 @@ resources:
   - base/processor.yaml
   - base/query.yaml
   - base/telemetry.yaml
+  - network-policy.yaml
 patches:
   # Kubernetes changes the endpoints and stops the pod at the same time, so new
   # requests still arrive for a moment. In the browser the endpoints go first.
@@ -31,3 +52,58 @@ patches:
       - op: add
         path: /data/SHUTDOWN_DELAY
         value: 3s
+  # What no image here needs. Without capabilities, as another user than root and
+  # with a file system that is read-only need a test of each image first.
+  - target:
+      kind: Deployment
+    patch: |
+      - op: add
+        path: /spec/template/spec/automountServiceAccountToken
+        value: false
+      - op: add
+        path: /spec/template/spec/securityContext
+        value:
+          seccompProfile:
+            type: RuntimeDefault
+      - op: add
+        path: /spec/template/spec/containers/0/securityContext
+        value:
+          allowPrivilegeEscalation: false
+  # In a browser the limit is about the wasm memory. Here it is about the whole
+  # process: Node with DuckDB takes 360 MiB before the first query, and data and
+  # cache add up to 256 MiB.
+  - target:
+      kind: Deployment
+      name: query
+    patch: |
+      - op: replace
+        path: /spec/template/spec/containers/0/resources/limits/memory
+        value: 768Mi
+  # Go does not see the limit of its container and would be killed with memory
+  # that it could free. Each one gets 80% of its limit, as in a browser: here the
+  # ones with 64Mi, then the two with another limit. telemetry sets its own.
+  - target:
+      kind: ConfigMap
+      name: platform
+    patch: |
+      - op: add
+        path: /data/GOMEMLIMIT
+        value: 51MiB
+  - target:
+      kind: Deployment
+      name: lake-writer
+    patch: |
+      - op: add
+        path: /spec/template/spec/containers/0/env
+        value:
+          - name: GOMEMLIMIT
+            value: 153MiB
+  - target:
+      kind: Deployment
+      name: nats
+    patch: |
+      - op: add
+        path: /spec/template/spec/containers/0/env/-
+        value:
+          name: GOMEMLIMIT
+          value: 76MiB

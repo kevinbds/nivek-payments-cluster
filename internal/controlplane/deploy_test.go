@@ -1,10 +1,15 @@
 package controlplane
 
 import (
+	"bytes"
+	"fmt"
+	"io"
 	"os"
 	"path/filepath"
+	"reflect"
 	"regexp"
 	"slices"
+	"strconv"
 	"strings"
 	"testing"
 
@@ -12,6 +17,7 @@ import (
 	"github.com/kevinbds/nivek-payments-cluster/internal/controlplane/manifest"
 	"github.com/kevinbds/nivek-payments-cluster/internal/controlplane/store"
 	"github.com/kevinbds/nivek-payments-cluster/internal/natsx"
+	"go.yaml.in/yaml/v3"
 )
 
 const base = "../../deploy/base"
@@ -172,6 +178,168 @@ func TestKustomizationListsEveryFile(t *testing.T) {
 		if !strings.Contains(string(b), "\n  - base/"+filepath.Base(f)+"\n") {
 			t.Errorf("kustomization.yaml does not have %s", filepath.Base(f))
 		}
+	}
+}
+
+// kubernetes returns the objects that kubectl apply -k creates. It knows only the
+// patches that the kustomization has: add and replace of JSON Patch.
+func kubernetes(t *testing.T) []map[string]any {
+	t.Helper()
+	const dir = "../../deploy/"
+	read := func(file string) *yaml.Decoder {
+		b, err := os.ReadFile(dir + file)
+		if err != nil {
+			t.Fatal(err)
+		}
+		return yaml.NewDecoder(bytes.NewReader(b))
+	}
+	var k struct {
+		Resources []string
+		Patches   []struct {
+			Target struct{ Kind, Name string }
+			Patch  string
+		}
+	}
+	if err := read("kustomization.yaml").Decode(&k); err != nil {
+		t.Fatal(err)
+	}
+	var objects []map[string]any
+	for _, file := range k.Resources {
+		for d := read(file); ; {
+			var o map[string]any
+			if err := d.Decode(&o); err == io.EOF {
+				break
+			} else if err != nil {
+				t.Fatalf("%s: %v", file, err)
+			}
+			objects = append(objects, o)
+		}
+	}
+	for _, p := range k.Patches {
+		name := regexp.MustCompile("^(?:" + p.Target.Name + ")$")
+		found := false
+		for _, o := range objects {
+			if o["kind"] != p.Target.Kind || p.Target.Name != "" && !name.MatchString(at(o, "metadata", "name").(string)) {
+				continue
+			}
+			found = true
+			var operations []struct {
+				Op, Path string
+				Value    any
+			}
+			if err := yaml.Unmarshal([]byte(p.Patch), &operations); err != nil {
+				t.Fatal(err)
+			}
+			for _, x := range operations {
+				keys := strings.Split(x.Path[1:], "/")
+				last := len(keys) - 1
+				parent := at(o, keys[:last]...)
+				if list, ok := parent.([]any); ok && x.Op == "add" && keys[last] == "-" {
+					at(o, keys[:last-1]...).(map[string]any)[keys[last-1]] = append(list, x.Value)
+					continue
+				}
+				fields, ok := parent.(map[string]any)
+				// An add would also replace what is there, without a word.
+				if _, exists := fields[keys[last]]; !ok || exists != (x.Op == "replace") {
+					t.Fatalf("%s %s does not fit %v", x.Op, x.Path, at(o, "metadata", "name"))
+				}
+				fields[keys[last]] = x.Value
+			}
+		}
+		if !found {
+			t.Errorf("no object for the patch of %+v", p.Target)
+		}
+	}
+	return objects
+}
+
+// at returns nil when there is nothing at the path.
+func at(node any, path ...string) any {
+	for _, key := range path {
+		switch n := node.(type) {
+		case map[string]any:
+			node = n[key]
+		case []any:
+			i, err := strconv.Atoi(key)
+			if err != nil || i >= len(n) {
+				return nil
+			}
+			node = n[i]
+		default:
+			return nil
+		}
+	}
+	return node
+}
+
+func TestDeploymentsOnKubernetes(t *testing.T) {
+	objects := kubernetes(t)
+	platform := objects[slices.IndexFunc(objects, func(o map[string]any) bool { return at(o, "metadata", "name") == "platform" })]
+	for _, o := range objects {
+		if o["kind"] != "Deployment" {
+			continue
+		}
+		name, pod := at(o, "metadata", "name"), at(o, "spec", "template", "spec")
+		container := at(pod, "containers", "0")
+		if at(pod, "automountServiceAccountToken") != false || at(pod, "securityContext", "seccompProfile", "type") != "RuntimeDefault" ||
+			at(container, "securityContext", "allowPrivilegeEscalation") != false {
+			t.Errorf("%s has more rights than it needs", name)
+		}
+
+		var limit, soft int64
+		text, _ := at(container, "resources", "limits", "memory").(string)
+		if _, err := fmt.Sscanf(text, "%dMi", &limit); err != nil {
+			t.Fatalf("%s: limit %q", name, text)
+		}
+		// 360 MiB of Node and DuckDB, 192 MiB of data and 64 MiB of cache.
+		if name == "query" && limit < 616 {
+			t.Errorf("%d MiB are not enough for query", limit)
+		}
+		image, ok := at(o, "spec", "template", "metadata", "annotations", manifest.AnnotationImage).(string)
+		if !ok {
+			image, _, _ = strings.Cut(at(container, "image").(string), ":")
+		}
+		if _, err := os.Stat("../../cmd/" + image); err != nil || name == "telemetry" {
+			continue // not written in Go, or with a limit from its own configuration
+		}
+		text = ""
+		if at(container, "envFrom", "0", "configMapRef", "name") == "platform" {
+			text, _ = at(platform, "data", "GOMEMLIMIT").(string)
+		}
+		env, _ := at(container, "env").([]any)
+		for _, e := range env {
+			if at(e, "name") == "GOMEMLIMIT" {
+				text = at(e, "value").(string)
+			}
+		}
+		if _, err := fmt.Sscanf(text, "%dMiB", &soft); err != nil || soft != limit*8/10 {
+			t.Errorf("%s: GOMEMLIMIT %q with a limit of %d MiB", name, text, limit)
+		}
+	}
+}
+
+// Whatever keeps data in a volume has no password.
+func TestOnlyTheNamespaceReachesTheData(t *testing.T) {
+	objects := kubernetes(t)
+	i := slices.IndexFunc(objects, func(o map[string]any) bool {
+		return o["kind"] == "NetworkPolicy" && at(o, "metadata", "name") == "data-stores"
+	})
+	if i < 0 {
+		t.Fatal("no NetworkPolicy")
+	}
+	selected, _ := at(objects[i], "spec", "podSelector", "matchExpressions", "0", "values").([]any)
+	var stores []any
+	for _, o := range objects {
+		if o["kind"] == "Deployment" && at(o, "spec", "template", "spec", "volumes") != nil {
+			stores = append(stores, at(o, "spec", "template", "metadata", "labels", "app"))
+		}
+	}
+	if len(stores) == 0 || !slices.Equal(selected, stores) {
+		t.Errorf("the policy is for %v, the data is in %v", selected, stores)
+	}
+	want := []any{map[string]any{"from": []any{map[string]any{"podSelector": map[string]any{}}}}}
+	if got := at(objects[i], "spec", "ingress"); !reflect.DeepEqual(got, want) {
+		t.Errorf("it lets in %v", got)
 	}
 }
 
