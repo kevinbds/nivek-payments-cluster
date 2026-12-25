@@ -54,7 +54,9 @@ no new dependency can fail: without the broker there is nothing to score. Writes
 each other's payments.
 
 A payment is remembered before it is scored. When the message comes again after a crash, the payment does not count itself or anything newer,
-so the second score is the same as the first, and `payments.scored` has the same id.
+so the second score is the same as the first, and `payments.scored` has the same id. The lists are short, 32 payments for a customer and 64 for a
+device. Once newer payments have pushed older ones out, the second score may differ, and a payment that comes later than all of those, such as an
+old dead letter, is scored as if there were no history.
 
 ## Why not the OpenTelemetry SDK
 

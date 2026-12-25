@@ -12,11 +12,14 @@ is refused and the payment is looked at again with the new state.
 
 A payment is written before it is scored. If the pod dies after that, the
 message comes back and finds itself in the list. `features` ignores the payment
-itself and everything newer than it, so the second score equals the first.
+itself and everything newer than it, so the second score equals the first. That
+ends when newer payments have pushed older ones out of the list: a payment that
+comes later than all of those is scored as if there were no history.
 """
 
 import asyncio
 import json
+import logging
 import re
 from collections import OrderedDict
 from collections.abc import Iterable
@@ -26,6 +29,8 @@ from statistics import median
 from typing import Protocol
 
 from .payment import Payment
+
+log = logging.getLogger(__name__)
 
 MINUTES_10 = 600
 HOUR = 3600
@@ -133,7 +138,15 @@ class VelocityStore:
         found = await self._bucket.get(key)
         if found is None:
             return [], 0
-        return [tuple(e) for e in json.loads(found[0])], found[1]
+        try:
+            events = json.loads(found[0])
+            if not isinstance(events, list) or not all(isinstance(e, list) and len(e) == 7 for e in events):
+                raise ValueError("not a list of events")
+        except ValueError as err:
+            # Another release may use another format. The next write replaces it, and until then this key has no history.
+            log.warning("a stored history cannot be read, starting a new one", extra={"err": repr(err)})
+            events = []
+        return [tuple(e) for e in events], found[1]
 
 
 _SAFE = re.compile(r"[-_a-zA-Z0-9]+")

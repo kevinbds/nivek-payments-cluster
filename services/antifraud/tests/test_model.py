@@ -27,7 +27,7 @@ class PaymentTest(unittest.TestCase):
         self.assertAlmostEqual(p.created_at, 1767323045.123456, places=5)
 
     def test_names_the_field_that_is_wrong(self) -> None:
-        for change in ({"amount": 0}, {"amount": True}, {"amount": 1.5}, {"amount": "10"}, {"customer_id": ""}, {"device_id": None}, {"created_at": "2026-01-02T03:04:05"}):
+        for change in ({"amount": 0}, {"amount": True}, {"amount": 1.5}, {"amount": "10"}, {"amount": 2**63}, {"customer_id": ""}, {"device_id": None}, {"created_at": "2026-01-02T03:04:05"}):
             with self.subTest(change), self.assertRaisesRegex(InvalidPayment, next(iter(change))):
                 Payment.parse(json.dumps(payment(**change)).encode())
         for data in (b"", b"[]", b"\xff", json.dumps(payment(payment_id="x")).encode(), json.dumps(payment(created_at="soon")).encode()):
@@ -55,6 +55,25 @@ class VelocityTest(unittest.IsolatedAsyncioTestCase):
         await store.observe(parsed(NOW + 1))
         self.assertEqual(await store.observe(p), first)
         self.assertEqual(first.customer_repeats_10m, 3)
+
+    async def test_a_payment_older_than_the_list_has_no_history(self) -> None:
+        store = VelocityStore(MemoryBucket())
+        for i in range(3):
+            await store.observe(parsed(NOW - 30 + i))
+        p = parsed()
+        self.assertEqual((await store.observe(p)).customer_repeats_10m, 3)
+        for i in range(CUSTOMER_EVENTS):
+            await store.observe(parsed(NOW + 1 + i, device_id="phone.2"))
+        again = await store.observe(p)
+        self.assertEqual((again.customer_payments_10m, again.customer_history, again.usual_amount, again.new_device), (0, 0, 0, False))
+
+    async def test_a_history_of_another_format_is_replaced(self) -> None:
+        for value in (b"not json", b'{"v": 2}', b"[[1, 2]]", b"[1]"):
+            with self.subTest(value), self.assertLogs("antifraud.velocity", logging.WARNING):
+                bucket = MemoryBucket()
+                await bucket.put("customer." + key_part("cust.1"), value, 0)
+                self.assertEqual((await VelocityStore(bucket).observe(parsed(NOW))).customer_history, 0)
+                self.assertEqual((await VelocityStore(bucket).observe(parsed(NOW + 1))).customer_history, 1)
 
     async def test_replicas_do_not_lose_each_others_payments(self) -> None:
         bucket = MemoryBucket()

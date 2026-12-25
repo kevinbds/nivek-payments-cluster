@@ -43,6 +43,9 @@ class Payment:
         amount = body.get("amount")
         if type(amount) is not int or amount <= 0:
             raise InvalidPayment(f"amount must be a positive integer, not {amount!r:.100}")
+        if amount >= 2**63:
+            # The history would keep it, and then no payment of the customer could be scored.
+            raise InvalidPayment(f"amount must fit in 64 bits, not {amount!r:.100}")
         try:
             payment_id = str(UUID(text("payment_id")))
             created_at = datetime.fromisoformat(text("created_at"))
