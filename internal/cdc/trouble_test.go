@@ -196,6 +196,36 @@ func TestOlderDatabase(t *testing.T) {
 	}
 }
 
+// A new queue that takes nothing, as when the disk of the broker is full, must
+// not put one more copy of the tables in the log with every attempt.
+func TestNewQueueWithoutSpace(t *testing.T) {
+	testkit.NATS(t)
+	pool, mq := database(t), queue(t)
+	exec(t, pool, `insert into t values (1, 1), (2, 2)`)
+	stop := start(t, pool, mq, "public.t")
+	eventually(t, "first copy", func() bool { return messages(t, mq) == 2 })
+	stop()
+	if err := mq.JS.DeleteStream(t.Context(), stream); err != nil {
+		t.Fatal(err)
+	}
+	small := jetstream.StreamConfig{Name: stream, Subjects: []string{"cdc.>"}, MaxBytes: 1, Discard: jetstream.DiscardNew}
+	if _, err := mq.JS.CreateStream(t.Context(), small); err != nil {
+		t.Fatal(err)
+	}
+	start(t, pool, mq, "public.t")
+	before := mq.NC.Stats().OutMsgs
+	eventually(t, "many attempts", func() bool { return mq.NC.Stats().OutMsgs > before+30 })
+	var rows int
+	if err := pool.QueryRow(t.Context(), `select count(*) from cdc.change_log`).Scan(&rows); err != nil || rows != 2 {
+		t.Fatalf("%d rows wait in the log: %v", rows, err)
+	}
+	small.MaxBytes = 1 << 20
+	if _, err := mq.JS.UpdateStream(t.Context(), small); err != nil {
+		t.Fatal(err)
+	}
+	eventually(t, "second copy", func() bool { return messages(t, mq) == 2 })
+}
+
 // Only a new connection declares the streams, so the service has to end.
 func TestDeletedStream(t *testing.T) {
 	testkit.NATS(t)

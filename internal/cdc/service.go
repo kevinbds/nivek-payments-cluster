@@ -193,7 +193,9 @@ func (r *reader) lead(ctx context.Context) error {
 					return err
 				}
 				slog.WarnContext(ctx, "the queue and the database do not match, copying the tables again", "queue_is_new", isNew)
-				more = true
+				// The old position is over. A queue that stays empty, because it has no
+				// space, must not cost one more copy with every attempt.
+				more, pos = true, 0
 			}
 			pos, resume = max(pos, last.Source.LSN), false
 		}
