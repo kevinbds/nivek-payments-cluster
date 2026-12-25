@@ -10,6 +10,14 @@ import (
 	"github.com/klauspost/compress/zstd"
 )
 
+// What the reader accepts of one page. The numbers in a file may be damaged,
+// and memory is reserved on their word: a few bytes can claim any number of
+// rows. Writers stay far below.
+const (
+	maxPageRows  = 1 << 20
+	maxPageBytes = 64 << 20
+)
+
 // Fetch returns n bytes from an offset of a file.
 type Fetch func(offset, n int64) ([]byte, error)
 
@@ -72,11 +80,13 @@ func (f *File) describe() error {
 	f.Info.Rows, f.Info.Size = f.meta.int(3), f.size
 	groups := f.meta.list(4)
 	f.Groups = len(groups)
+	rows := int64(0)
 	for i := range groups {
-		chunks, err := f.chunks(i)
+		chunks, n, err := f.chunks(i)
 		if err != nil {
 			return err
 		}
+		rows += n
 		f.Info.RowGroups = append(f.Info.RowGroups, start(chunks[0]))
 		for k, m := range chunks {
 			stats := m.msg(12)
@@ -88,21 +98,29 @@ func (f *File) describe() error {
 			f.Info.Columns[k].add(m.int(7), m.int(5), nulls, low, high)
 		}
 	}
+	if rows != f.Info.Rows {
+		return fmt.Errorf("the row groups have %d rows, and the file says %d", rows, f.Info.Rows)
+	}
 	return nil
 }
 
-func (f *File) chunks(g int) ([]message, error) {
+// chunks returns the columns of a row group and how many rows it has.
+func (f *File) chunks(g int) ([]message, int64, error) {
 	m, _ := f.meta.list(4)[g].(message)
-	list := m.list(1)
+	list, rows := m.list(1), m.int(3)
 	if len(list) != len(f.Columns) || len(list) == 0 {
-		return nil, errors.New("row group does not match the schema")
+		return nil, 0, errors.New("row group does not match the schema")
 	}
 	out := make([]message, len(list))
 	for i, c := range list {
 		cm, _ := c.(message)
 		out[i] = cm.msg(3)
+		size := out[i].int(7)
+		if out[i].int(5) != rows || rows < 0 || size < 0 || size > f.size || start(out[i]) < 0 || start(out[i]) > f.size-size {
+			return nil, 0, fmt.Errorf("column %s of a row group does not fit the file", f.Columns[i].Name)
+		}
 	}
-	return out, nil
+	return out, rows, nil
 }
 
 // start of a chunk: the dictionary comes first when there is one.
@@ -175,26 +193,20 @@ func readBound(t Type, raw any) any {
 
 // ReadGroup decodes all columns of one row group, with a single request.
 func (f *File) ReadGroup(g int) ([]*Values, error) {
-	chunks, err := f.chunks(g)
+	chunks, _, err := f.chunks(g)
 	if err != nil {
 		return nil, err
 	}
 	from, to := start(chunks[0]), int64(0)
 	for _, m := range chunks {
-		if m.int(7) < 0 || m.int(7) > f.size {
-			return nil, errData
-		}
 		from, to = min(from, start(m)), max(to, start(m)+m.int(7))
-	}
-	if from < 0 || to > f.size || from > to {
-		return nil, errData
 	}
 	b, err := f.fetch(from, to-from)
 	if err != nil {
 		return nil, err
 	}
 	if f.zstd == nil {
-		if f.zstd, err = zstd.NewReader(nil, zstd.WithDecoderConcurrency(1), zstd.WithDecoderLowmem(true)); err != nil {
+		if f.zstd, err = zstd.NewReader(nil, zstd.WithDecoderConcurrency(1), zstd.WithDecoderLowmem(true), zstd.WithDecoderMaxMemory(maxPageBytes)); err != nil {
 			return nil, err
 		}
 	}
@@ -208,19 +220,25 @@ func (f *File) ReadGroup(g int) ([]*Values, error) {
 	return out, nil
 }
 
-func (f *File) decompress(codec int64, b []byte, size int64) ([]byte, error) {
-	if size < 0 || size > 1<<30 {
-		return nil, errData
-	}
+func (f *File) decompress(codec int64, b []byte, size int64) (out []byte, err error) {
 	switch codec {
 	case codecNone:
-		return b, nil
+		out = b
 	case codecSnappy:
-		return s2.Decode(nil, b)
+		// The body has a length of its own, and Decode reserves that.
+		if n, err := s2.DecodedLen(b); err != nil || n > maxPageBytes {
+			return nil, errData
+		}
+		out, err = s2.Decode(nil, b)
 	case codecZstd:
-		return f.zstd.DecodeAll(b, make([]byte, 0, size))
+		out, err = f.zstd.DecodeAll(b, nil)
+	default:
+		return nil, fmt.Errorf("parquet codec %d is not supported", codec)
 	}
-	return nil, fmt.Errorf("parquet codec %d is not supported", codec)
+	if err == nil && int64(len(out)) != size {
+		err = errData
+	}
+	return out, err
 }
 
 func (f *File) column(t Type, m message, b []byte) (*Values, error) {
@@ -248,7 +266,7 @@ func (f *File) column(t Type, m message, b []byte) (*Values, error) {
 				return nil, err
 			}
 		case 0:
-			if err := readPage(v, dict, head.msg(5), body); err != nil {
+			if err := readPage(v, dict, head.msg(5), body, m.int(5)-int64(v.Rows())); err != nil {
 				return nil, err
 			}
 		default:
@@ -258,11 +276,12 @@ func (f *File) column(t Type, m message, b []byte) (*Values, error) {
 	return v, nil
 }
 
-func readPage(v, dict *Values, head message, body []byte) error {
-	rows := int(head.int(1))
-	if len(body) < 4 || rows <= 0 || rows > 1<<28 {
+// readPage adds the rows of a page, at most limit.
+func readPage(v, dict *Values, head message, body []byte, limit int64) error {
+	if n := head.int(1); len(body) < 4 || n <= 0 || n > min(limit, maxPageRows) {
 		return errData
 	}
+	rows := int(head.int(1))
 	n := int(binary.LittleEndian.Uint32(body))
 	if n > len(body)-4 {
 		return errData
@@ -285,9 +304,9 @@ func readPage(v, dict *Values, head message, body []byte) error {
 		if physical[v.Type] == 1 {
 			width = 32
 		}
-		ints, err := readDelta(body, width)
-		if err != nil || len(ints) != count {
-			return errors.Join(errData, err)
+		ints, err := readDelta(body, count, width)
+		if err != nil {
+			return err
 		}
 		v.Ints = append(v.Ints, ints...)
 	case encDict, 2:
@@ -298,8 +317,9 @@ func readPage(v, dict *Values, head message, body []byte) error {
 		if err != nil {
 			return err
 		}
+		text := len(v.Text)
 		for _, i := range index {
-			if i >= uint64(dict.count()) {
+			if i >= uint64(dict.count()) || len(v.Text)-text > maxPageBytes {
 				return errData
 			}
 			switch {

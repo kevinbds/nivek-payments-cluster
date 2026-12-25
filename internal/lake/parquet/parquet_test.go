@@ -4,7 +4,9 @@ package parquet
 
 import (
 	"bytes"
+	"encoding/binary"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"math"
 	"math/rand/v2"
@@ -12,6 +14,7 @@ import (
 	"os/exec"
 	"path/filepath"
 	"reflect"
+	"runtime"
 	"testing"
 	"testing/quick"
 )
@@ -146,7 +149,7 @@ func TestRoundTrip(t *testing.T) {
 
 func TestIntegerEncodings(t *testing.T) {
 	delta := func(v []int64) bool {
-		got, err := readDelta(appendDelta(nil, v, 64), 64)
+		got, err := readDelta(appendDelta(nil, v, 64), len(v), 64)
 		return err == nil && (len(v) == 0 && len(got) == 0 || reflect.DeepEqual(got, v))
 	}
 	if err := quick.Check(delta, nil); err != nil {
@@ -181,23 +184,126 @@ func TestIntegerEncodings(t *testing.T) {
 	}
 }
 
+// readAll reads a file that may be damaged.
+func readAll(b []byte) error {
+	f, err := Open(func(off, n int64) ([]byte, error) {
+		if off < 0 || n < 0 || off > int64(len(b))-n {
+			return nil, errors.New("the reader asked for bytes outside of the file")
+		}
+		return b[off : off+n], nil
+	}, int64(len(b)))
+	if err != nil {
+		return err
+	}
+	for g := range f.Groups {
+		if _, err := f.ReadGroup(g); err != nil {
+			return err
+		}
+	}
+	return nil
+}
+
+// small writes a file with two row groups.
+func small(t testing.TB) []byte {
+	t.Helper()
+	var out bytes.Buffer
+	w, err := NewWriter(&out, columns, 0)
+	if err != nil {
+		t.Fatal(err)
+	}
+	for range 2 {
+		fill(rand.New(rand.NewPCG(1, 1)), w.Values, 12)
+		_ = w.EndRows(12)
+		w.flush()
+	}
+	if info, err := w.Close(); err != nil || len(info.RowGroups) != 2 {
+		t.Fatal(info.RowGroups, err)
+	}
+	return out.Bytes()
+}
+
 // A damaged file gives an error, never a panic.
 func TestDamaged(t *testing.T) {
-	b, _, _ := write(t, 60, 0)
-	for i := range len(b) {
-		bad := bytes.Clone(b)
-		bad[i] ^= 0x55
-		f, err := Open(func(off, n int64) ([]byte, error) {
-			if off < 0 || n < 0 || off+n > int64(len(bad)) {
-				return nil, errData
-			}
-			return bad[off : off+n], nil
-		}, int64(len(bad)))
-		if err != nil {
-			continue
+	b := small(t)
+	if err := readAll(b); err != nil {
+		t.Fatal(err)
+	}
+	footer := len(b) - 8 - int(binary.LittleEndian.Uint32(b[len(b)-8:]))
+	for i := range b {
+		values := []byte{0x55}
+		if i >= footer { // every number that the reader starts from
+			values = []byte{0x55, 0x01, 0x80, 0xff}
 		}
-		for g := range f.Groups {
-			_, _ = f.ReadGroup(g)
+		for _, x := range values {
+			bad := bytes.Clone(b)
+			bad[i] ^= x
+			_ = readAll(bad)
+		}
+	}
+}
+
+func FuzzRead(f *testing.F) {
+	f.Add(small(f))
+	f.Fuzz(func(_ *testing.T, b []byte) { _ = readAll(b) })
+}
+
+// A file may give only one of the two bounds.
+func TestHalfOfTheBounds(t *testing.T) {
+	for _, chunks := range [][2][2]any{
+		{{int64(1), int64(2)}, {int64(1), nil}}, {{int64(1), int64(2)}, {nil, int64(2)}},
+		{{int64(1), nil}, {int64(1), int64(2)}}, {{nil, int64(2)}, {int64(1), int64(2)}},
+	} {
+		c := ColumnInfo{Column: Column{Type: Long}}
+		for _, x := range chunks {
+			c.add(1, 1, 0, x[0], x[1])
+		}
+		if c.Min != nil || c.Max != nil {
+			t.Errorf("%v: %v to %v, but one chunk does not say", chunks, c.Min, c.Max)
+		}
+	}
+}
+
+// The numbers in a file are not believed before there is data for them: a pod
+// cannot recover from an allocation of gigabytes.
+func TestClaims(t *testing.T) {
+	page := func(rows int64) []byte {
+		body := append([]byte{0, 0, 0, 0}, binary.AppendUvarint(nil, uint64(rows)<<1)...)
+		body = append(body, 0) // one run of nulls
+		binary.LittleEndian.PutUint32(body, uint32(len(body)-4))
+		return body
+	}
+	read := func(rows, limit int64) (uint64, error) {
+		var before, after runtime.MemStats
+		runtime.ReadMemStats(&before)
+		err := readPage(NewValues(Long), nil, message{1: rows, 2: int64(encPlain)}, page(rows), limit)
+		runtime.ReadMemStats(&after)
+		return after.TotalAlloc - before.TotalAlloc, err
+	}
+	if _, err := read(1000, 1000); err != nil {
+		t.Fatal(err)
+	}
+	if n, err := read(1<<28, 1<<28); err == nil || n > 1<<20 {
+		t.Errorf("a page of %d bytes with 2^28 rows allocated %d MiB: %v", len(page(1<<28)), n>>20, err)
+	}
+	if _, err := read(1000, 999); err == nil {
+		t.Error("a page has more rows than its column")
+	}
+
+	b, _, _ := write(t, 60, 0)
+	for name, change := range map[string]func(group, column message){
+		"start of a column": func(_, c message) { c[9] = int64(math.MaxInt64 - 10); delete(c, 11) },
+		"size of a column":  func(_, c message) { c[7] = int64(math.MaxInt64) },
+		"rows of a column":  func(_, c message) { c[5] = int64(59) },
+		"rows of a group":   func(g, _ message) { g[3] = int64(61) },
+	} {
+		f, err := Open(fetch(b), int64(len(b)))
+		if err != nil {
+			t.Fatal(err)
+		}
+		group := f.meta.list(4)[0].(message)
+		change(group, group.list(1)[2].(message).msg(3))
+		if _, err := f.ReadGroup(0); err == nil {
+			t.Errorf("%s: no error", name)
 		}
 	}
 }

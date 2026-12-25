@@ -194,7 +194,7 @@ func (v *Values) bounds() (low, high any) {
 	return nil, nil
 }
 
-// widen merges the bounds of two row groups. ok tells if both are known.
+// widen merges the bounds of two row groups, which must all be known.
 func widen(low, high, a, b any) (any, any) {
 	switch x := a.(type) {
 	case int64:
@@ -220,7 +220,7 @@ func (c *ColumnInfo) add(size, values, nulls int64, low, high any) {
 	case values == nulls: // says nothing about bounds
 	case c.Values == c.Nulls:
 		c.Min, c.Max = low, high
-	case low == nil || c.Min == nil:
+	case low == nil || high == nil || c.Min == nil || c.Max == nil:
 		c.Min, c.Max = nil, nil
 	default:
 		c.Min, c.Max = widen(c.Min, c.Max, low, high)

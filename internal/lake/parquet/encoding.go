@@ -194,7 +194,8 @@ func appendDelta(b []byte, values []int64, width int) []byte {
 	return b
 }
 
-func readDelta(src []byte, width int) ([]int64, error) {
+// readDelta reads the total values that the page has besides its nulls.
+func readDelta(src []byte, total, width int) ([]int64, error) {
 	uvarint := func() uint64 {
 		v, n := binary.Uvarint(src)
 		if n <= 0 {
@@ -204,16 +205,19 @@ func readDelta(src []byte, width int) ([]int64, error) {
 		src = src[n:]
 		return v
 	}
-	size, minis, total := int(uvarint()), int(uvarint()), int(uvarint())
+	size, minis, found := int(uvarint()), int(uvarint()), int(uvarint())
 	zigzag := func() int64 { u := uvarint(); return int64(u>>1) ^ -int64(u&1) }
 	last := zigzag()
+	if found != total {
+		return nil, errData
+	}
 	if total == 0 {
 		return nil, nil
 	}
-	if size <= 0 || size > 1<<16 || minis <= 0 || size%minis != 0 || size/minis%32 != 0 || total < 0 || total > 1<<31 {
+	if size <= 0 || size > 1<<16 || minis <= 0 || size%minis != 0 || size/minis%32 != 0 {
 		return nil, errData
 	}
-	out := make([]int64, 1, min(total, 1<<20))
+	out := make([]int64, 1, total)
 	out[0] = last
 	mini := make([]uint64, size/minis)
 	for len(out) < total {
