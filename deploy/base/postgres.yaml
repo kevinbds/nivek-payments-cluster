@@ -39,8 +39,9 @@ spec:
         cluster.browser/image: postgres
     spec:
       containers:
+        # The major version of PGlite, so that both sides know the same SQL.
         - name: postgres
-          image: postgres:18-alpine
+          image: postgres:19-alpine
           ports:
             - containerPort: 5432
           env:
