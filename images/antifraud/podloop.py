@@ -54,6 +54,9 @@ class PodTransport(asyncio.Transport):
 
     def _onclose(self, reset: bool) -> None:
         self._ended = reset
+        if reset and self._closing:
+            # Nobody will take what is still in the buffer, and _deliver ignores a connection that is closing.
+            self._finish(ConnectionResetError("connection reset by peer"))
         self._deliver()
 
     def _deliver(self) -> None:
@@ -132,8 +135,7 @@ class PodTransport(asyncio.Transport):
             self._flush()
 
     def abort(self) -> None:
-        self._out.clear()
-        self.close()
+        self._finish(None)
 
     def _flush(self) -> None:
         while self._out and self._room > 0 and not self._lost:
