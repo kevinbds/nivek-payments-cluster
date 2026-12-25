@@ -78,8 +78,11 @@ visible: when a function called by a `SELECT` changes the columns of a table, th
 ## Durability
 
 With a volume, an answer to a commit leaves only after an fsync of the log that ended on the device, through `flush()` of an OPFS access
-handle. Clients that commit while others wait share one fsync. The tests stop the disk at many points of a workload, start Postgres
-from what a kill or a power cut would have left, and look for every acknowledged transaction.
+handle. Clients that commit while others wait share one fsync. When it fails, for example because the disk is full, those commits are not
+acknowledged: the clients get `57P02`, and the next pod recovers from the log.
+
+The tests stop the disk at many points of a workload, start Postgres from what a kill or a power cut would have left, and look for every
+acknowledged transaction.
 
 `ordered.ts` stores the data before the journal that describes it, so a power cut of the machine leaves no page that Postgres would
 find damaged. That case is tested with a simulated disk, not with a real one.
