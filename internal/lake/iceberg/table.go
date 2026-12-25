@@ -149,7 +149,7 @@ type Table struct {
 	mu      sync.Mutex
 	state   state
 	lists   map[string][]manifest // manifest lists by path, only recent ones
-	retired map[string]time.Time  // files that nobody needs, by key, and since when
+	retired map[string]retired    // files that nobody needs, by key
 }
 
 // state is a version of the table and the ETag of the pointer that named it.

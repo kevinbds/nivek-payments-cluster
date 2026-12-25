@@ -139,8 +139,11 @@ const MaxExpired = 500
 func (t *Table) Expire(ctx context.Context, maxAge time.Duration, keep int) (int, error) {
 	var gone []Snapshot
 	var first Snapshot // the oldest one that stays
+	// Once for all attempts. When the answer to one is lost, it may turn out to
+	// be the one that counts, and gone has to be what it dropped.
+	limit := time.Now().Add(-maxAge).UnixMilli()
 	if err := t.Commit(ctx, func(tx *Tx) error {
-		all, limit := tx.Meta.Snapshots, time.Now().Add(-maxAge).UnixMilli()
+		all := tx.Meta.Snapshots
 		// Snapshots are linear, so the ones to keep are a suffix. What counts is
 		// the age of the next one: until then this was the current version, and
 		// somebody may have started to read it.
@@ -163,7 +166,7 @@ func (t *Table) Expire(ctx context.Context, maxAge time.Duration, keep int) (int
 	// Only now that the commit is public can files go. A crash from here on
 	// leaves orphans, which RemoveOrphans finds.
 	keys, err := t.unneeded(ctx, gone, first)
-	t.retire(keys)
+	t.retire(keys, false)
 	return len(gone), err
 }
 
@@ -208,17 +211,23 @@ func (t *Table) unneeded(ctx context.Context, gone []Snapshot, first Snapshot) (
 	return keys, nil
 }
 
+// retired is a file that waits for Purge.
+type retired struct {
+	since  time.Time
+	orphan bool // nobody knows if its writer is gone
+}
+
 // retire marks files that no version needs. They stay until Purge, because a
 // query may be reading them.
-func (t *Table) retire(keys []string) {
+func (t *Table) retire(keys []string, orphan bool) {
 	t.mu.Lock()
 	defer t.mu.Unlock()
 	if t.retired == nil {
-		t.retired = map[string]time.Time{}
+		t.retired = map[string]retired{}
 	}
 	for _, k := range keys {
 		if _, ok := t.retired[k]; !ok {
-			t.retired[k] = time.Now()
+			t.retired[k] = retired{time.Now(), orphan}
 		}
 	}
 }
@@ -229,28 +238,49 @@ func (t *Table) retire(keys []string) {
 func (t *Table) Purge(ctx context.Context, grace time.Duration) (int, error) {
 	t.mu.Lock()
 	var keys []string
-	for k, at := range t.retired {
-		if time.Since(at) >= grace {
-			keys = append(keys, k)
+	orphans := false
+	for k, r := range t.retired {
+		if time.Since(r.since) >= grace {
+			keys, orphans = append(keys, k), orphans || r.orphan
 		}
 	}
 	t.mu.Unlock()
-	for n, k := range keys {
-		if err := t.c.S3.Delete(ctx, t.c.Bucket, k); err != nil {
-			return n, err
+	var used map[string]bool
+	if orphans {
+		// A computer that slept between the upload of a file and its commit
+		// makes the file look old, and wakes up both writer and sweeper.
+		var err error
+		if used, err = t.reachable(ctx); err != nil {
+			return 0, err
+		}
+	}
+	deleted := 0
+	for _, k := range keys {
+		if !used[k] {
+			if err := t.c.S3.Delete(ctx, t.c.Bucket, k); err != nil {
+				return deleted, err
+			}
+			deleted++
 		}
 		t.mu.Lock()
 		delete(t.retired, k)
 		t.mu.Unlock()
 	}
-	return len(keys), nil
+	return deleted, nil
 }
 
-// reachable is every file that the snapshots of a version need.
-func (t *Table) reachable(ctx context.Context, m *Metadata) (map[string]bool, error) {
-	keys := map[string]bool{}
-	for i := range m.Snapshots {
-		s := &m.Snapshots[i]
+// reachable is every file that the current version of the table needs.
+func (t *Table) reachable(ctx context.Context) (map[string]bool, error) {
+	if err := t.Refresh(ctx); err != nil {
+		return nil, err
+	}
+	now := t.current()
+	keys := map[string]bool{t.metadataKey(now.file): true}
+	for _, l := range now.meta.MetadataLog {
+		keys[t.key(l.File)] = true
+	}
+	for i := range now.meta.Snapshots {
+		s := &now.meta.Snapshots[i]
 		keys[t.key(s.ManifestList)] = true
 		list, err := t.manifests(ctx, s)
 		if err != nil {
@@ -288,19 +318,11 @@ func (t *Table) RemoveOrphans(ctx context.Context, minAge time.Duration) (int, e
 			old = append(old, o.Key)
 		}
 	}
-	if err := t.Refresh(ctx); err != nil {
-		return 0, err
-	}
-	s := t.current()
-	used, err := t.reachable(ctx, s.meta)
+	used, err := t.reachable(ctx)
 	if err != nil {
 		return 0, err
 	}
-	used[t.metadataKey(s.file)] = true
-	for _, l := range s.meta.MetadataLog {
-		used[t.key(l.File)] = true
-	}
 	orphans := slices.DeleteFunc(old, func(k string) bool { return used[k] || !strings.HasPrefix(k, t.prefix) })
-	t.retire(orphans)
+	t.retire(orphans, true)
 	return len(orphans), nil
 }

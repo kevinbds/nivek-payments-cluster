@@ -19,6 +19,7 @@ import (
 
 	"github.com/kevinbds/nivek-payments-cluster/internal/lake/laketest"
 	"github.com/kevinbds/nivek-payments-cluster/internal/lake/parquet"
+	"github.com/kevinbds/nivek-payments-cluster/internal/objectstore/s3"
 )
 
 var fields = []Field{{Name: "id", Type: parquet.Long}, {Name: "status", Type: parquet.String}, {Name: "at", Type: parquet.TimestampTZ}}
@@ -594,6 +595,31 @@ func TestExpire(t *testing.T) {
 	}
 	if left := tb.Metadata().Snapshots; len(left) != 3 || left[0].ID != idle {
 		t.Errorf("%d snapshots are left, and the first is not the one that was current a moment ago", len(left))
+	}
+}
+
+// Two files look lost because their writer sleeps. It wakes up and commits one
+// of them before the purge.
+func TestLateCommit(t *testing.T) {
+	url := laketest.Store(t, nil)
+	tb := create(t, catalog(url))
+	sweeper, err := catalog(url).Load(t.Context(), "bronze.t")
+	if err != nil {
+		t.Fatal(err)
+	}
+	late, lost := file(t, tb, 0, 10, day0), file(t, tb, 10, 10, day0)
+	if n, err := sweeper.RemoveOrphans(t.Context(), 0); n != 2 || err != nil {
+		t.Fatal(n, err)
+	}
+	if err := tb.Commit(t.Context(), func(tx *Tx) error { return tx.Append([]DataFile{late}, nil) }); err != nil {
+		t.Fatal(err)
+	}
+	if n, err := sweeper.Purge(t.Context(), 0); n != 1 || err != nil {
+		t.Errorf("%d files were deleted, want 1 (%v)", n, err)
+	}
+	checkIDs(t, ids(t, tb), 10)
+	if _, err := tb.Open(t.Context(), lost.Path); !errors.Is(err, s3.ErrNotFound) {
+		t.Errorf("the lost file: %v", err)
 	}
 }
 
