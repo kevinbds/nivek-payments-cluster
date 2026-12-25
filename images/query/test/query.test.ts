@@ -1,9 +1,10 @@
 // The query pod as Linux runs it, over tables that the Go writer made. A proxy
 // between the two counts requests and injects faults.
 
+import '../as-browser.ts';
 import assert from 'node:assert/strict';
 import { execFile, spawn, type ChildProcess } from 'node:child_process';
-import { cp, mkdir } from 'node:fs/promises';
+import { cp, mkdir, readFile } from 'node:fs/promises';
 import { createServer, request as forward, type IncomingMessage, type Server, type ServerResponse } from 'node:http';
 import type { AddressInfo } from 'node:net';
 import path from 'node:path';
@@ -11,6 +12,10 @@ import { createInterface } from 'node:readline';
 import { after, before, describe, test } from 'node:test';
 import { promisify } from 'node:util';
 import { tableFromIPC } from 'apache-arrow';
+import { request } from '../../../runtime/src/http.ts';
+import { Network } from '../../../runtime/src/net.ts';
+import type { PodSpec } from '../../../runtime/src/types.ts';
+import { run as runInBrowser } from '../index.ts';
 
 const run = promisify(execFile);
 const root = path.resolve(import.meta.dirname, '../../..');
@@ -58,12 +63,14 @@ class Pod {
   /** Handles a request to the store in place of the store, when it returns true. */
   fault: Fault = () => false;
   readonly url: string;
+  readonly process: ChildProcess;
   readonly #children: ChildProcess[];
   readonly #proxy: Server;
 
-  private constructor(url: string, children: ChildProcess[], proxy: Server) {
+  private constructor(url: string, store: ChildProcess, node: ChildProcess, proxy: Server) {
     this.url = url;
-    this.#children = children;
+    this.process = node;
+    this.#children = [store, node];
     this.#proxy = proxy;
   }
 
@@ -89,7 +96,7 @@ class Pod {
     const ready = line(node, 'stderr', /^ready$/);
     const [, port] = await line(node, 'stderr', /^listening on (\d+)$/);
     await ready;
-    pod = new Pod(`http://127.0.0.1:${port}`, [store, node], proxy);
+    pod = new Pod(`http://127.0.0.1:${port}`, store, node, proxy);
     return pod;
   }
 
@@ -118,6 +125,12 @@ class Pod {
     }
   }
 
+  /** The code that the process ends with. */
+  exit(): Promise<number | null> {
+    if (this.process.exitCode !== null) return Promise.resolve(this.process.exitCode);
+    return new Promise((resolve) => this.process.once('exit', resolve));
+  }
+
   async close(): Promise<void> {
     await Promise.all(
       this.#children.map((c) => {
@@ -132,6 +145,8 @@ class Pod {
   }
 }
 
+// Overflows the stack in the middle of the engine.
+const DEEP = "select json_structure(repeat('[', 100000) || repeat(']', 100000))";
 // Without a join: one would fill the memory first, or not let go of the thread for seconds.
 const ENDLESS = 'select count(*) from range(100000000000) where hash(range) = 0';
 
@@ -559,6 +574,14 @@ describe('what the builder of the models uses', () => {
     // Loading them would show as a second pass.
     assert.deepEqual([a.rows, a.stats.passes], [[[true, new Date().toISOString().slice(0, 10)]], 1]);
   });
+
+  // The last one here: the pod is gone after it.
+  test('a pod whose engine broke says so and ends', async () => {
+    const exit = pod.exit();
+    const answers = await Promise.all([pod.query(DEEP), pod.query('select 1'), pod.query(`select count(*) from ${TABLE}`)]);
+    for (const a of answers) assert.deepEqual([a.status, a.error?.code], [503, 'starting'], JSON.stringify(a));
+    assert.equal(await exit, 1);
+  });
 });
 
 test('a table can have hundreds of commits', async () => {
@@ -607,4 +630,27 @@ test('requests are signed when there are credentials', async () => {
   } finally {
     await wrong.close();
   }
+});
+
+test('in a browser the last answers leave before the pod ends', async () => {
+  const nets: { page: Network; pod: Network } = {
+    page: new Network('page', (m) => m.t === 'dial' && nets.pod.handle({ t: 'conn', id: m.id, port: m.port, from: 'page', via: m.via })),
+    pod: new Network('pod', () => {}),
+  };
+  const ready = Promise.withResolvers<void>();
+  const stopping = new AbortController().signal;
+  const pod: PodSpec = { name: 'query', image: 'query', args: [], env: {}, memoryMiB: 384, labels: {} };
+  const ended = runInBrowser({
+    pod,
+    net: nets.pod,
+    stopping,
+    log: (l) => void (l.startsWith('ready') && ready.resolve()),
+    asset: String,
+    fetchAsset: async (name) => new Response(await readFile(path.join(work, 'assets', name)), { headers: { 'content-type': 'application/wasm' } }),
+  }).finally(() => nets.pod.close());
+  await Promise.race([ready.promise, ended]);
+  const ask = (sql: string) => request(nets.page, 'query', '/v1/query', { method: 'POST', body: JSON.stringify({ sql }) });
+  const answers = Promise.all([DEEP, 'select 1'].map(async (sql) => ((await (await ask(sql)).json()) as Answer).error?.code));
+  await assert.rejects(ended, /the engine stopped/);
+  assert.deepEqual(await answers, ['starting', 'starting']);
 });

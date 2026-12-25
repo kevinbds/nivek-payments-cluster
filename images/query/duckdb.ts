@@ -46,6 +46,14 @@ export class SqlError extends Error {
   }
 }
 
+/** The engine stopped in the middle of a call. What it holds in memory is in an unknown state, so it cannot be used again. */
+export class EngineDied extends Error {
+  constructor(cause: Error) {
+    super(`the engine stopped: ${cause.message}`, { cause });
+    this.name = 'EngineDied';
+  }
+}
+
 export const literal = (s: string): string => `'${s.replaceAll("'", "''")}'`;
 export const identifier = (s: string): string => `"${s.replaceAll('"', '""')}"`;
 
@@ -53,12 +61,15 @@ export class DuckDB {
   readonly #db: Opened;
   readonly #conn: number;
   readonly #extensions: Extensions;
+  readonly #death = Promise.withResolvers<never>();
+  #died: EngineDied | undefined;
 
   private constructor(db: Opened, extensions: Extensions) {
     this.#db = db;
     this.#extensions = extensions;
     const conn = db.connect() as unknown as { _conn: number };
     this.#conn = conn._conn;
+    this.#death.promise.catch(() => {});
   }
 
   static async start({ pages, bucket, asset, memoryMiB, log }: Options): Promise<DuckDB> {
@@ -100,6 +111,11 @@ export class DuckDB {
     return duck;
   }
 
+  /** Rejects when the engine dies. From then on every call throws the same error. */
+  get died(): Promise<never> {
+    return this.#death.promise;
+  }
+
   /** Size of the memory of the engine. It never shrinks. */
   get memoryBytes(): number {
     return this.#db.mod.HEAPU8.length;
@@ -107,33 +123,33 @@ export class DuckDB {
 
   /** Runs a short statement to its end and returns the result as an Arrow stream. */
   execute(sql: string): Uint8Array {
-    return this.#call(() => this.#db.runQuery(this.#conn, sql));
+    return this.#run(() => this.#db.runQuery(this.#conn, sql));
   }
 
   /** Starts a query. The answer is the schema, or null until poll returns it. */
   start(sql: string): Uint8Array | null {
-    return this.#call(() => this.#db.startPendingQuery(this.#conn, sql, true));
+    return this.#run(() => this.#db.startPendingQuery(this.#conn, sql, true));
   }
 
   poll(): Uint8Array | null {
-    return this.#call(() => this.#db.pollPendingQuery(this.#conn));
+    return this.#run(() => this.#db.pollPendingQuery(this.#conn));
   }
 
   /** The next record batch, or null at the end. */
   fetch(): Uint8Array | null {
-    const batch = this.#call(() => this.#db.fetchQueryResults(this.#conn));
+    const batch = this.#run(() => this.#db.fetchQueryResults(this.#conn));
     return batch && batch.length > 0 ? batch : null;
   }
 
   /** Runs a COPY into a file in memory and returns its content. */
   copyOut(statement: (file: string) => string): Uint8Array<ArrayBuffer> {
     const file = 'out.parquet';
-    this.#db.registerFileBuffer(file, new Uint8Array(0));
+    this.#call(() => this.#db.registerFileBuffer(file, new Uint8Array(0)));
     try {
       this.execute(statement(literal(file)));
-      return new Uint8Array(this.#db.copyFileToBuffer(file));
+      return this.#call(() => new Uint8Array(this.#db.copyFileToBuffer(file)));
     } finally {
-      this.#db.dropFile(file);
+      this.drop(file);
     }
   }
 
@@ -142,16 +158,16 @@ export class DuckDB {
    * Avro reader, which asks for a whole file at once, takes the first page for all of it.
    */
   unpaged(path: string): void {
-    this.#db.registerFileURL(path, path, DuckDBDataProtocol.S3, true);
+    this.#call(() => this.#db.registerFileURL(path, path, DuckDBDataProtocol.S3, true));
   }
 
   /** Makes the engine forget what it has of a file. */
   drop(path: string): void {
-    this.#db.dropFile(path);
+    this.#call(() => this.#db.dropFile(path));
   }
 
   cancel(): void {
-    this.#db.cancelPendingQuery(this.#conn);
+    this.#call(() => this.#db.cancelPendingQuery(this.#conn));
   }
 
   /** Time zones and calendars: 6 MB that most queries do not need. */
@@ -163,13 +179,37 @@ export class DuckDB {
     this.#extensions.forget();
   }
 
-  #call<T>(f: () => T): T {
+  /** Runs a part of a statement: when it fails, the statement is wrong. */
+  #run<T>(f: () => T): T {
     try {
-      return f();
+      return this.#call(f);
     } catch (err) {
+      if (err instanceof EngineDied) throw err;
       throw new SqlError(err instanceof Error ? err.message : String(err));
     }
   }
+
+  /** Every call into the engine. */
+  #call<T>(f: () => T): T {
+    if (this.#died) throw this.#died;
+    try {
+      return f();
+    } catch (err) {
+      if (!isFatal(err)) throw err;
+      this.#died = new EngineDied(err);
+      this.#death.reject(this.#died);
+      throw this.#died;
+    }
+  }
+}
+
+/**
+ * A trap, or a stack that overflowed. Both leave the engine without unwinding its frames: its stack pointer and its
+ * locks stay as they were in the middle of the call. An error of a statement is an ordinary Error.
+ */
+function isFatal(err: unknown): err is Error {
+  // Firefox has a class of its own for the stack.
+  return err instanceof WebAssembly.RuntimeError || err instanceof RangeError || (err instanceof Error && err.name === 'InternalError');
 }
 
 /**

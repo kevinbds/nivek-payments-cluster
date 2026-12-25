@@ -36,6 +36,8 @@ async function answer(req: IncomingMessage, res: ServerResponse): Promise<void> 
     signal: gone.signal,
   };
   const out = await handle(request);
+  // A connection that stays open would hold the exit for seconds.
+  if (!server.listening) res.setHeader('connection', 'close');
   res.writeHead(out.status, Object.fromEntries(out.headers));
   if (out.body && req.method !== 'HEAD') await pipeline(Readable.fromWeb(out.body as Parameters<typeof Readable.fromWeb>[0]), res);
   else res.end();
@@ -57,9 +59,13 @@ const connect = (endpoint: URL) => (path: string, options: Outgoing) => fetch(en
 engine = await Engine.start(configure(process.env, connect, asset, log));
 log('ready');
 
-for (const signal of ['SIGTERM', 'SIGINT'] as const) {
-  process.once(signal, () => {
-    server.close(() => process.exit());
-    server.closeIdleConnections();
-  });
+/** Takes no more connections, and exits when the requests in progress have their answers. */
+function close(code: number): void {
+  server.close(() => process.exit(code));
+  server.closeIdleConnections();
 }
+engine.died.catch((err: Error) => {
+  log(err.message);
+  close(1);
+});
+for (const signal of ['SIGTERM', 'SIGINT'] as const) process.once(signal, () => close(0));

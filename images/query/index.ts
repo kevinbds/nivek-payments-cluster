@@ -18,7 +18,14 @@ export const run: JsPodMain = async ({ pod, net, log, fetchAsset, stopping }) =>
   };
   engine = await Engine.start(configure(pod.env, connect, fetchAsset, log));
   log(`ready in ${Math.round(performance.now() - start)} ms`);
-  if (!stopping.aborted) await new Promise((resolve) => stopping.addEventListener('abort', resolve, { once: true }));
-  server.close();
-  await engine.idle();
+  const stopped = new Promise((resolve) => stopping.addEventListener('abort', resolve, { once: true }));
+  try {
+    // Without its engine the pod ends with the error, and the control plane starts another one.
+    if (!stopping.aborted) await Promise.race([stopped, engine.died]);
+  } finally {
+    server.close();
+    await engine.idle();
+    // The connections close with the pod, and the last answers are still on their way out.
+    await new Promise((resolve) => setTimeout(resolve, 100));
+  }
 };

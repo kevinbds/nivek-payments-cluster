@@ -2,7 +2,7 @@
 // describes the routes.
 
 import { BadStatement, Busy, Cancelled, ObjectError, TimedOut, toArrow, type Engine, type Result } from './engine.ts';
-import { SqlError } from './duckdb.ts';
+import { EngineDied, SqlError } from './duckdb.ts';
 import { columns, NoSuchTable, partitioning, snapshots, version, type Table } from './lake.ts';
 import { TooMuchData } from './pages.ts';
 import { BadRequest, parseBuild, parseLineage, parseQuery } from './requests.ts';
@@ -112,6 +112,7 @@ function failure(err: unknown): Response {
   if (err instanceof Cancelled) return problem(409, 'cancelled', message);
   if (err instanceof TooMuchData) return problem(413, 'too_much_data', message);
   if (err instanceof Busy) return problem(429, 'busy', message, { 'retry-after': '1' });
+  if (err instanceof EngineDied) return problem(503, 'starting', message, { 'retry-after': '1' });
   if (err instanceof TimedOut) return problem(504, 'timeout', message);
   if (err instanceof ObjectError) return problem(502, 'object_store', message);
   if (err instanceof SqlError) return err.kind === 'Out of Memory' ? problem(413, 'out_of_memory', message) : problem(400, 'sql', message);

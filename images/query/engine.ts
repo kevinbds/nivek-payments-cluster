@@ -170,6 +170,11 @@ export class Engine {
     return new Engine(options, duck, pages, trace);
   }
 
+  /** Rejects when DuckDB broke. The pod has to end then, because only a new one can answer. */
+  get died(): Promise<never> {
+    return this.#duck.died;
+  }
+
   metrics(): Record<string, number> {
     return {
       ...this.#totals,

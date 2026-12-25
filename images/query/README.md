@@ -43,6 +43,8 @@ Three things in DuckDB make this harder, and each has a workaround in `engine.ts
 - One query at a time. The pod answers `/healthz` and cancels between slices of about 20 ms. A single step of DuckDB can take longer: a cross
   product of 10,000 rows with a large table holds the thread for 6 seconds and more. Nothing inside the pod can stop that, so the liveness probe
   restarts it after a minute.
+- A statement that overflows the stack of DuckDB, such as one that parses JSON 100,000 levels deep, leaves it broken. The queries in the pod get
+  503 `starting` then, and the pod ends, so that a new one takes over.
 - `QUERY_MEMORY_MIB` (192) limits the data inside DuckDB. There is no disk to spill to: beyond it, `out_of_memory`.
 - `_ts::date` and other casts with time zones need the ICU extension, 6 MB, which is loaded by the first query that asks for it. `today()` and
   `current_date` do not. `'2026-01-31T10:00:00-03:00'::timestamp` ignores the offset without an error; use `::timestamptz`.
