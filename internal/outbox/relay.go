@@ -77,6 +77,10 @@ const (
 	// gather is a pause after a round that was not full. Events that arrive
 	// meanwhile share the next one, instead of paying two statements each.
 	gather = 10 * time.Millisecond
+	// publishTime is how long a batch waits for the broker. The client says
+	// nothing when an answer gets lost with its connection, and the whole table
+	// would wait for the end of the lease.
+	publishTime = 5 * time.Second
 )
 
 // Run publishes until ctx ends. It returns an error when the broker answers
@@ -129,16 +133,17 @@ type row struct {
 // some may leave and others fail.
 func (r *Relay) Round(ctx context.Context) (int, error) {
 	lease := cmp.Or(r.Lease, 15*time.Second)
-	// Counted from before the claim, so this deadline always comes earlier
-	// than the lease in the database: a replica that was frozen for a while
-	// finds its context expired instead of publishing late.
-	deadline := time.Now().Add(lease)
-	rows, err := r.claim(ctx, lease, r.batch())
+	// Counted from before the claim, so it always ends earlier than the lease in
+	// the database: a replica that was frozen for a while, or whose connection to
+	// Postgres died without a word, starts again instead of publishing late.
+	leased, cancel := context.WithTimeout(ctx, lease)
+	defer cancel()
+	rows, err := r.claim(leased, lease, r.batch())
 	if err != nil || len(rows) == 0 {
 		return 0, err
 	}
-	sending, cancel := context.WithDeadline(ctx, deadline)
-	defer cancel()
+	sending, stop := context.WithTimeout(leased, publishTime)
+	defer stop()
 
 	// One batch never holds two events of one aggregate, so they can go
 	// together.
@@ -161,10 +166,10 @@ func (r *Relay) Round(ctx context.Context) (int, error) {
 		}
 	}
 	// A pod told to stop still records what the broker already confirmed.
-	end, stop := context.WithTimeout(context.WithoutCancel(ctx), 3*time.Second)
-	defer stop()
+	end, done := context.WithTimeout(context.WithoutCancel(ctx), 3*time.Second)
+	defer done()
 	if err := r.mark(end, sent, failed); err != nil {
-		return 0, fmt.Errorf("mark: %w", err)
+		return 0, errors.Join(fmt.Errorf("mark: %w", err), cause)
 	}
 	count(ctx, r.Table, len(sent), "ok")
 	count(ctx, r.Table, len(failed), "error")
@@ -209,7 +214,7 @@ func (r *Relay) mark(ctx context.Context, sent, failed []int64) error {
 		}
 	}
 	if len(failed) > 0 {
-		if _, err := r.Pool.Exec(ctx, `update `+r.Table+` set locked_by = null, locked_until = now() + least(power(2, attempts), 30) * interval '100 milliseconds'
+		if _, err := r.Pool.Exec(ctx, `update `+r.Table+` set locked_by = null, locked_until = now() + least(power(2, least(attempts, 5)), 30) * interval '100 milliseconds'
 			where id = any($1) and waiting`, failed); err != nil {
 			return err
 		}
@@ -225,6 +230,8 @@ func count(ctx context.Context, table string, n int, outcome string) {
 
 // observe reports how far behind the queue is.
 func (r *Relay) observe(ctx context.Context) error {
+	ctx, cancel := context.WithTimeout(ctx, 30*time.Second)
+	defer cancel()
 	var n int64
 	var age float64
 	if err := r.Pool.QueryRow(ctx, `select count(*), coalesce(extract(epoch from now() - min(created_at)), 0)::float8

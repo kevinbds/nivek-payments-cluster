@@ -255,6 +255,74 @@ func TestRunEndsWhenTheStreamIsGone(t *testing.T) {
 	}
 }
 
+// The network forgets a connection, and nobody hears about it.
+func TestLostAnswerOfPostgres(t *testing.T) {
+	pool := migrated(t)
+	proxy := testkit.NewProxy(t, fmt.Sprintf("127.0.0.1:%d", pool.Config().ConnConfig.Port))
+	t.Setenv("DATABASE_URL", "postgres://postgres@"+proxy.Addr+"/postgres?sslmode=disable")
+	relay := &Relay{Pool: open(t), Queue: publisher(func(context.Context) error { return nil }), Table: Payments, Lease: 300 * time.Millisecond}
+	ctx, cancel := context.WithTimeout(t.Context(), 10*time.Second)
+	defer cancel()
+	emit(t, pool, Event{Aggregate: "a", Subject: "s", Body: 1})
+	proxy.Lose(true)
+	if _, err := relay.Round(ctx); err == nil || ctx.Err() != nil {
+		t.Fatal("the round waits for an answer that will not come", err)
+	}
+	proxy.Lose(false)
+	eventually(t, "the event", func() bool { n, _ := relay.Round(ctx); return n == 1 })
+}
+
+type publisher func(ctx context.Context) error
+
+func (p publisher) Publish(ctx context.Context, _, _ string, _ []byte) error { return p(ctx) }
+
+// An answer of the broker can get lost too, and the other events of the table
+// must not wait for it until the lease ends.
+func TestPublishingHasItsOwnDeadline(t *testing.T) {
+	pool := migrated(t)
+	emit(t, pool, Event{Aggregate: "a", Subject: "s", Body: 1})
+	var left time.Duration
+	r := &Relay{Pool: pool, Table: Payments, Queue: publisher(func(ctx context.Context) error {
+		end, _ := ctx.Deadline()
+		left = time.Until(end)
+		return nil
+	})}
+	if n, err := r.Round(t.Context()); n != 1 || err != nil {
+		t.Fatal(n, err)
+	}
+	if left <= 0 || left > publishTime {
+		t.Fatalf("the broker has %v to answer", left)
+	}
+}
+
+// After an hour with a full queue the pause must still be short, and the
+// error must be the one of the queue.
+func TestManyAttempts(t *testing.T) {
+	pool := migrated(t)
+	emit(t, pool, Event{Aggregate: "a", Subject: "s", Body: 1})
+	if _, err := pool.Exec(t.Context(), "update payments.outbox set attempts = 1023"); err != nil {
+		t.Fatal(err)
+	}
+	full := errors.New("the stream is full")
+	r := &Relay{Pool: pool, Queue: publisher(func(context.Context) error { return full }), Table: Payments}
+	if n, err := r.Round(t.Context()); n != 0 || !errors.Is(err, full) {
+		t.Fatal(n, err)
+	}
+	var pause float64
+	if err := pool.QueryRow(t.Context(), "select extract(epoch from locked_until - now())::float8 from payments.outbox").Scan(&pause); err != nil || pause > 3 {
+		t.Fatalf("the event waits %v s: %v", pause, err)
+	}
+	// Also when the database cannot write it down.
+	if _, err := pool.Exec(t.Context(), "update payments.outbox set locked_until = null"); err != nil {
+		t.Fatal(err)
+	}
+	victim := open(t)
+	r = &Relay{Pool: victim, Queue: publisher(func(context.Context) error { victim.Close(); return full }), Table: Payments}
+	if _, err := r.Round(t.Context()); !errors.Is(err, full) {
+		t.Fatal(err)
+	}
+}
+
 func TestEventsNeedACommit(t *testing.T) {
 	pool := migrated(t)
 	failure := errors.New("changed my mind")

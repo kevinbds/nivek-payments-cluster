@@ -27,9 +27,12 @@ func (j *Janitor) Run(ctx context.Context) {
 		case <-ctx.Done():
 			return
 		case <-tick.C:
-			if err := j.Clean(ctx); err != nil && ctx.Err() == nil {
+			// The next pass goes on where a slow one stops, or a lost connection.
+			pass, cancel := context.WithTimeout(ctx, 5*time.Minute)
+			if err := j.Clean(pass); err != nil && ctx.Err() == nil {
 				slog.Warn("outbox cleaning failed", "err", err)
 			}
+			cancel()
 		}
 	}
 }
