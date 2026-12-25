@@ -116,10 +116,11 @@ func newCluster(t *testing.T, env ...string) *cluster {
 	if err := errors.Join(os.Mkdir(images, 0o755), os.Symlink(self, filepath.Join(images, "payments-cluster"))); err != nil {
 		t.Fatal(err)
 	}
-	api, pods := freePort(t), freePort(t)
-	c := &cluster{t: t, dir: filepath.Join(dir, "state"), base: fmt.Sprintf("http://127.0.0.1:%d", api), port: pods}
-	c.env = append([]string{envChild + "=1", "PATH=" + os.Getenv("PATH"), "STATE_DIR=" + c.dir, "IMAGES_DIR=" + images, "LISTEN_HOST=127.0.0.1",
-		"CONTROL_PLANE_PORT=" + strconv.Itoa(api), "RESTART_BACKOFF=200ms", "RESTART_BACKOFF_MAX=1s"}, env...)
+	// One port for the API and the pods, as with the defaults: all of them use 8080.
+	port := freePort(t)
+	c := &cluster{t: t, dir: filepath.Join(dir, "state"), base: fmt.Sprintf("http://127.0.0.1:%d", port), port: port}
+	c.env = append([]string{envChild + "=1", "PATH=" + os.Getenv("PATH"), "STATE_DIR=" + c.dir, "IMAGES_DIR=" + images,
+		"CONTROL_PLANE_PORT=" + strconv.Itoa(port), "RESTART_BACKOFF=200ms", "RESTART_BACKOFF_MAX=1s"}, env...)
 	c.start()
 	t.Cleanup(c.stop)
 	return c
@@ -421,6 +422,29 @@ func TestPodsAreReplacedAndRestarted(t *testing.T) {
 	c.eventually("a pod calls a service", func() error { _, err := get(client, c.web("web")+"/peer"); return err })
 }
 
+func TestAPILeavesItsPortToThePods(t *testing.T) {
+	t.Setenv("LISTEN_HOST", "")
+	l, err := listen(0)
+	if err != nil {
+		t.Fatal(err)
+	}
+	_ = l.Close()
+	if a := l.Addr().(*net.TCPAddr); !a.IP.IsLoopback() {
+		t.Errorf("without LISTEN_HOST the API listens on %s", a)
+	}
+
+	c := newCluster(t)
+	c.apply(options{name: "web", version: "v1", replicas: 2})
+	for _, p := range c.ready("web", 2) {
+		if p.Restarts != 0 {
+			t.Errorf("%s started %d times", p.Name, p.Restarts+1)
+		}
+	}
+	if a, err := get(http.DefaultClient, c.web("web")+"/"); err != nil || a.Version != "v1" {
+		t.Errorf("answer %+v, %v", a, err)
+	}
+}
+
 func TestPodThatDoesNotStopIsKilled(t *testing.T) {
 	c := newCluster(t)
 	c.apply(options{name: "web", version: "v1", mode: "stubborn", replicas: 1})
@@ -568,6 +592,44 @@ func TestControlPlaneCrashIsNotNoticedByThePods(t *testing.T) {
 		return err
 	})
 	c.ready("web", 1)
+}
+
+// refused starts another control plane that must give up, and returns why.
+func (c *cluster) refused(env ...string) string {
+	c.t.Helper()
+	self, _ := os.Executable()
+	ctx, cancel := context.WithTimeout(c.t.Context(), 20*time.Second)
+	defer cancel()
+	cmd := exec.CommandContext(ctx, self, "control-plane")
+	cmd.Env = append(slices.Clone(c.env), env...)
+	out, err := cmd.CombinedOutput()
+	if err == nil || ctx.Err() != nil {
+		c.t.Errorf("the control plane did not give up: %v", err)
+	}
+	return string(out)
+}
+
+func TestTakenPortDoesNotEndThePods(t *testing.T) {
+	c := newCluster(t)
+	c.apply(options{name: "web", version: "v1", replicas: 1})
+	c.ready("web", 1)
+	pids := c.processes()
+	c.crash()
+	l, err := net.Listen("tcp", strings.TrimPrefix(c.base, "http://"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if out := c.refused(); !strings.Contains(out, "address already in use") {
+		t.Errorf("output %s", out)
+	}
+	_ = l.Close()
+	if now := c.processes(); !slices.Equal(now, pids) {
+		t.Errorf("processes %v became %v", pids, now)
+	}
+	c.start()
+	if p := c.ready("web", 1)[0]; p.Restarts != 0 {
+		t.Errorf("%d restarts", p.Restarts)
+	}
 }
 
 func TestBudgetKeepsPodsPending(t *testing.T) {

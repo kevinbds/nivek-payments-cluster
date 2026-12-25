@@ -8,6 +8,7 @@ import (
 	"fmt"
 	"log/slog"
 	"maps"
+	"net"
 	"net/http"
 	"slices"
 	"time"
@@ -47,13 +48,19 @@ func HTTPClient(timeout time.Duration) *http.Client {
 // SHUTDOWN_DELAY (default 0s) keeps serving that long after ctx ended, with
 // /readyz failing. On Kubernetes new requests still arrive for a moment.
 func ServeHTTP(ctx context.Context, port int, h http.Handler, ready func(context.Context) error) error {
-	delay, err := time.ParseDuration(platform.Env("SHUTDOWN_DELAY", "0s"))
-	if err != nil {
-		return fmt.Errorf("SHUTDOWN_DELAY: %w", err)
-	}
 	ln, err := platform.Listen(port)
 	if err != nil {
 		return err
+	}
+	return Serve(ctx, ln, h, ready)
+}
+
+// Serve is ServeHTTP on a listener that is already open, and closes it.
+func Serve(ctx context.Context, ln net.Listener, h http.Handler, ready func(context.Context) error) error {
+	delay, err := time.ParseDuration(platform.Env("SHUTDOWN_DELAY", "0s"))
+	if err != nil {
+		_ = ln.Close()
+		return fmt.Errorf("SHUTDOWN_DELAY: %w", err)
 	}
 	if h == nil {
 		h = http.NotFoundHandler()

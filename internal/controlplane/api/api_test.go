@@ -6,6 +6,7 @@ import (
 	"encoding/json"
 	"fmt"
 	"io"
+	"net"
 	"net/http"
 	"net/http/httptest"
 	"strings"
@@ -152,6 +153,33 @@ func TestMemoryOfAPodThatDoesNotRun(t *testing.T) {
 	var v clusterView
 	if err := json.Unmarshal([]byte(body), &v); err != nil || v.Memory.UsedBytes != 10<<20 || v.Memory.ReservedBytes != 128<<20 {
 		t.Errorf("%s %v", body, err)
+	}
+}
+
+// A page whose name was changed to point here sends its own name as the host.
+func TestOnlyThisMachine(t *testing.T) {
+	ok := http.HandlerFunc(func(http.ResponseWriter, *http.Request) {})
+	loopback, all := &net.TCPAddr{IP: net.IPv4(127, 0, 0, 1), Port: 8080}, &net.TCPAddr{IP: net.IPv4zero, Port: 8080}
+	for _, c := range []struct {
+		listens *net.TCPAddr
+		host    string
+		want    int
+	}{
+		{loopback, "localhost:8080", http.StatusOK},
+		{loopback, "127.0.0.1:8080", http.StatusOK},
+		{loopback, "[::1]:8080", http.StatusOK},
+		{loopback, "localhost", http.StatusOK},
+		{loopback, "evil.example:8080", http.StatusForbidden},
+		{loopback, "192.0.2.2:8080", http.StatusForbidden},
+		{all, "devbox:8080", http.StatusOK},
+	} {
+		r := httptest.NewRequest(http.MethodPut, "/api/manifests", nil)
+		r.Host = c.host
+		w := httptest.NewRecorder()
+		SameMachine(c.listens, ok).ServeHTTP(w, r)
+		if w.Code != c.want {
+			t.Errorf("listening on %s, host %s: %d %s", c.listens, c.host, w.Code, w.Body)
+		}
 	}
 }
 

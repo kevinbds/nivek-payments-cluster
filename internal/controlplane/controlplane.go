@@ -16,7 +16,14 @@
 // On Linux, where pods are child processes:
 //
 //	IMAGES_DIR             one executable per image, default the directory of this one
+//	LISTEN_HOST            address of the API, default 127.0.0.1
 //	-manifests <path>      file or directory to apply at the start
+//
+// The API has no authorization, and a manifest says which programs run and with
+// which arguments. Whoever reaches it can do on this machine what the user of
+// the control plane can, so another LISTEN_HOST needs a network where everybody
+// may. An address such as 0.0.0.0 includes the ones of the pods: then
+// CONTROL_PLANE_PORT must be a port that no pod uses.
 package controlplane
 
 import (
@@ -66,6 +73,13 @@ func run(ctx context.Context, args []string) error {
 		return err
 	}
 	defer closeHost()
+	// Before the pods of an earlier control plane are taken over: closeHost ends
+	// them, and a port that is in use is no reason for that.
+	ln, err := listen(port)
+	if err != nil {
+		return err
+	}
+	defer func() { _ = ln.Close() }()
 	c := controller.New(state, pods, cfg)
 	if *manifests != "" {
 		if err := applyFiles(c, *manifests); err != nil {
@@ -78,7 +92,7 @@ func run(ctx context.Context, args []string) error {
 	g.Go(func() error { return state.Run(ctx, saveInterval) })
 	g.Go(func() error { return c.Run(ctx, func() { ready.Store(true) }) })
 	g.Go(func() error {
-		return service.ServeHTTP(ctx, port, api.New(c, ctx.Done()), func(context.Context) error {
+		return service.Serve(ctx, ln, api.SameMachine(ln.Addr(), api.New(c, ctx.Done())), func(context.Context) error {
 			if !ready.Load() {
 				return errors.New("still looking for the running pods")
 			}

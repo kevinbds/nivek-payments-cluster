@@ -5,9 +5,12 @@ package api
 import (
 	"encoding/json"
 	"errors"
+	"fmt"
 	"io"
 	"log/slog"
+	"net"
 	"net/http"
+	"net/url"
 	"strconv"
 	"time"
 
@@ -43,6 +46,23 @@ func New(c *controller.Cluster, done <-chan struct{}) http.Handler {
 	mux.HandleFunc("GET /api/pods/{name}/logs", s.logs)
 	mux.HandleFunc("GET /api/events", s.events)
 	return mux
+}
+
+// SameMachine refuses requests to another host name while the API listens only
+// on this machine. A web page can point a name of its own to 127.0.0.1, and the
+// browser would then let it use the API like a page of the same origin.
+func SameMachine(listens net.Addr, h http.Handler) http.Handler {
+	if a, ok := listens.(*net.TCPAddr); !ok || !a.IP.IsLoopback() {
+		return h
+	}
+	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		name := (&url.URL{Host: r.Host}).Hostname()
+		if name != "localhost" && !net.ParseIP(name).IsLoopback() {
+			reply(w, http.StatusForbidden, map[string]any{"error": fmt.Sprintf("the API is only for this machine, not for %q", name)})
+			return
+		}
+		h.ServeHTTP(w, r)
+	})
 }
 
 func reply(w http.ResponseWriter, status int, v any) {
