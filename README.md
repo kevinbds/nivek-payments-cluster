@@ -88,6 +88,7 @@ Save this as `dist/index.html`, serve `dist/` with any static file server and op
   do {
     await new Promise((next) => setTimeout(next, 500));
     res = await cluster.fetch('payments-api', '/readyz').catch(() => null);
+    await res?.body?.cancel();
   } while (!res?.ok);
 
   res = await cluster.fetch('payments-api', '/v1/payments', {
@@ -102,8 +103,9 @@ Save this as `dist/index.html`, serve `dist/` with any static file server and op
 </script>
 ```
 
-`cluster.fetch(service, path, init)` reaches any service. The routes, the subjects of the queue, the schemas and the lake are described in
-[docs/contracts.md](docs/contracts.md).
+`cluster.fetch(service, path, init)` reaches any service. Read or cancel the body of every answer, as in the example: a large one holds back
+the service that sends it until then. The routes, the subjects of the queue, the schemas and the lake are described in
+[docs/contracts.md](docs/contracts.md), and `dist/client.d.ts` has the types for TypeScript.
 
 ## Tests
 
@@ -111,7 +113,12 @@ Save this as `dist/index.html`, serve `dist/` with any static file server and op
 go test -race ./...        # services, control plane, lake and telemetry, on Linux
 npm run test:runtime       # the browser runtime, in Node
 npm run test:wasm          # the network layer, compiled to WebAssembly
+npm run test:images        # after npm run build: Postgres, DuckDB and the fraud model, in Node and in Chromium
 npm run test:browser       # after npm run build: pods, crashes, volumes and a payment, in Chromium
+
+cd services/antifraud      # the fraud service, with Python 3.14
+pip install --require-hashes -r requirements.txt
+python -m unittest
 ```
 
 The Go tests of the payment path start a real NATS and a real Postgres, kill services in the middle of the work and check that the money still

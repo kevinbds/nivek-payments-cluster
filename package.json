@@ -10,6 +10,7 @@
     "typecheck": "tsc --noEmit",
     "test:runtime": "node --test --test-timeout=60000 \"runtime/test/*.test.ts\" \"scripts/*.test.mjs\"",
     "test:wasm": "GOOS=js GOARCH=wasm go test -exec=\"env -i PATH=$PATH $(go env GOROOT)/lib/wasm/go_js_wasm_exec\" ./internal/platform",
+    "test:images": "node --test --test-concurrency=1 --test-timeout=180000 \"images/*/test/*.test.ts\"",
     "test:browser": "node --test --test-concurrency=1 --test-timeout=180000 \"test/browser/*.test.ts\""
   },
   "dependencies": {

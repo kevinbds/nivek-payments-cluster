@@ -1,33 +1,47 @@
 # A tag such as v0.1.0 becomes a release with one archive: the folder that a
 # static host serves. The checksum goes next to it, so that whoever embeds the
-# cluster can pin the exact bytes.
+# cluster can pin the exact bytes, and an attestation says which commit and which
+# workflow made them.
 name: Release
 
 on:
   push:
     tags: ['v*']
 
-permissions:
-  contents: write
+permissions: {}
 
 jobs:
-  release:
+  ci:
+    uses: ./.github/workflows/ci.yml
+    permissions:
+      contents: read
+
+  # The packages of npm run in this job, so it cannot write anywhere.
+  build:
+    needs: ci
     runs-on: ubuntu-latest
-    timeout-minutes: 40
+    timeout-minutes: 30
+    permissions:
+      contents: read
     steps:
-      - uses: actions/checkout@v7
-      - uses: actions/setup-go@v7
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          fetch-depth: 0
+          persist-credentials: false
+      - name: The tag is on main and names the version of package.json
+        run: |
+          git merge-base --is-ancestor HEAD origin/main || { echo "$GITHUB_REF_NAME is not on main"; exit 1; }
+          version="v$(node -p "require('./package.json').version")"
+          test "$GITHUB_REF_NAME" = "$version" || { echo "the tag is $GITHUB_REF_NAME and package.json says $version"; exit 1; }
+      - uses: actions/setup-go@d8cbb8045d7f43706b9177cceb36c1f91a6644d5 # v7.1.0
         with:
           go-version-file: go.mod
-      - uses: actions/setup-node@v7
+      - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
         with:
           node-version: 22
           cache: npm
       - run: npm ci
-      - run: npx playwright install --with-deps chromium
       - run: npm run build
-      - name: Try it before anyone downloads it
-        run: npm run test:browser
       - name: Pack
         run: |
           name="payments-cluster-${GITHUB_REF_NAME#v}"
@@ -37,7 +51,34 @@ jobs:
             --transform "s,^dist,$name," -cf - dist | gzip -9n > "$name.tar.gz"
           sha256sum "$name.tar.gz" | tee "$name.tar.gz.sha256"
           du -sh dist "$name.tar.gz"
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: release
+          path: payments-cluster-*
+          if-no-files-found: error
+
+  publish:
+    needs: build
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    permissions:
+      contents: write
+      id-token: write
+      attestations: write
+    steps:
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: release
+      - run: sha256sum -c payments-cluster-*.sha256
+      - uses: actions/attest-build-provenance@4d101475d8b20a2381f78447822ac1eab6504dd8 # v4.2.2
+        with:
+          subject-path: payments-cluster-*.tar.gz
       - name: Publish
-        run: gh release create "$GITHUB_REF_NAME" payments-cluster-*.tar.gz payments-cluster-*.sha256 --verify-tag --generate-notes
+        run: |
+          gh release create "$GITHUB_REF_NAME" payments-cluster-*.tar.gz payments-cluster-*.sha256 \
+            --repo "$GITHUB_REPOSITORY" --verify-tag --generate-notes --notes "$NOTES"
         env:
           GH_TOKEN: ${{ github.token }}
+          NOTES: |
+            `gh attestation verify <archive> --repo ${{ github.repository }}` checks where the archive comes from.
+            A build of this tag gives the same files, except the first database of Postgres and its hash in `images/index.json`.

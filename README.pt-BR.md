@@ -72,8 +72,9 @@ npm ci
 npm run build      # escreve dist/
 ```
 
-O [README em inglês](README.md#run-it) tem uma página mínima, em HTML, que liga o cluster e manda um pagamento. As rotas, os assuntos da fila, os
-esquemas e o lake estão em [docs/contracts.md](docs/contracts.md).
+O [README em inglês](README.md#run-it) tem uma página mínima, em HTML, que liga o cluster e manda um pagamento. Leia ou cancele o corpo de toda
+resposta do `cluster.fetch`: uma resposta grande segura o serviço que a envia até lá. As rotas, os assuntos da fila, os esquemas e o lake estão em
+[docs/contracts.md](docs/contracts.md), e o `dist/client.d.ts` tem os tipos para TypeScript.
 
 ## Testes
 
@@ -81,7 +82,12 @@ esquemas e o lake estão em [docs/contracts.md](docs/contracts.md).
 go test -race ./...        # serviços, plano de controle, lake e telemetria, no Linux
 npm run test:runtime       # o runtime do navegador, no Node
 npm run test:wasm          # a camada de rede, compilada para WebAssembly
+npm run test:images        # depois do npm run build: Postgres, DuckDB e o modelo de fraude, no Node e no Chromium
 npm run test:browser       # depois do npm run build: pods, quedas, volumes e um pagamento, no Chromium
+
+cd services/antifraud      # o serviço de fraude, com Python 3.14
+pip install --require-hashes -r requirements.txt
+python -m unittest
 ```
 
 Os testes em Go do caminho do pagamento sobem um NATS e um Postgres reais, derrubam serviços no meio do trabalho e conferem se o dinheiro ainda

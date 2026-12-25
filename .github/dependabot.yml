@@ -1,0 +1,12 @@
+version: 2
+updates:
+  - package-ecosystem: gomod
+    directory: /
+    schedule: { interval: weekly }
+  - package-ecosystem: npm
+    directory: /
+    schedule: { interval: weekly }
+  # Also moves the pinned commits in .github/workflows, with the version next to them.
+  - package-ecosystem: github-actions
+    directory: /
+    schedule: { interval: weekly }
