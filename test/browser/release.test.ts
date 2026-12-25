@@ -24,45 +24,57 @@ describe('a release', () => {
   });
   after(() => b?.close());
 
+  /** Asks until the answer is not false, and says what was wrong when it never is. */
+  async function poll<T>(what: string, ask: () => Promise<T | false>, ms = 60_000): Promise<T> {
+    let last: unknown;
+    for (const end = Date.now() + ms; Date.now() < end; await new Promise((resolve) => setTimeout(resolve, 200))) {
+      const answer = await ask().catch((err: unknown) => {
+        last = err;
+        return false as const;
+      });
+      if (answer !== false) return answer;
+    }
+    throw new Error(`waited too long for ${what}, last error: ${last}`);
+  }
+
+  async function get<T>(service: string, target: string): Promise<T> {
+    const { status, text } = await b.fetch(service, target);
+    if (status !== 200) throw new Error(`${service} ${target}: ${status} ${text}`);
+    return JSON.parse(text) as T;
+  }
+
+  const allReady = () =>
+    poll('the pods', async () => {
+      const { items } = await get<{ items: { ready: boolean }[] }>('control-plane', '/api/pods');
+      return items.length > 10 && items.every((p) => p.ready);
+    });
+
+  const pay = (key: string) =>
+    b.fetch('payments-api', '/v1/payments', {
+      method: 'POST',
+      headers: { 'content-type': 'application/json', 'idempotency-key': key },
+      body: JSON.stringify({ customer_id: 'cus_1', merchant_id: 'mer_1', amount: 1250, currency: 'BRL', method: 'pix', country: 'BR', device_id: 'dev_1' }),
+    });
+
+  const finished = (id: string) =>
+    poll('the payment to settle', async () => {
+      const p = await get<{ status: string; history: { trace_id: string }[] }>('payments-api', `/v1/payments/${id}`);
+      return ['settled', 'declined'].includes(p.status) && p;
+    });
+
   test('runs a payment from its own manifests, and has the code of every span', async () => {
-    const spans = await b.page.evaluate(async () => {
-      const manifests = await (await fetch('/cluster/manifests.yaml')).text();
-      await start({ manifests });
-      const get = async (service: string, path: string) => (await cluster.fetch(service, path)).json();
-      const poll = async <T>(what: string, ask: () => Promise<T | false>): Promise<T> => {
-        let last: unknown;
-        for (const end = Date.now() + 60_000; Date.now() < end; await new Promise((resolve) => setTimeout(resolve, 200))) {
-          const answer = await ask().catch((err: unknown) => {
-            last = err;
-            return false as const;
-          });
-          if (answer !== false) return answer;
-        }
-        throw new Error(`waited too long for ${what}, last error: ${last}`);
-      };
-      await poll('the pods', async () => {
-        const { items } = (await get('control-plane', '/api/pods')) as { items: { ready: boolean }[] };
-        return items.length > 10 && items.every((p) => p.ready);
-      });
-      const sent = await cluster.fetch('payments-api', '/v1/payments', {
-        method: 'POST',
-        headers: { 'content-type': 'application/json', 'idempotency-key': crypto.randomUUID() },
-        body: JSON.stringify({ customer_id: 'cus_1', merchant_id: 'mer_1', amount: 1250, currency: 'BRL', method: 'pix', country: 'BR', device_id: 'dev_1' }),
-      });
-      if (sent.status !== 202) throw new Error(`refused: ${sent.status} ${await sent.text()}`);
-      const { id } = (await sent.json()) as { id: string };
-      const payment = await poll('the payment to settle', async () => {
-        const p = (await get('payments-api', `/v1/payments/${id}`)) as { status: string; history: { trace_id: string }[] };
-        return ['settled', 'declined'].includes(p.status) && p;
-      });
-      // Pods send their spans in batches.
-      return poll('spans of Go and Python', async () => {
-        const traces = await Promise.all([...new Set(payment.history.map((h) => h.trace_id))].map((t) => get('telemetry', `/api/traces/${t}`)));
-        const found = (traces as { spans: Span[] }[])
-          .flatMap((t) => t.spans)
-          .flatMap(({ attributes: a }) => (a?.['code.file.path'] ? [{ file: String(a['code.file.path']), line: Number(a['code.line.number'] ?? 1) }] : []));
-        return ['.go', '.py'].every((language) => found.some((s) => s.file.endsWith(language))) && found;
-      });
+    await b.page.evaluate(async () => start({ manifests: await (await fetch('/cluster/manifests.yaml')).text() }));
+    await allReady();
+    const sent = await pay(crypto.randomUUID());
+    assert.equal(sent.status, 202, sent.text);
+    const payment = await finished((JSON.parse(sent.text) as { id: string }).id);
+    // Pods send their spans in batches.
+    const spans = await poll('spans of Go and Python', async () => {
+      const traces = await Promise.all([...new Set(payment.history.map((h) => h.trace_id))].map((t) => get<{ spans: Span[] }>('telemetry', `/api/traces/${t}`)));
+      const found = traces
+        .flatMap((t) => t.spans)
+        .flatMap(({ attributes: a }) => (a?.['code.file.path'] ? [{ file: String(a['code.file.path']), line: Number(a['code.line.number'] ?? 1) }] : []));
+      return ['.go', '.py'].every((language) => found.some((s) => s.file.endsWith(language))) && found;
     });
     assert.equal(await b.page.evaluate(() => crossOriginIsolated), false, 'as on a host that sends no special headers');
     const listed = await b.page.evaluate(async () => (await (await fetch('/cluster/source/index.json')).json()) as string[]);
@@ -71,6 +83,27 @@ describe('a release', () => {
       const text = await b.page.evaluate(async (f) => (await fetch(`/cluster/source/${f}`)).text(), file);
       assert.ok(line <= text.split('\n').length, `${file} has no line ${line}`);
     }
+  });
+
+  test('payments go on by themselves after the disk was full', async () => {
+    const devtools = await b.page.context().newCDPSession(b.page);
+    const origin = await b.page.evaluate(() => location.origin);
+    const { usage } = await devtools.send('Storage.getUsageAndQuota', { origin });
+    await devtools.send('Storage.overrideQuotaForOrigin', { origin, quotaSize: usage });
+    // The queue keeps the first error of a stream until it starts again.
+    await poll('the queue to notice', async () => {
+      await pay(crypto.randomUUID()).catch(() => {});
+      return (await b.fetch('nats', '/healthz')).status === 503;
+    });
+    await devtools.send('Storage.overrideQuotaForOrigin', { origin });
+
+    const key = crypto.randomUUID();
+    const sent = await poll('an accepted payment', async () => {
+      const answer = await pay(key);
+      return answer.status === 202 && answer;
+    });
+    await finished((JSON.parse(sent.text) as { id: string }).id);
+    await allReady();
     await b.stop();
   });
 });

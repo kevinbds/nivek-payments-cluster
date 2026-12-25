@@ -92,9 +92,12 @@ spec:
               path: /healthz?js-server-only=true
               port: monitor
             periodSeconds: 2
+          # The whole check, streams included. After a write fails, on a full disk
+          # for example, a stream refuses every message until the server starts
+          # again, even with room on the disk, and the smaller checks answer ok.
           livenessProbe:
             httpGet:
-              path: /healthz?js-enabled-only=true
+              path: /healthz
               port: monitor
             periodSeconds: 10
             timeoutSeconds: 5
