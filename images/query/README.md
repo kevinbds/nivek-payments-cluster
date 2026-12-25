@@ -46,7 +46,8 @@ Three things in DuckDB make this harder, and each has a workaround in `engine.ts
 - `QUERY_MEMORY_MIB` (192) limits the data inside DuckDB. There is no disk to spill to: beyond it, `out_of_memory`.
 - `_ts::date` and other casts with time zones need the ICU extension, 6 MB, which is loaded by the first query that asks for it. `today()` and
   `current_date` do not. `'2026-01-31T10:00:00-03:00'::timestamp` ignores the offset without an error; use `::timestamptz`.
-- Extensions come from the image. A request to anywhere else has no way out: the `XMLHttpRequest` that DuckDB uses is replaced.
+- A query can only open objects of the bucket `LAKE_BUCKET`. Extensions come from the image. A request to anywhere else has no way out: the
+  `XMLHttpRequest` that DuckDB uses is replaced.
 - An `ENUM` in a result has to be cast to `VARCHAR`, and in an Arrow answer an `INTERVAL` too.
 
 ## Run it on Linux

@@ -1,6 +1,7 @@
 // The bodies of the requests, checked. docs/contracts.md describes the fields.
 
 import type { Build, File, Query, Source } from './engine.ts';
+import { inBucket } from './objects.ts';
 
 const DEFAULT_ROWS = 1000;
 const MAX_ROWS = 100_000;
@@ -13,9 +14,9 @@ type Fields = Record<string, unknown>;
 /** What the body says. The transport adds the rest. */
 type Body<T> = Omit<T, 'signal' | 'trace'>;
 
-export function parseQuery(body: unknown): Body<Query> & { id: string } {
+export function parseQuery(body: unknown, bucket: string): Body<Query> & { id: string } {
   const { id, max_rows, as_of, snapshots, ...rest } = fields('the body', body);
-  const common = parseCommon(rest);
+  const common = parseCommon(rest, bucket);
   if (id !== undefined && (typeof id !== 'string' || !/^[\w.-]{1,100}$/.test(id))) throw new BadRequest('id must have 1 to 100 letters, digits, dots, dashes or underscores');
   let asOf: number | undefined;
   if (as_of !== undefined) {
@@ -27,10 +28,10 @@ export function parseQuery(body: unknown): Body<Query> & { id: string } {
   return { ...common, id: id ?? crypto.randomUUID(), maxRows: limited('max_rows', max_rows, DEFAULT_ROWS, MAX_ROWS), asOf };
 }
 
-export function parseBuild(body: unknown): Body<Build> {
+export function parseBuild(body: unknown, bucket: string): Body<Build> {
   const { folder, field_ids, partition_by, ...rest } = fields('the body', body);
-  const common = parseCommon(rest);
-  if (typeof folder !== 'string' || !/^s3:\/\/[\w.-]+\/\w+\/\w+\/data$/.test(folder)) throw new BadRequest('folder must be the data folder of a table, such as s3://lake/gold/daily/data');
+  const common = parseCommon(rest, bucket);
+  if (typeof folder !== 'string' || !inBucket(bucket, folder) || !/^s3:\/\/[\w.-]+\/\w+\/\w+\/data$/.test(folder)) throw new BadRequest('folder must be the data folder of a table, such as s3://lake/gold/daily/data');
   if (partition_by !== undefined && typeof partition_by !== 'string') throw new BadRequest('partition_by must be an expression');
   const ids = Object.entries(fields('field_ids', field_ids)).map(([name, id]): [string, number] => {
     if (typeof id !== 'number' || !Number.isInteger(id) || id < 1) throw new BadRequest(`field_ids.${name} must be a positive integer`);
@@ -40,18 +41,18 @@ export function parseBuild(body: unknown): Body<Build> {
   return { ...common, folder, fieldIds: Object.fromEntries(ids), partitionBy: partition_by };
 }
 
-export function parseLineage(body: unknown): ReturnType<typeof parseCommon> {
-  return parseCommon(fields('the body', body));
+export function parseLineage(body: unknown, bucket: string): ReturnType<typeof parseCommon> {
+  return parseCommon(fields('the body', body), bucket);
 }
 
-function parseCommon({ sql, timeout_ms, sources, ...rest }: Fields): { sql: string; timeoutMs: number; sources: Record<string, Source> } {
+function parseCommon({ sql, timeout_ms, sources, ...rest }: Fields, bucket: string): { sql: string; timeoutMs: number; sources: Record<string, Source> } {
   known('', rest);
   if (typeof sql !== 'string' || sql.trim() === '') throw new BadRequest('sql must be a text');
-  const all = Object.entries(fields('sources', sources ?? {})).map(([name, source]) => [name, parseSource(`sources.${name}`, source)]);
+  const all = Object.entries(fields('sources', sources ?? {})).map(([name, source]) => [name, parseSource(`sources.${name}`, source, bucket)]);
   return { sql, timeoutMs: limited('timeout_ms', timeout_ms, DEFAULT_TIMEOUT_MS, MAX_TIMEOUT_MS), sources: Object.fromEntries(all) as Record<string, Source> };
 }
 
-function parseSource(field: string, value: unknown): Source {
+function parseSource(field: string, value: unknown, bucket: string): Source {
   const { snapshot, files, columns, ...rest } = fields(field, value);
   known(`${field}.`, rest);
   if (snapshot !== undefined && files !== undefined) throw new BadRequest(`${field} has a snapshot and files: choose one`);
@@ -66,7 +67,7 @@ function parseSource(field: string, value: unknown): Source {
     files: files?.map((file: unknown, i): File => {
       const { path, bytes, ...rest } = fields(`${field}.files[${i}]`, file);
       known(`${field}.files[${i}].`, rest);
-      if (typeof path !== 'string' || !/^s3:\/\/.+\.parquet$/.test(path)) throw new BadRequest(`${field}.files[${i}].path must be a Parquet file of the lake`);
+      if (typeof path !== 'string' || !inBucket(bucket, path) || !path.endsWith('.parquet')) throw new BadRequest(`${field}.files[${i}].path must be a Parquet file of the lake`);
       if (typeof bytes !== 'number' || !Number.isInteger(bytes) || bytes < 1) throw new BadRequest(`${field}.files[${i}].bytes must be the size of the file`);
       return { path, bytes };
     }),

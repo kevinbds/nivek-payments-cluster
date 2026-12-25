@@ -286,6 +286,24 @@ describe('query', () => {
     assert.deepEqual(await pod.rows('select 1'), [[1]]);
   });
 
+  test('nothing outside of the lake can be read', async () => {
+    const seen: string[] = [];
+    pod.fault = (req) => (seen.push(req.url ?? ''), false);
+    // Where an object store and a URL read the same name in two ways, the pod must not ask at all.
+    for (const outside of ['s3:///127.0.0.1/x.parquet', 's3://other/x.parquet', 's3://lake/../other/x.parquet', 's3://lake/./x.parquet', 's3://lakes/x.parquet']) {
+      for (const sql of [`select * from read_text('${outside}')`, `select * from '${outside}'`, `select * from parquet_metadata(['${outside}'])`]) {
+        const a = await pod.query(sql);
+        assert.deepEqual([a.status, a.error?.code], [400, 'sql'], JSON.stringify([sql, a]));
+      }
+      const files = [{ path: outside, bytes: 100 }];
+      const a = await pod.query(`select * from ${TABLE}`, { sources: { [TABLE]: { files } } });
+      assert.deepEqual([a.status, a.error?.code], [400, 'bad_request'], JSON.stringify([outside, a]));
+    }
+    assert.equal((await pod.query('select * from bronze."../../other/x"')).status, 404);
+    pod.fault = () => false;
+    assert.deepEqual(seen, []);
+  });
+
   test('a bad request says which field is wrong', async () => {
     for (const [body, message] of [
       ['{', /JSON object/],
@@ -487,6 +505,8 @@ describe('what the builder of the models uses', () => {
     for (const [change, status, code] of [
       [{ folder: 's3://lake/silver/copy/metadata' }, 400, 'bad_request'],
       [{ folder: 's3://lake/silver/../x/data' }, 400, 'bad_request'],
+      [{ folder: 's3://other/silver/copy/data' }, 400, 'bad_request'],
+      [{ folder: 's3://../silver/copy/data' }, 400, 'bad_request'],
       [{ field_ids: {} }, 400, 'bad_request'],
       [{ field_ids: { other: 1 } }, 400, 'sql'],
       [{ partition_by: '1) as x from y; drop table z; --' }, 400, 'sql'],

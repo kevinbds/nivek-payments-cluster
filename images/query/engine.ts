@@ -152,7 +152,7 @@ export class Engine {
   static async start(options: Options): Promise<Engine> {
     const trace = { get: (): string | undefined => undefined };
     const pages = new Pages((path, from, to, signal) => options.objects.range(path, from, to, signal, trace.get()), options.cacheMiB << 20);
-    const duck = await DuckDB.start({ pages, asset: options.asset, memoryMiB: options.memoryMiB, log: options.log });
+    const duck = await DuckDB.start({ pages, bucket: options.bucket, asset: options.asset, memoryMiB: options.memoryMiB, log: options.log });
     return new Engine(options, duck, pages, trace);
   }
 

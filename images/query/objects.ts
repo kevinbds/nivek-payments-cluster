@@ -34,6 +34,11 @@ const encoder = new TextEncoder();
 const hex = (b: ArrayBuffer): string => Array.from(new Uint8Array(b), (x) => x.toString(16).padStart(2, '0')).join('');
 const encode = (s: string): string => encodeURIComponent(s).replace(/[!'()*]/g, (c) => '%' + c.charCodeAt(0).toString(16).toUpperCase());
 
+/** Whether `s3://bucket/key` is in this bucket. Its dots matter: a URL resolves them, and they can lead to another one. */
+export function inBucket(bucket: string, uri: string): boolean {
+  return uri.startsWith(`s3://${bucket}/`) && !uri.split('/').some((part) => part === '.' || part === '..');
+}
+
 export class Objects {
   readonly #send: Send;
   readonly #host: string;

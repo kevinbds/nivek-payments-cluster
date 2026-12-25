@@ -2,10 +2,12 @@
 //
 // This is the blocking build, so it lives in the thread and in the memory limit
 // of the pod. Its runtime object, which answers the file calls of the engine,
-// is replaced by one that knows nothing but `s3://` objects and is read only.
+// is replaced by one that knows nothing but the objects of the lake and is read
+// only.
 
 import type { DuckDBBindings, DuckDBModule, DuckDBRuntime } from '../../node_modules/@duckdb/duckdb-wasm/dist/duckdb-browser-blocking.js';
 import { BROWSER_RUNTIME, createDuckDB, DuckDBDataProtocol, VoidLogger } from '../../node_modules/@duckdb/duckdb-wasm/dist/duckdb-browser-blocking.mjs';
+import { inBucket } from './objects.ts';
 import type { Pages } from './pages.ts';
 
 /** Where the engine believes its extensions are. No request ever leaves for it. */
@@ -18,6 +20,8 @@ export type Asset = (path: string) => Promise<Response>;
 
 export interface Options {
   pages: Pages;
+  /** The only one whose objects can be opened. */
+  bucket: string;
   asset: Asset;
   /** Upper bound of what DuckDB allocates for data. */
   memoryMiB: number;
@@ -57,12 +61,12 @@ export class DuckDB {
     this.#conn = conn._conn;
   }
 
-  static async start({ pages, asset, memoryMiB, log }: Options): Promise<DuckDB> {
+  static async start({ pages, bucket, asset, memoryMiB, log }: Options): Promise<DuckDB> {
     const module = WebAssembly.compileStreaming(asset('duckdb.wasm'));
     const extensions = new Extensions(asset);
     const ready = extensions.load(['parquet', 'avro', 'iceberg', 'json']);
     ready.catch(() => {});
-    const runtime = fileCalls(pages);
+    const runtime = fileCalls(pages, bucket);
     // The names are never opened: instantiateWasm below brings the module.
     const bundle = { mainModule: 'duckdb.wasm', mainWorker: '' };
     const db = (await createDuckDB({ mvp: bundle, eh: bundle }, new VoidLogger(), runtime)) as Opened;
@@ -218,7 +222,7 @@ class Extensions {
 }
 
 /** The file calls of the engine. Everything outside this list keeps failing as in the original. */
-function fileCalls(pages: Pages): DuckDBRuntime {
+function fileCalls(pages: Pages, bucket: string): DuckDBRuntime {
   const decoder = new TextDecoder();
   const text = (mod: DuckDBModule, at: number, length: number): string => decoder.decode(mod.HEAPU8.slice(at, at + length));
   // Throws a C++ exception, which ends the query and unwinds the engine.
@@ -248,7 +252,7 @@ function fileCalls(pages: Pages): DuckDBRuntime {
       // An open that failed is never closed, and its id goes to another file.
       names.delete(id);
       const name = nameOf(mod, id);
-      if (!name.startsWith('s3://')) {
+      if (!inBucket(bucket, name)) {
         if (!(flags & NULL_IF_NOT_EXISTS)) fail(mod, `IO Error: cannot open ${name}: only s3:// objects of the lake`);
         return 0;
       }
@@ -280,10 +284,11 @@ function fileCalls(pages: Pages): DuckDBRuntime {
     getLastFileModificationTime: () => 0,
     checkFile: (mod, at, length) => {
       const name = text(mod, at, length);
-      return name.startsWith('s3://') && pages.size(name) !== undefined;
+      return inBucket(bucket, name) && pages.size(name) !== undefined;
     },
     glob(mod, at, length) {
       const name = text(mod, at, length);
+      // Also one outside of the lake: opening it is an error, and no match would be no rows.
       if (name.startsWith('s3://')) mod.ccall('duckdb_web_fs_glob_add_path', null, ['string'], [name]);
     },
     checkDirectory: () => false,

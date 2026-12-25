@@ -24,7 +24,7 @@ export function api(engine: () => Engine | null): (req: ApiRequest) => Promise<R
   const running = new Map<string, AbortController>();
 
   async function query(req: ApiRequest, e: Engine): Promise<Response> {
-    const q = parseQuery(await req.json().catch(() => null));
+    const q = parseQuery(await req.json().catch(() => null), e.lake.bucket);
     if (running.has(q.id)) throw new BadRequest(`a query with the id ${q.id} is running`);
     const cancel = new AbortController();
     running.set(q.id, cancel);
@@ -57,7 +57,8 @@ export function api(engine: () => Engine | null): (req: ApiRequest) => Promise<R
         allow('POST');
         const body = await req.json().catch(() => null);
         const more = { signal: req.signal, trace: req.headers.get('traceparent') ?? undefined };
-        return Response.json(await (path === '/v1/build' ? e.build({ ...parseBuild(body), ...more }) : e.lineage({ ...parseLineage(body), ...more })));
+        const { bucket } = e.lake;
+        return Response.json(await (path === '/v1/build' ? e.build({ ...parseBuild(body, bucket), ...more }) : e.lineage({ ...parseLineage(body, bucket), ...more })));
       }
       const running_ = /^\/v1\/query\/([^/]+)$/.exec(path);
       if (running_) {
@@ -79,7 +80,7 @@ export function api(engine: () => Engine | null): (req: ApiRequest) => Promise<R
       if (one) {
         allow('GET', 'HEAD');
         const name = decodeURIComponent(one[1] ?? '');
-        const table = /^\w+\.\w+$/.test(name) ? await e.lake.open(name, req.signal, trace) : null;
+        const table = await e.lake.open(name, req.signal, trace);
         if (!exists(table)) throw new NoSuchTable(`table ${name} does not exist`, name);
         return Response.json({ ...describe(table), snapshots: snapshots(table) });
       }

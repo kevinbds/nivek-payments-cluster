@@ -73,24 +73,26 @@ export class NoSuchTable extends Error {
 }
 
 export class Lake {
+  readonly bucket: string;
   readonly #objects: Objects;
-  readonly #bucket: string;
   /** Metadata files never change, so the last one of each table is kept. */
   readonly #tables = new Map<string, Table>();
 
   constructor(objects: Objects, bucket: string) {
     this.#objects = objects;
-    this.#bucket = bucket;
+    this.bucket = bucket;
   }
 
   async names(signal: AbortSignal, trace?: string): Promise<string[]> {
-    const lists = await Promise.all(NAMESPACES.map((ns) => this.#objects.folders(this.#bucket, `${ns}/`, signal, trace)));
+    const lists = await Promise.all(NAMESPACES.map((ns) => this.#objects.folders(this.bucket, `${ns}/`, signal, trace)));
     return lists.flatMap((names, i) => names.map((name) => `${NAMESPACES[i]}.${name}`));
   }
 
   /** The current state of a table, or null when it does not exist. */
   async open(name: string, signal: AbortSignal, trace?: string): Promise<Table | null> {
-    const base = `s3://${this.#bucket}/${name.replace('.', '/')}/metadata`;
+    // The name becomes a path, and a quoted one can have anything in it.
+    if (!/^\w+\.\w+$/.test(name)) return null;
+    const base = `s3://${this.bucket}/${name.replace('.', '/')}/metadata`;
     const pointer = await this.#objects.text(`${base}/version-hint.text`, signal, trace);
     if (pointer === null) return null;
     const location = `${base}/${pointer.trim()}.metadata.json`;

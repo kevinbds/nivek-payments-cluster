@@ -53,7 +53,7 @@ const asset = async (path: string): Promise<Response> => {
   const type = path.endsWith('.wasm') ? 'application/wasm' : 'application/octet-stream';
   return new Response(await readFile(join(folder, path)), { headers: { 'content-type': type } });
 };
-const connect = (endpoint: URL) => (path: string, options: Outgoing) => fetch(new URL(path, endpoint), options);
+const connect = (endpoint: URL) => (path: string, options: Outgoing) => fetch(endpoint.origin + path, options);
 engine = await Engine.start(configure(process.env, connect, asset, log));
 log('ready');
 
