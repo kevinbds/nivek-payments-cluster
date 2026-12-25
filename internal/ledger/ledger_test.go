@@ -316,3 +316,23 @@ func TestMalformedMessagesAreNotRetried(t *testing.T) {
 		t.Fatal("accounts were opened for nonsense")
 	}
 }
+
+// The log of a pod that does not start is all there is to find the mistake.
+func TestBadSettings(t *testing.T) {
+	for _, c := range []struct{ name, value string }{
+		{"LEDGER_STRATEGY", "fast"},
+		{"LEDGER_FEE_POINTS", "2.5"},
+		{"LEDGER_FEE_POINTS", "20000"},
+		{"LEDGER_FEE_POINTS", "-1"},
+		{"LEDGER_OPENING_BALANCE", "much"},
+		{"LEDGER_OPENING_BALANCE", "-1"},
+	} {
+		t.Run(c.name+"="+c.value, func(t *testing.T) {
+			t.Setenv(c.name, c.value)
+			_, err := New(nil, nil)
+			if err == nil || !strings.HasPrefix(err.Error(), fmt.Sprintf("%s=%q: choose ", c.name, c.value)) || strings.Contains(err.Error(), "%!") {
+				t.Fatal(err)
+			}
+		})
+	}
+}

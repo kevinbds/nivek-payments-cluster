@@ -67,11 +67,12 @@ func New(pool *pgxpool.Pool, queue *natsx.Client) (*Ledger, error) {
 		return nil, fmt.Errorf("LEDGER_STRATEGY=%q: choose naive, atomic, optimistic, pessimistic or serializable", l.name)
 	}
 	var err error
-	if l.feePoints, err = strconv.ParseInt(platform.Env("LEDGER_FEE_POINTS", "250"), 10, 64); err != nil || l.feePoints < 0 || l.feePoints > 10_000 {
-		return nil, fmt.Errorf("LEDGER_FEE_POINTS must be between 0 and 10000: %w", err)
+	fee, opening := platform.Env("LEDGER_FEE_POINTS", "250"), platform.Env("LEDGER_OPENING_BALANCE", "1000000")
+	if l.feePoints, err = strconv.ParseInt(fee, 10, 64); err != nil || l.feePoints < 0 || l.feePoints > 10_000 {
+		return nil, fmt.Errorf("LEDGER_FEE_POINTS=%q: choose a whole number from 0 to 10000", fee)
 	}
-	if l.opening, err = strconv.ParseInt(platform.Env("LEDGER_OPENING_BALANCE", "1000000"), 10, 64); err != nil || l.opening < 0 {
-		return nil, fmt.Errorf("LEDGER_OPENING_BALANCE must be a positive number of minor units: %w", err)
+	if l.opening, err = strconv.ParseInt(opening, 10, 64); err != nil || l.opening < 0 {
+		return nil, fmt.Errorf("LEDGER_OPENING_BALANCE=%q: choose a whole number of minor units, zero or more", opening)
 	}
 	l.attributes = metric.WithAttributes(attribute.String("ledger.strategy", l.name))
 	if l.name == "naive" {
