@@ -256,8 +256,10 @@ func (r *reader) commit(ctx context.Context, msgs []received) (err error) {
 	// runs when every row was in the lake already: whoever wrote them may have
 	// died before its purge, or lost another table of the batch. A stream that
 	// was created again meanwhile has other messages under these numbers.
-	if ok, err := r.valid(ctx, last); err != nil || !ok {
-		return errors.Join(err, fmt.Errorf("the stream does not have message %d of this batch anymore", last.seq))
+	if ok, err := r.valid(ctx, last); err != nil {
+		return err
+	} else if !ok {
+		return fmt.Errorf("the stream does not have message %d of this batch anymore", last.seq)
 	}
 	return r.st.Purge(ctx, jetstream.WithPurgeSequence(last.seq))
 }
