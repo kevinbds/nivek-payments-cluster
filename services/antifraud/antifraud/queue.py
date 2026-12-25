@@ -326,6 +326,7 @@ class KvBucket:
 
     async def put(self, key: str, value: bytes, revision: int) -> int:
         try:
-            return await self._kv.update(key, value, revision)
+            # A deleted key does not exist, but its mark has a revision, which only `create` finds.
+            return await (self._kv.update(key, value, revision) if revision else self._kv.create(key, value))
         except KeyWrongLastSequenceError:
             raise Conflict(key) from None

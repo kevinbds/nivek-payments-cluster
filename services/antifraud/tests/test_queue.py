@@ -278,6 +278,11 @@ class WorkerTest(unittest.IsolatedAsyncioTestCase):
                 await bucket.put("a.b", b"x", stale)
         second = await bucket.put("a.b", b"2", first)
         self.assertEqual(await bucket.get("a.b"), (b"2", second))
+        # An operator removes a key, and the next write starts it again.
+        await (await self.js.key_value("test")).delete("a.b")
+        self.assertIsNone(await bucket.get("a.b"))
+        third = await bucket.put("a.b", b"3", 0)
+        self.assertEqual(await bucket.get("a.b"), (b"3", third))
         # A full bucket forgets the oldest keys and still takes new ones.
         for i in range(30):
             await bucket.put(f"big.{i}", b"x" * 100_000, 0)
