@@ -11,7 +11,7 @@ import { PgData } from '../pgdata.ts';
 import { type Flushable, Pooler, type PoolerOptions, type Session } from '../pooler.ts';
 import * as pg from '../protocol.ts';
 import { inspect } from '../sql.ts';
-import { Client, frame } from './client.ts';
+import { Client, frame, pair } from './client.ts';
 
 let data: PgData;
 let engine: Engine;
@@ -156,6 +156,12 @@ test('startup: logins that wait for the session count, until they give up', asyn
     c.stream.close();
     await c.served;
   }
+  // This one left before anybody read its first packet.
+  const [ours, theirs] = pair();
+  ours.send(hello);
+  ours.close();
+  await new Promise(setImmediate);
+  await p.accept(theirs, 'test');
   assert.equal(metrics(p).clients, 1);
   const logins = Array.from({ length: 10 }, () => new Client(p));
   for (const c of logins) c.send(hello);
@@ -276,6 +282,20 @@ test('the rest of a transaction does not run after its client left', async () =>
   while (await a.next());
   await a.served;
   assert.deepEqual((await b.query('select count(*) from t where id in (250, 251)')).rows, [['0']]);
+});
+
+test('every connection ends, also when statements were still on their way', async () => {
+  const p = pooler();
+  for (let i = 0; i < 40; i++) {
+    const c = await Client.connect(p);
+    await take(c);
+    c.send(...Array.from({ length: 8 }, () => pg.query('select 1')));
+    // Another moment each time, so that some leave while a statement waits for its turn.
+    for (let n = 0; n < i % 8; n++) await new Promise(setImmediate);
+    c.stream.close();
+    await c.served;
+  }
+  assert.equal(metrics(p).clients, 0);
 });
 
 test('a pipeline that lost its client before Sync is not committed', async () => {
@@ -508,6 +528,36 @@ test('CancelRequest stops a client that waits, and only with its secret', async 
   assert.equal(answer.status, 'I');
   await a.query('commit');
   assert.deepEqual((await b.query('select count(*) from t where id = 600')).rows, [['0']]);
+});
+
+test('CancelRequest and a pipeline with Flush: one ReadyForQuery for each Sync', async () => {
+  const p = pooler();
+  const [a, b] = [await Client.connect(p), await Client.connect(p)];
+  const cancel = async (): Promise<void> => {
+    const c = new Client(p);
+    c.send(special(pg.CANCEL_REQUEST, b.pid, b.secret));
+    await c.served;
+  };
+  for (const [begin, status] of [[false, 'I'], [true, 'E']] as const) {
+    await take(a);
+    if (begin) await b.query('begin');
+    b.send(Client.extended('insert into t values (610, 1)'), frame('H'));
+    await until(() => metrics(p).waiting === 1, 'b waits');
+    await cancel();
+    assert.deepEqual((await b.answer('E')).log, ['E ERROR 57014 canceling statement due to user request']);
+    b.send(pg.sync);
+    if (begin) {
+      // The transaction that has to fail waits too, and a second request leaves it alone.
+      await until(() => metrics(p).waiting === 1, 'b waits again');
+      await cancel();
+      assert.equal(metrics(p).waiting, 1);
+    }
+    await a.query('commit');
+    assert.deepEqual((await b.answer()).log, [`Z ${status}`]);
+    if (begin) await b.query('rollback');
+    assert.deepEqual((await b.query('select count(*) from t where id = 610')).rows, [['0']]);
+  }
+  assert.equal(metrics(p).refused, 0);
 });
 
 test('garbage and huge messages end only their own connection', async () => {
@@ -923,7 +973,7 @@ test('closing lets the transactions in line finish and says goodbye', async () =
   assert.deepEqual(await engine.command('select count(*) from t where id in (900, 901)'), [['2']]);
 });
 
-// Last, because it leaves the shared session as it is.
+// These come last, because they leave the shared session as it is.
 test('when Postgres dies every client hears it and nothing unflushed is acknowledged', async () => {
   let alive = 3;
   const dying: Session = {
@@ -942,4 +992,23 @@ test('when Postgres dies every client hears it and nothing unflushed is acknowle
   assert.ok(answers.filter((a) => a.code === '57P02').length >= 2, JSON.stringify(answers.map((a) => a.log)));
   assert.ok(acknowledged <= 2);
   assert.deepEqual((await new Client(p).answer()).log, ['closed']);
+});
+
+test('closing ends too when Postgres dies before its turn', async () => {
+  const dying: Session = {
+    parameters: engine.parameters,
+    run: async (input) => {
+      if (Buffer.from(input).includes('the last one')) throw new EngineCrash('test');
+      return engine.run(input);
+    },
+  };
+  const p = new Pooler(dying, data);
+  const crashed = assert.rejects(p.crashed, EngineCrash);
+  const a = await Client.connect(p);
+  await take(a);
+  const closing = assert.rejects(p.close(), { name: 'EngineCrash', message: 'postgres crashed: test' });
+  await until(() => metrics(p).waiting === 1, 'the pooler waits');
+  assert.equal((await a.query("select 'the last one'")).code, '57P02');
+  await Promise.all([closing, crashed]);
+  await assert.rejects(p.exclusive(async () => {}), /server crashed/);
 });

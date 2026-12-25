@@ -33,6 +33,7 @@ export class Maintenance {
   #checkpointAt = 0;
   #vacuumAt = performance.now();
   #busy = false;
+  #stopped = false;
   #timer: ReturnType<typeof setInterval> | undefined;
 
   constructor(engine: Engine, data: PgData, pooler: Pooler, options: Partial<MaintenanceOptions> = {}) {
@@ -47,12 +48,16 @@ export class Maintenance {
       if (this.#busy) return;
       this.#busy = true;
       this.run()
-        .catch((err: unknown) => log(`maintenance: ${String(err)}`))
+        .catch((err: unknown) => {
+          // The pooler refuses what is left when the pod stops.
+          if (!this.#stopped) log(`maintenance: ${String(err)}`);
+        })
         .finally(() => (this.#busy = false));
     }, CHECK_MS);
   }
 
   stop(): void {
+    this.#stopped = true;
     clearInterval(this.#timer);
   }
 

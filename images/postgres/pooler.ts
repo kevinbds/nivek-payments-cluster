@@ -72,6 +72,10 @@ interface Work {
   client: Client | null;
   run: () => Promise<Uint8Array>;
   answer: (out: Uint8Array) => void;
+  /** Ends work that did not run. */
+  reject: (reason: unknown) => void;
+  /** Tells Postgres about an error that the client already has, so there is nothing to cancel. */
+  aborts: boolean;
   since: number;
 }
 
@@ -180,6 +184,7 @@ export class Pooler {
 
   /** Runs `job` between transactions, in line with everybody else. */
   async exclusive(job: () => Promise<void>): Promise<void> {
+    if (this.#ended) throw new Refusal(this.#ended);
     await new Promise<void>((resolve, reject) => {
       const run = async (): Promise<Uint8Array> => {
         await job().catch((err: unknown) => {
@@ -188,7 +193,7 @@ export class Pooler {
         });
         return NOTHING;
       };
-      this.#queue.push({ client: null, run, answer: () => resolve(), since: performance.now() });
+      this.#queue.push({ client: null, run, answer: () => resolve(), reject, aborts: false, since: performance.now() });
       void this.#pump();
     });
   }
@@ -251,6 +256,7 @@ export class Pooler {
 
   async #login(client: Client, minor: number, body: Uint8Array): Promise<void> {
     if (this.#ended) throw new Refusal(this.#ended);
+    if (client.gone) return;
     if (this.#clients.size >= this.#options.maxClients) throw new Refusal({ code: '53300', message: 'sorry, too many clients already' });
     // Now, and not after the wait for the session: it may leave in the meantime, and others count too.
     this.#clients.add(client);
@@ -337,7 +343,7 @@ export class Pooler {
       if (!(err instanceof Refusal)) throw err;
       // With FULL the client believes it is in a transaction, and there is no session to say that it failed.
       if (err.error.severity === 'FATAL' || (err.error === FULL && client.begin)) throw err;
-      this.#count.refused++;
+      if (err.error !== CANCELED) this.#count.refused++;
       const error = pg.errorResponse(err.error);
       if (last === 'H') {
         client.skipping = true;
@@ -376,27 +382,18 @@ export class Pooler {
     this.#clients.delete(client);
     const waiting = this.#queue.findIndex((w) => w.client === client);
     if (waiting >= 0) this.#queue.splice(waiting, 1)[0]?.answer(NOTHING);
-    if (this.#owner === client) void this.#pump();
+    if (this.#owner !== client) return;
+    this.#next?.answer(NOTHING);
+    this.#next = null;
+    void this.#pump();
   }
 
   #cancel(pid: number, secret: number): void {
     // What is running cannot be interrupted, but what waits can.
-    const at = this.#queue.findIndex((w) => w.client?.pid === pid && w.client.secret === secret);
-    const work = this.#queue[at];
-    if (!work?.client) return;
+    const waiting = this.#queue.findIndex((w) => w.client?.pid === pid && w.client.secret === secret && !w.aborts);
+    if (waiting < 0) return;
     this.#count.cancelled++;
-    const { client } = work;
-    const error = pg.errorResponse({ code: '57014', message: 'canceling statement due to user request' });
-    if (client.begin) {
-      // The transaction has to exist to be the failed one the client now expects.
-      work.run = async () => {
-        await this.#run(client, ABORT);
-        return pg.concat([error, pg.readyForQuery('E')]);
-      };
-      return;
-    }
-    this.#queue.splice(at, 1);
-    work.answer(pg.concat([error, pg.readyForQuery('I')]));
+    this.#queue.splice(waiting, 1)[0]?.reject(new Refusal(CANCELED));
   }
 
   // Session
@@ -411,7 +408,7 @@ export class Pooler {
           reject(err);
           return NOTHING;
         });
-      const work: Work = { client, run, answer: resolve, since: performance.now() };
+      const work: Work = { client, run, answer: resolve, reject, aborts: batch === ABORT, since: performance.now() };
       if (this.#owner === client) {
         clearTimeout(this.#timer);
         // The timer alone never fires for a client that sends its statements ahead.
@@ -529,7 +526,6 @@ export class Pooler {
   async #release(client: Client): Promise<Uint8Array> {
     clearTimeout(this.#timer);
     this.#owner = null;
-    this.#next = null;
     this.#status = 'I';
     await this.#reset();
     // A setting changed in the transaction is back to what the client asked for at the start.
@@ -577,12 +573,13 @@ export class Pooler {
     if (this.#ended) return;
     // What is held was never acknowledged and must not be: it may not be on the disk.
     this.#held = [];
-    this.#end(CRASHED);
+    this.#end(CRASHED, cause);
     this.#turns.close();
     this.#crash(cause instanceof Error ? cause : new Error(String(cause)));
   }
 
-  #end(reason: pg.PgError): void {
+  /** `cause` is for the work of the server that still waits. */
+  #end(reason: pg.PgError, cause: unknown = new Refusal(reason)): void {
     this.#ended = reason;
     clearTimeout(this.#timer);
     for (const client of [...this.#clients]) {
@@ -591,12 +588,16 @@ export class Pooler {
       void bye.catch(() => {}).finally(() => client.stream.close());
     }
     this.#clients.clear();
-    for (const w of this.#queue.splice(0)) if (w.client) w.answer(NOTHING);
+    for (const w of this.#queue.splice(0)) {
+      if (w.client) w.answer(NOTHING);
+      else w.reject(cause);
+    }
   }
 }
 
 const CRASHED: pg.PgError = { code: '57P02', message: 'terminating connection because the server crashed', hint: 'Connect again in a moment.' };
 const FULL: pg.PgError = { code: '53300', message: 'too many clients are waiting for the database session', hint: 'Try again later, with a delay that grows.' };
+const CANCELED: pg.PgError = { code: '57014', message: 'canceling statement due to user request' };
 const TOO_LONG: pg.PgError = { severity: 'FATAL', code: '25P04', message: 'terminating connection due to transaction timeout' };
 const TOO_IDLE: pg.PgError = { severity: 'FATAL', code: '25P03', message: 'terminating connection due to idle-in-transaction timeout' };
 /** The answer for a client that does not get one anymore. */
