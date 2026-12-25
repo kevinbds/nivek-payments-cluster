@@ -157,6 +157,7 @@ connection and keep vacuum from cleaning. So `internal/outbox/relay.go` works in
 | Two replicas want events of the same payment | An event can be claimed only when no older event of its payment is waiting, so the second leaves after the first was confirmed |
 | The broker is down, or a stream is full | Rows wait in the table, with a growing pause between attempts |
 | The stream does not exist any more | The service ends with an error, and its next life declares the streams |
+| The power fails right after the broker confirmed | On Linux nothing is lost, because the broker writes a message to the disk before it confirms. In the browser it writes four times a second, and the events of the last 250 ms may be lost. Closing or killing the tab loses nothing |
 
 The order holds per payment, up to the queue. A retry in a consumer can still change it, so the processor accepts any order: a message that
 arrives too early fails and comes back later, and one that arrives late is ignored. The same goes for a second copy of an event, which may have

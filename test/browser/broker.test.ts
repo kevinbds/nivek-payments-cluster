@@ -29,6 +29,10 @@ describe('broker', () => {
   test('two crashes in the middle lose no message', async (t) => {
     await b.create(broker);
     await b.endpoints('nats', ['nats']);
+    // Chromium cannot lose its power, so this only checks how much such a loss could take.
+    await b.line('nats', 'broker ready');
+    const { config } = JSON.parse((await b.fetch('nats', '/jsz')).text) as { config: { sync_interval: number } };
+    assert.ok(config.sync_interval <= 250e6, `messages reach the disk every ${config.sync_interval} ns`);
     await b.create({ name: 'consumer-0', image: 'queue', args: ['consume'] });
     await b.create({ name: 'consumer-1', image: 'queue', args: ['consume'] });
     await b.create({ name: 'publisher', image: 'queue', args: ['publish', '1', String(MESSAGES)] });

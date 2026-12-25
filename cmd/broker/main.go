@@ -32,8 +32,11 @@ func run() error {
 	if err != nil {
 		return err
 	}
+	// The server confirms a message before it is on the disk, and whoever sent it
+	// forgets it then. A power cut loses what came after the last sync. The option
+	// that syncs every message opens files with O_SYNC, which js/wasm refuses.
 	s, err := server.NewServer(&server.Options{ServerName: platform.PodName(), DontListen: true, NoSigs: true, JetStream: true,
-		StoreDir: platform.Env("NATS_STORE_DIR", "/data"), SyncInterval: 5 * time.Second, JetStreamMaxMemory: maxMem << 20, JetStreamMaxStore: maxStore << 20})
+		StoreDir: platform.Env("NATS_STORE_DIR", "/data"), SyncInterval: 250 * time.Millisecond, JetStreamMaxMemory: maxMem << 20, JetStreamMaxStore: maxStore << 20})
 	if err != nil {
 		return err
 	}
