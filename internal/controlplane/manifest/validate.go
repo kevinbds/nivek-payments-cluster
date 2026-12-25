@@ -1,6 +1,7 @@
 package manifest
 
 import (
+	"math"
 	"path"
 	"regexp"
 	"slices"
@@ -12,7 +13,16 @@ var (
 	dnsLabel  = regexp.MustCompile(`^[a-z0-9]([-a-z0-9]*[a-z0-9])?$`)
 	envName   = regexp.MustCompile(`^[-._a-zA-Z][-._a-zA-Z0-9]*$`)
 	imageName = regexp.MustCompile(`^[a-z0-9]+([-._]+[a-z0-9]+)*$`)
+	// Names of the Kubernetes API: of a label, of the prefix it may have, and of
+	// a port of a container.
+	qualified = regexp.MustCompile(`^[a-zA-Z0-9]([-._a-zA-Z0-9]{0,61}[a-zA-Z0-9])?$`)
+	subdomain = regexp.MustCompile(`^[a-z0-9]([-a-z0-9]*[a-z0-9])?(\.[a-z0-9]([-a-z0-9]*[a-z0-9])?)*$`)
+	portName  = regexp.MustCompile(`^([a-z0-9]+-)*[a-z0-9]+$`)
 )
+
+// maxGrace is the longest timer of a browser, 2^31-1 milliseconds. A longer one
+// fires at once, which would kill the pod.
+const maxGrace = 2147483
 
 const imageRule = "must be a name of lowercase letters and digits, with '-', '.' or '_' only between them"
 
@@ -44,6 +54,9 @@ func check(d *decoder, v any) {
 	case *Service:
 		d.metadata(o.Metadata, 63)
 		d.reserved(o.Metadata.Name)
+		if n := o.Metadata.Name; n != "" && n[0] >= '0' && n[0] <= '9' {
+			d.fail("metadata.name", "must start with a letter: many versions of Kubernetes refuse a Service that does not")
+		}
 		d.service(&o.Spec)
 	case *Deployment:
 		d.metadata(o.Metadata, maxDeploymentName)
@@ -60,6 +73,29 @@ func (d *decoder) metadata(m Metadata, limit int) {
 		d.fail("metadata.name", "is required")
 	case len(m.Name) > limit || !dnsLabel.MatchString(m.Name):
 		d.fail("metadata.name", "must have only lowercase letters, digits and '-', start and end with a letter or digit, and be at most %d characters", limit)
+	}
+	d.labels("metadata.labels", m.Labels)
+}
+
+// labels also checks selectors.
+func (d *decoder) labels(path string, m map[string]string) {
+	for k, v := range m {
+		prefix, name, prefixed := strings.Cut(k, "/")
+		if !prefixed {
+			name = k
+		}
+		if !qualified.MatchString(name) || prefixed && (len(prefix) > 253 || !subdomain.MatchString(prefix)) {
+			d.fail(join(path, k), "the name of a label must have at most 63 letters, digits, '-', '_' and '.', start and end with a letter or digit, and only have a DNS name and '/' before that")
+		}
+		if v != "" && !qualified.MatchString(v) {
+			d.fail(join(path, k), "the value of a label must have at most 63 letters, digits, '-', '_' and '.', and start and end with a letter or digit")
+		}
+	}
+}
+
+func (d *decoder) portName(path, name string) {
+	if len(name) > 15 || !portName.MatchString(name) || strings.Trim(name, "-0123456789") == "" {
+		d.fail(path, "must have at most 15 lowercase letters, digits and single '-', with at least one letter")
 	}
 }
 
@@ -98,6 +134,7 @@ func (d *decoder) service(s *ServiceSpec) {
 	if len(s.Selector) == 0 {
 		d.fail("spec.selector", "is required")
 	}
+	d.labels("spec.selector", s.Selector)
 	if len(s.Ports) == 0 {
 		d.fail("spec.ports", "is required")
 	}
@@ -113,8 +150,14 @@ func (d *decoder) service(s *ServiceSpec) {
 		if p.TargetPort.IsNumber() && p.TargetPort.Int != p.Port {
 			d.fail(path+".targetPort", "must be equal to port: the pod network does not translate ports")
 		}
+		if !p.TargetPort.IsNumber() {
+			d.portName(path+".targetPort", p.TargetPort.Str)
+		}
 		if len(s.Ports) > 1 && p.Name == "" {
 			d.fail(path+".name", "is required when there is more than one port")
+		}
+		if p.Name != "" && (len(p.Name) > 63 || !dnsLabel.MatchString(p.Name)) {
+			d.fail(path+".name", "must have at most 63 lowercase letters, digits and '-', and start and end with a letter or digit")
 		}
 		if names[p.Name] || numbers[p.Port] {
 			d.fail(path, "repeats the name or the number of another port")
@@ -162,6 +205,8 @@ func (d *decoder) deployment(o *Deployment) {
 	if v, ok := o.Metadata.Annotations[AnnotationIdleSeconds]; ok {
 		if n, err := strconv.Atoi(v); err != nil || n < 1 {
 			d.fail(join("metadata.annotations", AnnotationIdleSeconds), "must be a positive number of seconds")
+		} else if n > math.MaxInt32 {
+			d.fail(join("metadata.annotations", AnnotationIdleSeconds), "must be at most %d", math.MaxInt32)
 		}
 		if !o.ScaleToZero() {
 			d.fail(join("metadata.annotations", AnnotationIdleSeconds), "only has effect with %s", AnnotationScaleToZero)
@@ -185,6 +230,8 @@ func (d *decoder) deployment(o *Deployment) {
 	if !Matches(s.Selector.MatchLabels, s.Template.Metadata.Labels) {
 		d.fail("spec.selector.matchLabels", "must match the labels of the template")
 	}
+	d.labels("spec.selector.matchLabels", s.Selector.MatchLabels)
+	d.labels("spec.template.metadata.labels", s.Template.Metadata.Labels)
 	d.annotations("spec.template.metadata.annotations", s.Template.Metadata.Annotations, AnnotationImage)
 	if v := s.Template.Metadata.Annotations[AnnotationImage]; v != "" && !ValidImage(v) {
 		d.fail(join("spec.template.metadata.annotations", AnnotationImage), imageRule)
@@ -243,6 +290,9 @@ func (d *decoder) podSpec(s *PodSpec) {
 	}
 	fallbackPtr(&s.TerminationGracePeriodSeconds, 30)
 	d.notNegative(base+".terminationGracePeriodSeconds", *s.TerminationGracePeriodSeconds)
+	if *s.TerminationGracePeriodSeconds > maxGrace {
+		d.fail(base+".terminationGracePeriodSeconds", "must be at most %d: a browser has no longer timer", maxGrace)
+	}
 	if len(s.Containers) != 1 {
 		d.fail(base+".containers", "must have exactly one container")
 		return
@@ -304,6 +354,9 @@ func (d *decoder) container(base string, c *Container) {
 		fallback(&p.Protocol, "TCP")
 		d.protocol(path+".protocol", p.Protocol)
 		d.port(path+".containerPort", p.ContainerPort)
+		if p.Name != "" {
+			d.portName(path+".name", p.Name)
+		}
 	}
 	limit, request := &c.Resources.Limits.Memory, &c.Resources.Requests.Memory
 	if limit.Value() < 1<<20 {

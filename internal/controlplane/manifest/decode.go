@@ -137,10 +137,16 @@ func parseDocument(number int, root *yaml.Node) (Object, Problems) {
 	for i := 0; i+1 < len(root.Content); i += 2 {
 		key, value := root.Content[i], root.Content[i+1]
 		switch key.Value {
-		case "apiVersion":
-			d.lines["apiVersion"], header.apiVersion = key.Line, value.Value
-		case "kind":
-			d.lines["kind"], header.kind = key.Line, value.Value
+		case "apiVersion", "kind":
+			_, repeated := d.lines[key.Value]
+			d.lines[key.Value] = key.Line
+			if repeated {
+				d.fail(key.Value, "field is repeated")
+			} else if key.Value == "kind" {
+				header.kind = value.Value
+			} else {
+				header.apiVersion = value.Value
+			}
 		default:
 			rest.Content = append(rest.Content, key, value)
 		}
@@ -331,8 +337,12 @@ func (d *decoder) text(n *yaml.Node, path string) bool {
 	return d.scalar(n, path, "a string", "!!str")
 }
 
+// integer has the range of most numbers in the API of Kubernetes. That many
+// seconds are also a valid time.Duration.
 func (d *decoder) integer(n *yaml.Node, path string, x *int) {
-	if err := n.Decode(x); err != nil {
+	var v int32
+	if err := n.Decode(&v); err != nil {
 		d.fail(path, "%q is not a whole number in range", n.Value)
 	}
+	*x = int(v)
 }

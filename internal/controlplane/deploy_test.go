@@ -143,6 +143,24 @@ func TestBaseManifests(t *testing.T) {
 	})
 }
 
+func TestSameObjectInTwoFiles(t *testing.T) {
+	dir := t.TempDir()
+	for file, level := range map[string]string{"a.yaml": "debug", "b.yaml": "info"} {
+		text := "apiVersion: v1\nkind: ConfigMap\nmetadata: {name: shared}\ndata: {LEVEL: " + level + "}\n"
+		if err := os.WriteFile(filepath.Join(dir, file), []byte(text), 0o600); err != nil {
+			t.Fatal(err)
+		}
+	}
+	state, err := store.Open("")
+	if err != nil {
+		t.Fatal(err)
+	}
+	err = applyFiles(controller.New(state, nil, controller.Config{}), dir)
+	if want := filepath.Join(dir, "b.yaml") + ": ConfigMap/shared is already declared in " + filepath.Join(dir, "a.yaml"); err == nil || err.Error() != want {
+		t.Errorf("got %v, want %s", err, want)
+	}
+}
+
 // A file that is not in the list would be missing on a real Kubernetes.
 func TestKustomizationListsEveryFile(t *testing.T) {
 	b, err := os.ReadFile("../../deploy/kustomization.yaml")

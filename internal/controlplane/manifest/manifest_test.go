@@ -158,6 +158,16 @@ func TestProblems(t *testing.T) {
 		"reserved name":            {"kind: Service\nmetadata: {name: api}", "kind: Service\nmetadata: {name: control-plane}", "Service/control-plane", "metadata.name", "reserved"},
 		"image outside its folder": {"metadata: {labels: {app: store}}", "metadata: {labels: {app: store}, annotations: {cluster.browser/image: ../../bin/sh}}", "Deployment/store", `spec.template.metadata.annotations["cluster.browser/image"]`, "must be a name"},
 		"image without a name":     {"image: store:dev", "image: registry.example/..", "Deployment/store", "spec.template.spec.containers[0].image", "the last part must be a name"},
+		"service of a number":      {"kind: Service\nmetadata: {name: api}", "kind: Service\nmetadata: {name: 1web}", "Service/1web", "metadata.name", "start with a letter"},
+		"label with a space":       {"kind: Service\nmetadata: {name: api}", "kind: Service\nmetadata: {name: api, labels: {bad key: a}}", "Service/api", "metadata.labels.bad key", "the name of a label"},
+		"prefix that is no domain": {"kind: Service\nmetadata: {name: api}", "kind: Service\nmetadata: {name: api, labels: {Example/team: a}}", "Service/api", `metadata.labels["Example/team"]`, "the name of a label"},
+		"value with a space":       {"metadata: {labels: {app: store}}", "metadata: {labels: {app: store, team: a b}}", "Deployment/store", "spec.template.metadata.labels.team", "the value of a label"},
+		"selector of a Service":    {"selector: {app: api}", "selector: {app: api!}", "Service/api", "spec.selector.app", "the value of a label"},
+		"name of a service port":   {"{port: 8080, targetPort: http}", "{port: 8080, targetPort: http, name: Web}", "Service/api", "spec.ports[0].name", "at most 63 lowercase"},
+		"name of a target port":    {"targetPort: http", "targetPort: HTTP", "Service/api", "spec.ports[0].targetPort", "at most 15 lowercase"},
+		"name of a pod port":       {"{name: http, containerPort: 8080}", "{name: http, containerPort: 8080}, {name: longer-than-that, containerPort: 1}", "Deployment/api", "spec.template.spec.containers[0].ports[1].name", "at most 15 lowercase"},
+		"port name without letter": {"{name: http, containerPort: 8080}", "{name: http, containerPort: 8080}, {name: \"80\", containerPort: 1}", "Deployment/api", "spec.template.spec.containers[0].ports[1].name", "at least one letter"},
+		"two kinds":                {"kind: ConfigMap", "kind: ConfigMap\nkind: Service", "ConfigMap/shared", "kind", "repeated"},
 		"volume mounted elsewhere": {"volumeMounts: [{name: data", "volumeMounts: [{name: cache", "Deployment/store", "spec.template.spec.containers[0].volumeMounts[0].name", "name of a volume"},
 	}
 	for name, c := range cases {
@@ -179,6 +189,37 @@ func TestProblems(t *testing.T) {
 			field := strings.Trim(p.Path[strings.LastIndexAny(p.Path, ".[")+1:], `"]0`)
 			if line := strings.Split(file, "\n")[p.Line-1]; !strings.Contains(line, field) && !strings.Contains(line, "resources") {
 				t.Errorf("line %d is %q, path %s", p.Line, line, p.Path)
+			}
+		})
+	}
+}
+
+// Too many seconds would become a negative time, which means at once.
+func TestLimits(t *testing.T) {
+	const grace = "      terminationGracePeriodSeconds: "
+	cases := map[string]struct{ old, new, most, tooMuch string }{
+		"int32":        {"  maxReplicas: 3", "  behavior: {scaleUp: {policies: [{type: Pods, periodSeconds: 9, value: %}]}}\n  maxReplicas: 3", "2147483647", "2147483648"},
+		"probe":        {"port: http}}", "port: http}, timeoutSeconds: %}", "2147483647", "2147483648"},
+		"grace period": {"    spec:\n      containers:\n        - name: api\n", "    spec:\n" + grace + "%\n      containers:\n        - name: api\n", "2147483", "2147484"},
+		"idle time":    {"kind: Deployment\nmetadata: {name: api}", "kind: Deployment\nmetadata: {name: api, annotations: {cluster.browser/scale-to-zero: \"true\", cluster.browser/idle-seconds: \"%\"}}", "2147483647", "2147483648"},
+		"percentage":   {"  selector: {matchLabels: {app: api}}", "  strategy: {rollingUpdate: {maxSurge: %%}}\n  selector: {matchLabels: {app: api}}", "2147483647", "2147483648"},
+		"label":        {"kind: Service\nmetadata: {name: api}", "kind: Service\nmetadata: {name: api, labels: {app.kubernetes.io/name: %, empty: \"\"}}", strings.Repeat("a", 63), strings.Repeat("a", 64)},
+	}
+	for name, c := range cases {
+		t.Run(name, func(t *testing.T) {
+			if strings.Count(valid, c.old) != 1 {
+				t.Fatalf("%q must appear once in the base file", c.old)
+			}
+			with := func(n string) error {
+				_, err := Parse([]byte(strings.Replace(valid, c.old, strings.Replace(c.new, "%", n, 1), 1)))
+				return err
+			}
+			if err := with(c.most); err != nil {
+				t.Errorf("%s: %v", c.most, err)
+			}
+			var problems Problems
+			if err := with(c.tooMuch); !errors.As(err, &problems) || len(problems) != 1 {
+				t.Errorf("%s: %v", c.tooMuch, err)
 			}
 		})
 	}

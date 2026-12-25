@@ -145,6 +145,7 @@ func applyFiles(c *controller.Cluster, path string) error {
 	}
 	slices.Sort(files)
 	var objects []manifest.Object
+	declared := map[string]string{} // Kind/name to file
 	for _, f := range files {
 		b, err := os.ReadFile(f)
 		if err != nil {
@@ -153,6 +154,13 @@ func applyFiles(c *controller.Cluster, path string) error {
 		o, err := manifest.Parse(b)
 		if err != nil {
 			return fmt.Errorf("%s: %w", f, err)
+		}
+		for _, x := range o {
+			id := x.Kind + "/" + x.Name
+			if other := declared[id]; other != "" {
+				return fmt.Errorf("%s: %s is already declared in %s", f, id, other)
+			}
+			declared[id] = f
 		}
 		objects = append(objects, o...)
 	}

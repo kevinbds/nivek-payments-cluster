@@ -122,8 +122,8 @@ func (v *IntOrString) UnmarshalJSON(b []byte) error {
 // percent reads "25%".
 func (v IntOrString) percent() (int, bool) {
 	digits, ok := strings.CutSuffix(v.Str, "%")
-	n, err := strconv.Atoi(digits)
-	return n, ok && err == nil && n >= 0
+	n, err := strconv.ParseInt(digits, 10, 32)
+	return int(n), ok && err == nil && n >= 0
 }
 
 // Of applies a number or a percentage to a total.
