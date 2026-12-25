@@ -1,0 +1,2 @@
+# migrate compares a checksum of these files with the one it applied.
+*.sql text eol=lf
