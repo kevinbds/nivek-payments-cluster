@@ -128,8 +128,8 @@ func (c *Cluster) autoscale(ctx context.Context, name string) (time.Duration, er
 		}
 		if active.Status && status.DesiredReplicas != status.CurrentReplicas {
 			t.Deployments.Modify(d.Metadata.Name, func(now *store.Deployment) {
-				if now.Replicas() != status.CurrentReplicas {
-					return // somebody else scaled it meanwhile, decide again later
+				if now.Replicas() != status.CurrentReplicas || now.Spec.Template.Claim() != "" {
+					return // somebody else changed it meanwhile, decide again later
 				}
 				setReplicas(now, status.DesiredReplicas)
 				status.LastScaleAt = time.Now()

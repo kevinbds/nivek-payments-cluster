@@ -382,29 +382,37 @@ func TestNewVolumeLeavesOnePod(t *testing.T) {
 			t.Errorf("%d replicas, rollout %+v", d.Replicas(), d.Status.Rollout)
 		}
 	})
-	synctest.Test(t, func(t *testing.T) {
-		c := newCluster(t, Config{})
-		c.fake.health = func(spec host.Spec, _ string) int {
-			if spec.Env["VERSION"] == "bad" {
-				return 503
+	for _, replicas := range []int{1, 3} {
+		synctest.Test(t, func(t *testing.T) {
+			c := newCluster(t, Config{})
+			c.fake.health = func(spec host.Spec, _ string) int {
+				if spec.Env["VERSION"] == "bad" {
+					return 503
+				}
+				return 200
 			}
-			return 200
-		}
-		c.Pending = func(context.Context, string, string) (int64, error) { return 1000, nil }
-		const deadline = "  progressDeadlineSeconds: 60"
-		c.apply(claimYAML + options{replicas: 1, volume: "data", strategy: "{type: Recreate}", extra: deadline}.yaml())
-		c.after(10 * time.Second)
-		c.apply(options{version: "bad", replicas: 3, extra: deadline}.yaml())
-		c.apply(autoscalerYAML)
-		c.after(3 * time.Minute)
-		d := c.deployment("web")
-		if d.Spec.Template.Claim() != "data" || d.Spec.Strategy.Type != manifest.Recreate || d.Replicas() != 1 || !d.Status.Rollout.Complete {
-			t.Errorf("claim %q, strategy %+v, %d replicas, rollout %+v", d.Spec.Template.Claim(), d.Spec.Strategy, d.Replicas(), d.Status.Rollout)
-		}
-		if p := c.onlyPod(); !p.Ready || p.Template.Claim() != "data" {
-			t.Errorf("pod %+v", p)
-		}
-	})
+			// The queue answers after the rollback, to a question from before it.
+			c.Pending = func(context.Context, string, string) (int64, error) {
+				for c.deployment("web").Spec.Template.Claim() == "" {
+					time.Sleep(time.Second)
+				}
+				return 1000, nil
+			}
+			const deadline = "  progressDeadlineSeconds: 60"
+			c.apply(claimYAML + options{replicas: 1, volume: "data", strategy: "{type: Recreate}", extra: deadline}.yaml())
+			c.after(10 * time.Second)
+			c.apply(options{version: "bad", replicas: replicas, extra: deadline}.yaml())
+			c.apply(autoscalerYAML)
+			c.after(3 * time.Minute)
+			d := c.deployment("web")
+			if d.Spec.Template.Claim() != "data" || d.Spec.Strategy.Type != manifest.Recreate || d.Replicas() != 1 || !d.Status.Rollout.Complete {
+				t.Errorf("claim %q, strategy %+v, %d replicas, rollout %+v", d.Spec.Template.Claim(), d.Spec.Strategy, d.Replicas(), d.Status.Rollout)
+			}
+			if p := c.onlyPod(); !p.Ready || p.Template.Claim() != "data" {
+				t.Errorf("pod %+v", p)
+			}
+		})
+	}
 }
 
 // The rules about files are in package manifest; these are about the objects
