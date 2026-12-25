@@ -87,15 +87,24 @@ func TestEvictionKeepsIndexesRight(t *testing.T) {
 	}
 }
 
-func TestRecordLargerThanTheStore(t *testing.T) {
-	s := New(1_000)
-	s.Add([]*model.Log{{Service: "x", Body: string(make([]byte, 2_000))}})
-	if st := s.Stats(); st.Bytes != 0 || st.Records != 0 || len(s.byService) != 0 {
+// A record that needs much of the store must not empty it.
+func TestLargeRecordIsRefused(t *testing.T) {
+	const budget = 80_000
+	s := New(budget)
+	small := &model.Log{Service: "x", Body: "small"}
+	for range 100 {
+		s.Add([]*model.Log{small})
+	}
+	for _, size := range []int{budget / 8, budget, 10 * budget} {
+		if n := s.Add([]*model.Log{small, {Service: "big", Body: string(make([]byte, size))}, small}); n != 1 {
+			t.Errorf("%d bytes: %d refused", size, n)
+		}
+	}
+	if st := s.Stats(); st.Records != 106 || st.Accepted != 106 || st.Evicted != 0 || s.byService["big"] != nil {
 		t.Errorf("%+v", st)
 	}
-	s.Add([]*model.Log{{Service: "x", Body: "small"}})
-	if len(s.Find(Filter{})) != 1 {
-		t.Error("the store stopped working")
+	if n := s.Add([]*model.Log{{Service: "x", Body: string(make([]byte, budget/16))}}); n != 0 {
+		t.Error("an ordinary record was refused")
 	}
 }
 

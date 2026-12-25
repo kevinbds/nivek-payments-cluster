@@ -65,6 +65,29 @@ func TestValuesSurviveJSON(t *testing.T) {
 	}
 }
 
+// Size does not count names, so none may be long, and a cut one must not keep
+// the message it came in alive.
+func TestLongNamesAreCut(t *testing.T) {
+	long := strings.Repeat("é", 1<<19)
+	res, scope := resource("service.name", long, "service.instance.id", long), &commonpb.InstrumentationScope{Name: long}
+	list := []*commonpb.KeyValue{{Key: long, Value: &commonpb.AnyValue{Value: &commonpb.AnyValue_BytesValue{BytesValue: []byte(long)}}}}
+	id := make([]byte, 16)
+	id[0] = 1
+	var d Decoder
+	spans, _ := d.Spans([]*tracepb.ResourceSpans{{Resource: res, ScopeSpans: []*tracepb.ScopeSpans{{Scope: scope, Spans: []*tracepb.Span{{TraceId: id, SpanId: id[:8], Attributes: list}}}}}})
+	records := d.Logs([]*logspb.ResourceLogs{{Resource: res, ScopeLogs: []*logspb.ScopeLogs{{LogRecords: []*logspb.LogRecord{{SeverityText: long, Attributes: list}}}}}}, 0)
+	s, l := spans[0], records[0]
+	for name, text := range map[string]string{"service": s.Service, "instance": s.Instance, "scope": s.Scope, "key": s.Attributes[0].Key,
+		"service of a log": l.Service, "instance of a log": l.Instance, "severity": l.Severity, "key of a log": l.Attributes[0].Key} {
+		if len(text) > maxName+16 || !strings.HasSuffix(text, "é...[cut]") {
+			t.Errorf("%s: %d bytes, ends in %q", name, len(text), text[max(0, len(text)-12):])
+		}
+	}
+	if b, _ := s.Attributes[0].Value.([]byte); len(b) != maxValue || cap(b) > 2*maxValue {
+		t.Errorf("kept %d bytes in a slice of %d", len(b), cap(b))
+	}
+}
+
 func TestLogs(t *testing.T) {
 	var d Decoder
 	out := d.Logs([]*logspb.ResourceLogs{{Resource: resource("service.name", "ledger", "service.namespace", "shop"), ScopeLogs: []*logspb.ScopeLogs{{LogRecords: []*logspb.LogRecord{

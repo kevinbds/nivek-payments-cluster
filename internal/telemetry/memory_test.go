@@ -26,6 +26,7 @@ import (
 	metricspb "go.opentelemetry.io/proto/slim/otlp/metrics/v1"
 	resourcepb "go.opentelemetry.io/proto/slim/otlp/resource/v1"
 	tracepb "go.opentelemetry.io/proto/slim/otlp/trace/v1"
+	"google.golang.org/protobuf/encoding/protowire"
 	"google.golang.org/protobuf/proto"
 )
 
@@ -178,11 +179,33 @@ func TestDefaultBudgetFitsThePod(t *testing.T) {
 		})
 	}
 	wg.Wait()
+	answered := peak()
+	// The requests that grow most, as many as may come at a time.
+	d := (&collectortrace.ExportTraceServiceRequest{}).ProtoReflect().Descriptor()
+	field := func(num protowire.Number, v []byte) []byte {
+		return protowire.AppendBytes(protowire.AppendTag(nil, num, protowire.BytesType), v)
+	}
+	spans := bytes.Repeat(field(2, nil), (maxDecoded-1_000)/(messageCost+fieldCost*(&tracepb.Span{}).ProtoReflect().Descriptor().Fields().Len()))
+	dense := field(1, field(2, spans))
+	if size := decodedSize(dense, false, d); size > maxDecoded || size < maxDecoded*9/10 {
+		t.Fatalf("not the densest request: %d", size)
+	}
+	for range parallelReceives {
+		wg.Go(func() {
+			w := &sink{header: http.Header{}}
+			r := httptest.NewRequest(http.MethodPost, "/v1/traces", bytes.NewReader(dense))
+			r.Header.Set("Content-Type", typeProtobuf)
+			if otlp.ServeHTTP(w, r); w.code != 200 {
+				t.Errorf("a dense request: status %d", w.code)
+			}
+		})
+	}
+	wg.Wait()
 
 	worst := peak()
 	tr, lg, ms := s.traces.Stats(), s.logs.Stats(), s.series.Stats()
-	t.Logf("%s: %d MiB at most, %d before the largest queries; traces %.1f MiB, logs %.1f, metrics %.1f", runtime.GOARCH,
-		worst>>20, asked>>20, float64(tr.Bytes)/(1<<20), float64(lg.Bytes)/(1<<20), float64(ms.Bytes)/(1<<20))
+	t.Logf("%s: %d MiB at most, %d before the dense requests, %d before the largest queries; traces %.1f MiB, logs %.1f, metrics %.1f", runtime.GOARCH,
+		worst>>20, answered>>20, asked>>20, float64(tr.Bytes)/(1<<20), float64(lg.Bytes)/(1<<20), float64(ms.Bytes)/(1<<20))
 	if len(tr.Evicted) == 0 || lg.Evicted == 0 || ms.Evicted == 0 || ms.Rejected["series_limit"] == 0 {
 		t.Errorf("a store was not full: %+v %+v %+v", tr, lg, ms)
 	}

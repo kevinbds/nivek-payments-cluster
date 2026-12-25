@@ -36,13 +36,16 @@ import (
 	"go.opentelemetry.io/otel/sdk/resource"
 	sdktrace "go.opentelemetry.io/otel/sdk/trace"
 	"go.opentelemetry.io/otel/trace"
+	collectorlogs "go.opentelemetry.io/proto/slim/otlp/collector/logs/v1"
 	collectormetrics "go.opentelemetry.io/proto/slim/otlp/collector/metrics/v1"
 	collectortrace "go.opentelemetry.io/proto/slim/otlp/collector/trace/v1"
 	commonpb "go.opentelemetry.io/proto/slim/otlp/common/v1"
+	logspb "go.opentelemetry.io/proto/slim/otlp/logs/v1"
 	metricspb "go.opentelemetry.io/proto/slim/otlp/metrics/v1"
 	resourcepb "go.opentelemetry.io/proto/slim/otlp/resource/v1"
 	tracepb "go.opentelemetry.io/proto/slim/otlp/trace/v1"
 	"google.golang.org/genproto/googleapis/rpc/status"
+	"google.golang.org/protobuf/encoding/protowire"
 	"google.golang.org/protobuf/proto"
 )
 
@@ -572,6 +575,104 @@ func TestBombIsNotUnpacked(t *testing.T) {
 	runtime.ReadMemStats(&after)
 	if used := after.TotalAlloc - before.TotalAlloc; used > 8*maxBody {
 		t.Errorf("%d MiB allocated for a request that was refused", used>>20)
+	}
+}
+
+// Two bytes can become a message of more than a hundred, so a limit on the size
+// alone still lets one request fill the pod.
+func TestEmptyMessagesAreCounted(t *testing.T) {
+	l := newLab(t, Config{})
+	field := func(num protowire.Number, v []byte) []byte {
+		return protowire.AppendBytes(protowire.AppendTag(nil, num, protowire.BytesType), v)
+	}
+	attributes := bytes.Repeat(field(9, nil), maxBody/2-100)
+	list := strings.TrimSuffix(strings.Repeat("{},", maxBody/3-100), ",")
+	for _, tc := range []struct {
+		name, contentType string
+		body              []byte
+	}{
+		{"protobuf", typeProtobuf, field(1, field(2, field(2, attributes)))},
+		{"JSON", typeJSON, []byte(`{"resourceSpans":[{"scopeSpans":[{"spans":[{"attributes":[` + list + `]}]}]}]}`)},
+	} {
+		body := zip(t, tc.body)
+		var before, after runtime.MemStats
+		runtime.ReadMemStats(&before)
+		if res, answer := l.post("/v1/traces", tc.contentType, "gzip", body); res.StatusCode != 413 {
+			t.Errorf("%s: %s %.200s", tc.name, res.Status, answer)
+		}
+		runtime.ReadMemStats(&after)
+		if used := after.TotalAlloc - before.TotalAlloc; used > 12*maxBody {
+			t.Errorf("%s: %d MiB allocated for a request that was refused", tc.name, used>>20)
+		}
+	}
+	// Counting must not be an attack itself: every level takes some stack.
+	nested := []byte{}
+	for range 50 { // AnyValue.array_value, ArrayValue.values
+		nested = field(5, field(1, nested))
+	}
+	if left := room(nested, (&commonpb.AnyValue{}).ProtoReflect().Descriptor(), maxDecoded, 10); left < maxDecoded*9/10 {
+		t.Errorf("went to the bottom: %d", maxDecoded-left)
+	}
+
+	spans := span(1, "api")
+	batch := spans.ResourceSpans[0].ScopeSpans[0]
+	for range 8_192 { // what an OpenTelemetry Collector sends by default
+		batch.Spans = append(batch.Spans, &tracepb.Span{TraceId: append(make([]byte, 15), 2), SpanId: append(make([]byte, 7), 2), Name: "work",
+			Attributes: attrs("http.request.method", "POST", "http.route", "/v1/payments", "db.system.name", "postgresql", "db.query.text", strings.Repeat("select ", 20))})
+	}
+	body, err := proto.Marshal(spans)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if res, _ := l.post("/v1/traces", typeProtobuf, "", body); res.StatusCode != 200 {
+		t.Errorf("a large batch of ordinary spans: %s", res.Status)
+	}
+}
+
+// Senders repeat a request after 503 and drop its data after 400.
+func TestSlowUploadMayComeAgain(t *testing.T) {
+	l := newLab(t, Config{})
+	srv := httptest.NewUnstartedServer(nil)
+	srv.Config = newHTTPServer(t.Context(), l.s.Receiver())
+	srv.Config.ReadTimeout = 50 * time.Millisecond
+	srv.Start()
+	defer srv.Close()
+	for _, encoding := range []string{"identity", "gzip"} {
+		conn, err := net.Dial("tcp", srv.Listener.Addr().String())
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer func() { _ = conn.Close() }()
+		if _, err := fmt.Fprintf(conn, "POST /v1/traces HTTP/1.1\r\nHost: x\r\nContent-Type: %s\r\nContent-Encoding: %s\r\nContent-Length: 100\r\n\r\n\x1f\x8b", typeProtobuf, encoding); err != nil {
+			t.Fatal(err)
+		}
+		res, err := http.ReadResponse(bufio.NewReader(conn), nil)
+		if err != nil {
+			t.Fatal(err)
+		}
+		_ = res.Body.Close()
+		if res.StatusCode != 503 || res.Header.Get("Retry-After") == "" {
+			t.Errorf("%s: %s %v", encoding, res.Status, res.Header)
+		}
+	}
+}
+
+func TestLogTooLargeIsReported(t *testing.T) {
+	l := newLab(t, Config{MemoryBytes: 4 << 20})
+	at := uint64(time.Now().UnixNano())
+	large := &logspb.LogRecord{TimeUnixNano: at}
+	for range 10 {
+		large.Attributes = append(large.Attributes, attrs("payload", strings.Repeat("x", 10_000))...)
+	}
+	body, err := proto.Marshal(&collectorlogs.ExportLogsServiceRequest{ResourceLogs: []*logspb.ResourceLogs{{ScopeLogs: []*logspb.ScopeLogs{{
+		LogRecords: []*logspb.LogRecord{{TimeUnixNano: at}, large, {TimeUnixNano: at}}}}}}})
+	if err != nil {
+		t.Fatal(err)
+	}
+	res, answer := l.post("/v1/logs", typeProtobuf, "", body)
+	var out collectorlogs.ExportLogsServiceResponse
+	if err := proto.Unmarshal(answer, &out); err != nil || res.StatusCode != 200 || out.PartialSuccess.GetRejectedLogRecords() != 1 || l.s.logs.Stats().Records != 2 {
+		t.Errorf("%v %s %v", err, res.Status, out.PartialSuccess)
 	}
 }
 

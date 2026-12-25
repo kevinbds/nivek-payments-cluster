@@ -20,6 +20,7 @@ import (
 	"net/http"
 	"os"
 	"strconv"
+	"sync"
 	"time"
 
 	"github.com/kevinbds/nivek-payments-cluster/internal/platform"
@@ -95,6 +96,7 @@ type Server struct {
 	hub    *hub
 
 	receiving chan struct{} // one slot per request being decoded
+	large     sync.Mutex    // held to decode a large request
 	querying  chan struct{} // one slot per running query
 	collected int64         // time of the previous collect
 }

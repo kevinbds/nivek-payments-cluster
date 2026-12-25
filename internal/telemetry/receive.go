@@ -1,12 +1,15 @@
 package telemetry
 
 import (
+	"bytes"
 	"compress/gzip"
 	"errors"
 	"fmt"
 	"io"
 	"mime"
 	"net/http"
+	"os"
+	"runtime"
 	"slices"
 	"strings"
 	"sync"
@@ -19,12 +22,22 @@ import (
 	collectortrace "go.opentelemetry.io/proto/slim/otlp/collector/trace/v1"
 	"google.golang.org/genproto/googleapis/rpc/status"
 	"google.golang.org/protobuf/encoding/protojson"
+	"google.golang.org/protobuf/encoding/protowire"
 	"google.golang.org/protobuf/proto"
+	"google.golang.org/protobuf/reflect/protoreflect"
 )
 
 const (
 	maxCompressed = 4 << 20
-	maxBody       = 16 << 20
+	maxBody       = 4 << 20
+	// An empty span takes two bytes in a request and 300 in memory. A batch of
+	// 8192 spans with nine attributes each stays below this.
+	maxDecoded = 24 << 20
+	// A message takes about this much, with its place in a list.
+	messageCost = 48
+	fieldCost   = 16
+	// Larger ones than this are decoded one at a time.
+	largeDecoded = maxDecoded / 8
 	// How many requests are read and decoded at a time, and how long the others
 	// wait before they are told to come back.
 	parallelReceives = 4
@@ -89,9 +102,13 @@ func (s *Server) receiveLogs(w http.ResponseWriter, r *http.Request) {
 		}
 		var d model.Decoder
 		records := d.Logs(in.ResourceLogs, model.Millis(s.cfg.Now().UnixNano()))
-		s.logs.Add(records)
+		tooLarge := s.logs.Add(records)
 		s.hub.logs(records)
-		return &collectorlogs.ExportLogsServiceResponse{}
+		out := &collectorlogs.ExportLogsServiceResponse{}
+		if tooLarge > 0 {
+			out.PartialSuccess = &collectorlogs.ExportLogsPartialSuccess{RejectedLogRecords: int64(tooLarge), ErrorMessage: fmt.Sprintf("record too large: %d", tooLarge)}
+		}
+		return out
 	})
 }
 
@@ -168,6 +185,15 @@ func (s *Server) decode(w http.ResponseWriter, r *http.Request, contentType stri
 		return nil, &httpError{http.StatusRequestEntityTooLarge, fmt.Sprintf("more than %d MiB after decompression", maxBody>>20)}
 	}
 	isJSON := contentType == typeJSON
+	size := decodedSize(data, isJSON, in.ProtoReflect().Descriptor())
+	if size > maxDecoded {
+		return nil, &httpError{http.StatusRequestEntityTooLarge, fmt.Sprintf("more than %d MiB in memory", maxDecoded>>20)}
+	}
+	if size > largeDecoded {
+		s.large.Lock()
+		defer s.large.Unlock()
+		runtime.GC() // what the one before took must not add to this
+	}
 	if isJSON {
 		err = protojson.UnmarshalOptions{DiscardUnknown: true}.Unmarshal(data, in)
 	} else {
@@ -179,10 +205,53 @@ func (s *Server) decode(w http.ResponseWriter, r *http.Request, contentType stri
 	return store(isJSON), nil
 }
 
+// decodedSize estimates the memory of the messages in a request before they take
+// it. It may stop at maxDecoded.
+func decodedSize(data []byte, isJSON bool, d protoreflect.MessageDescriptor) int {
+	switch {
+	case len(data) <= 32<<10:
+		return 0 // small in any case
+	case isJSON:
+		// Without looking inside, each may be the largest: a span.
+		return bytes.Count(data, []byte("{")) * (messageCost + 16*fieldCost)
+	default:
+		return maxDecoded - room(data, d, maxDecoded, protowire.DefaultRecursionLimit)
+	}
+}
+
+// room is what is left after the messages inside data, and below zero when they
+// do not fit. What the decoder refuses, like nesting deeper than depth, ends the
+// count.
+func room(data []byte, d protoreflect.MessageDescriptor, left, depth int) int {
+	fields := d.Fields()
+	for len(data) > 0 && left >= 0 && depth > 0 {
+		num, typ, n := protowire.ConsumeTag(data)
+		if n < 0 {
+			return left
+		}
+		data = data[n:]
+		if n = protowire.ConsumeFieldValue(num, typ, data); n < 0 {
+			return left
+		}
+		if typ == protowire.BytesType {
+			if f := fields.ByNumber(num); f != nil && f.Message() != nil {
+				inside, _ := protowire.ConsumeBytes(data)
+				left = room(inside, f.Message(), left-messageCost-fieldCost*f.Message().Fields().Len(), depth-1)
+			}
+		}
+		data = data[n:]
+	}
+	return left
+}
+
 func readError(err error) error {
 	var tooLarge *http.MaxBytesError
-	if errors.As(err, &tooLarge) {
+	switch {
+	case errors.As(err, &tooLarge):
 		return &httpError{http.StatusRequestEntityTooLarge, fmt.Sprintf("more than %d MiB", tooLarge.Limit>>20)}
+	case errors.Is(err, os.ErrDeadlineExceeded):
+		// Nothing is wrong with the data, so the sender should try again.
+		return &httpError{http.StatusServiceUnavailable, "the request did not arrive in time"}
 	}
 	return err
 }

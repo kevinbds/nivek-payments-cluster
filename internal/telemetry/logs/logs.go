@@ -39,11 +39,17 @@ func New(maxBytes int64) *Store {
 // indexCost is the memory of a record in the three queues.
 const indexCost = 64
 
-// Add stores records and evicts the oldest ones over the budget.
-func (s *Store) Add(records []*model.Log) {
+// Add stores records and evicts the oldest ones over the budget. It returns how
+// many it refused: a record that takes an eighth of the budget is a payload, and
+// would push out what is worth more.
+func (s *Store) Add(records []*model.Log) (tooLarge int) {
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	for _, l := range records {
+		if l.Size() > s.maxBytes/8 {
+			tooLarge++
+			continue
+		}
 		s.all.push(l)
 		push(s.byService, l.Service, l)
 		if l.TraceID.IsValid() {
@@ -61,6 +67,7 @@ func (s *Store) Add(records []*model.Log) {
 		s.stats.Bytes -= l.Size() + indexCost
 		s.stats.Evicted++
 	}
+	return tooLarge
 }
 
 func push[K comparable](m map[K]*queue, k K, l *model.Log) {

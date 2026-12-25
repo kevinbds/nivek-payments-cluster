@@ -1,6 +1,7 @@
 package model
 
 import (
+	"bytes"
 	"encoding/base64"
 	"encoding/hex"
 	"encoding/json"
@@ -20,6 +21,8 @@ import (
 const (
 	// maxValue is where a text value is cut. Longer ones are payloads, not telemetry.
 	maxValue = 16 << 10
+	// maxName is where names are cut: of services, scopes, attributes.
+	maxName = 256
 	// Strings up to maxShared are kept once, however many spans repeat them.
 	maxShared      = 256
 	sharedCapacity = 8192
@@ -47,17 +50,19 @@ func (d *Decoder) share(s string) string {
 	return s
 }
 
-func (d *Decoder) text(s string) string {
-	if len(s) > maxValue {
-		end := maxValue
-		for end > 0 && !utf8.RuneStart(s[end]) {
-			end--
-		}
-		// Clone, or the short text would hold the whole message.
-		s = strings.Clone(s[:end]) + "...[cut]"
+// Cut shortens a text to about limit bytes and shows that it did.
+func Cut(s string, limit int) string {
+	if len(s) <= limit {
+		return s
 	}
-	return d.share(s)
+	for limit > 0 && !utf8.RuneStart(s[limit]) {
+		limit--
+	}
+	return s[:limit] + "...[cut]" // a copy: the short text must not hold the long one
 }
+
+func (d *Decoder) text(s string) string { return d.share(Cut(s, maxValue)) }
+func (d *Decoder) name(s string) string { return d.share(Cut(s, maxName)) }
 
 func (d *Decoder) attrs(kvs []*commonpb.KeyValue) Attrs {
 	if len(kvs) == 0 {
@@ -65,7 +70,7 @@ func (d *Decoder) attrs(kvs []*commonpb.KeyValue) Attrs {
 	}
 	out := make(Attrs, 0, len(kvs))
 	for _, kv := range kvs {
-		out = append(out, Attr{Key: d.share(kv.GetKey()), Value: d.value(kv.GetValue())})
+		out = append(out, Attr{Key: d.name(kv.GetKey()), Value: d.value(kv.GetValue())})
 	}
 	return out
 }
@@ -85,6 +90,9 @@ func (d *Decoder) value(v *commonpb.AnyValue) any {
 		}
 		return v.DoubleValue
 	case *commonpb.AnyValue_BytesValue:
+		if len(v.BytesValue) > maxValue {
+			return bytes.Clone(v.BytesValue[:maxValue])
+		}
 		return v.BytesValue
 	case *commonpb.AnyValue_ArrayValue:
 		out := make([]any, 0, len(v.ArrayValue.GetValues()))
@@ -110,9 +118,9 @@ func (d *Decoder) Source(r *resourcepb.Resource) Source {
 		switch v := kv.GetValue().GetStringValue(); {
 		case v == "":
 		case kv.GetKey() == "service.name":
-			src.Service = d.share(v)
+			src.Service = d.name(v)
 		case kv.GetKey() == "service.instance.id":
-			src.Instance = d.share(v)
+			src.Instance = d.name(v)
 		}
 	}
 	return src
@@ -131,7 +139,7 @@ func (d *Decoder) Spans(in []*tracepb.ResourceSpans) (out []*Span, invalid int) 
 	for _, rs := range in {
 		src := d.Source(rs.GetResource())
 		for _, ss := range rs.GetScopeSpans() {
-			scope := d.share(ss.GetScope().GetName())
+			scope := d.name(ss.GetScope().GetName())
 			for _, s := range ss.GetSpans() {
 				span := d.span(s)
 				if span == nil {
@@ -190,7 +198,7 @@ func (d *Decoder) Logs(in []*logspb.ResourceLogs, received Millis) []*Log {
 			for _, r := range sl.GetLogRecords() {
 				l := &Log{
 					Time: Millis(r.GetTimeUnixNano()), Service: src.Service, Instance: src.Instance,
-					Severity: d.share(r.GetSeverityText()), SeverityNumber: int32(r.GetSeverityNumber()),
+					Severity: d.name(r.GetSeverityText()), SeverityNumber: int32(r.GetSeverityNumber()),
 					Body: d.value(r.GetBody()), Attributes: d.attrs(r.GetAttributes()),
 				}
 				if l.Time == 0 {
