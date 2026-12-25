@@ -505,16 +505,24 @@ export class Pooler {
     this.#owner = null;
     this.#next = null;
     this.#status = 'I';
-    const forget = this.#plans.end();
-    const reset = forget ? DISCARD_ALL : this.#resetPrepared ? RESET : pg.concat([PREPARE_RESET, RESET]);
-    this.#resetPrepared = !forget;
-    for (const m of pg.messages(await this.#session.run(reset))) {
-      if (m.type === 'E') throw new EngineCrash(m.fields()['M'] ?? 'the reset of the session failed');
-    }
+    await this.#reset();
     // A setting changed in the transaction is back to what the client asked for at the start.
     const restored = Array.from(client.changed, (name) => pg.parameterStatus(name, client.parameters.get(name) ?? ''));
     client.changed.clear();
     return pg.concat(restored);
+  }
+
+  async #reset(): Promise<void> {
+    if (!this.#plans.end()) {
+      const out = await this.#session.run(this.#resetPrepared ? RESET : pg.concat([PREPARE_RESET, RESET]));
+      this.#resetPrepared = true;
+      if (!errorIn(out)) return;
+      // A function that the client called dropped these statements, and the kept ones with them.
+      this.#plans.forget();
+    }
+    this.#resetPrepared = false;
+    const error = errorIn(await this.#session.run(DISCARD_ALL));
+    if (error) throw new EngineCrash(error['M'] ?? 'the reset of the session failed');
   }
 
   async #rollback(client: Client): Promise<void> {
@@ -610,6 +618,12 @@ class Turns {
     this.#channel.port1.close();
     for (const resolve of this.#waiting.splice(0)) resolve();
   }
+}
+
+/** The fields of the first error in an answer. */
+function errorIn(out: Uint8Array): Record<string, string> | null {
+  for (const m of pg.messages(out)) if (m.type === 'E') return m.fields();
+  return null;
 }
 
 function pair(m: pg.Message): [string, string] {

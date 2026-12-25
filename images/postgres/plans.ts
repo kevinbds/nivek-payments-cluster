@@ -7,7 +7,7 @@
 // the answers it would get without this.
 //
 // Postgres itself plans again when a table, its statistics or the search path
-// change. Three things it does not notice, or answers with an error:
+// change. These things it does not notice, or answers with an error:
 //
 //   - other result columns after a change of the schema, or a temporary table
 //     that hides another one. A transaction with any statement that is not
@@ -15,15 +15,24 @@
 //   - settings that change how a text is read, such as DateStyle. The settings
 //     a client connects with are part of the key, and after a SET the rest of
 //     the transaction uses no kept statement;
+//   - literals such as 'today' and 'now', which become a date when the text is
+//     parsed. A text with one of these words is not kept;
 //   - a change of the schema hidden inside a function that is called by a
 //     SELECT. The next use of a kept statement may then fail once, with 0A000
-//     "cached plan must not change result type". After that all are gone.
+//     "cached plan must not change result type". After that all are gone. The
+//     same goes for a function that drops all prepared statements, with 26000.
 
 import * as pg from './protocol.ts';
 import { inspect } from './sql.ts';
 
 /** Each one takes about 20 KB in Postgres. The services of the cluster use fewer than 50. */
 const KEPT = 150;
+/** Longer messages are generated texts, which seldom repeat, and memory that Postgres got once never comes back. */
+const MAX_BYTES = 16 << 10;
+/** The function now() has its value when the statement runs, unlike 'now' and even 'now()' in a literal. */
+const DATED = /\b(today|tomorrow|yesterday|now(?!\s*\())\b|'\s*now\b/i;
+/** What Postgres says when a function did something to the kept statements. */
+const STALE = /^(cached plan must not change result type|prepared statement "kept \d+" does not exist)$/;
 
 type Expected = { reply: '1'; id: string } | { reply: '3'; meaning: 'reused' | 'evicted' | 'closed' };
 
@@ -71,13 +80,16 @@ export class Plans {
     const forget = this.#forget;
     this.#unnamed = null;
     this.#bypass = this.#forget = false;
-    if (forget) {
-      this.#names.clear();
-      this.#evicted = [];
-      this.stats.kept = 0;
-      this.stats.forgotten++;
-    }
+    if (forget) this.forget();
     return forget;
+  }
+
+  /** The session has no prepared statements anymore. */
+  forget(): void {
+    this.#names.clear();
+    this.#evicted = [];
+    this.stats.kept = 0;
+    this.stats.forgotten++;
   }
 
   #clear(): void {
@@ -86,13 +98,13 @@ export class Plans {
   }
 
   #parse(m: pg.Message, settings: string, expected: Expected[]): Uint8Array {
-    if (this.#bypass || m.body[0] !== 0) {
+    const id = this.#bypass || m.body[0] !== 0 || m.bytes.length > MAX_BYTES ? null : `${settings}\0${pg.latin1(m.body)}`;
+    const known = id === null ? undefined : this.#names.get(id);
+    if (id === null || (!known && DATED.test(id))) {
       this.#unnamed = null;
       expected.push({ reply: '1', id: '' });
       return m.bytes;
     }
-    const id = `${settings}\0${pg.latin1(m.body)}`;
-    const known = this.#names.get(id);
     this.#unnamed = known ?? `kept ${++this.#lastName}`;
     // Last in the map: the most recently used.
     this.#names.delete(id);
@@ -112,32 +124,35 @@ export class Plans {
     return pg.message('P', this.#unnamed, m.body.subarray(1));
   }
 
+  /** Works in place: an answer may be large. */
   #restore(out: Uint8Array, expected: Expected[]): Uint8Array {
-    const parts: Uint8Array[] = [];
     let next = 0;
     let evicted = 0;
+    let start = 0;
     for (const m of pg.messages(out)) {
       const wanted = m.type === '1' || m.type === '3' ? expected[next++] : undefined;
       if (wanted?.reply === '3' && wanted.meaning === 'evicted') {
+        // These are always the first ones.
         evicted++;
-        continue;
+        start += m.bytes.length;
       }
-      parts.push(wanted?.reply === '3' && wanted.meaning === 'reused' ? PARSE_COMPLETE : m.bytes);
+      if (wanted?.reply === '3' && wanted.meaning === 'reused') m.bytes[0] = PARSE_COMPLETE;
       // Postgres reports the settings that change how it reads or writes values.
       if (m.type === 'S' && m.strings(1)[0] !== 'application_name') this.#bypass = true;
-      if (m.type === 'E' && m.fields()['M'] === 'cached plan must not change result type') this.#clear();
+      if (m.type === 'E' && STALE.test(m.fields()['M'] ?? '')) this.#clear();
     }
     this.#evicted.splice(0, evicted);
     // After an error Postgres ignores the rest of the batch.
     for (const e of expected.slice(next)) if (e.reply === '1') this.#names.delete(e.id);
     this.stats.kept = this.#names.size;
-    return pg.concat(parts);
+    return out.subarray(start);
   }
 }
 
 const STATEMENT = 'S'.charCodeAt(0);
 const CLOSE_NOTHING = pg.closeStatement('');
-const PARSE_COMPLETE = pg.message('1');
+/** Its type. The rest is the same as in CloseComplete. */
+const PARSE_COMPLETE = '1'.charCodeAt(0);
 
 /** Bind and Describe of the unnamed statement, with a name instead. */
 function useName(m: pg.Message, name: string): Uint8Array {

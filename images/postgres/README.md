@@ -54,6 +54,8 @@ effect at the reset, without harm to other clients.
 | cancel request for a query that runs | nothing: it cannot be interrupted, and `statement_timeout` does not fire either |
 | Postgres died | `57P02` to everybody, the pod ends and starts again |
 
+An answer is held whole in memory until the client has read it, because nothing leaves before a statement ends. Read large results in pages.
+
 The limit for recursion is that low because the stack of a worker is small. Postgres measures only a part of it, so what goes thousands of
 levels deep can still kill it instead of failing: an expression, `union all`, JSON, or a function in SQL that calls itself without end.
 
@@ -65,9 +67,12 @@ Clients can only use the unnamed statement here, so Postgres would parse and pla
 longer than running them. The pooler gives the first `Parse` of a text a name of its own and reuses it for all clients with the same startup
 parameters, up to 150 texts. Clients see no difference: the answers are the ones they would get without it.
 
+A text above 16 KiB is not kept, because it would hold memory forever, nor one with a literal like `'today'`, which Postgres turns into a
+date when it reads the text.
+
 A transaction that changes the schema, or does anything the pooler does not know to be harmless, drops all of them. One case is
 visible: when a function called by a `SELECT` changes the columns of a table, the next `select *` from it can fail once with `0A000`
-`cached plan must not change result type`, as with prepared statements anywhere.
+`cached plan must not change result type`, as with prepared statements anywhere. After a function that runs `DEALLOCATE ALL` it can be `26000`.
 
 ## Durability
 

@@ -815,6 +815,45 @@ test('kept statements have a limit and survive a client that drops them', async 
   assert.deepEqual((await c.exec('select 399')).rows, [['399']]);
 });
 
+test("a statement with 'today' or 'now' is read again each time", async () => {
+  const p = pooler();
+  const [a, b] = [await Client.connect(p), await Client.connect(p)];
+  for (const literal of ["'now'", "'now()'", "' NOW'"]) {
+    const sql = `select ${literal}::timestamptz = now(), $1::int`;
+    for (const c of [a, b, a]) assert.deepEqual((await c.exec(sql, '1')).rows, [['t', '1']], sql);
+  }
+  for (const day of ['today', 'yesterday', 'tomorrow']) await a.exec(`select '${day}'::date`);
+  assert.deepEqual([plans(p).kept, plans(p).reused], [0, 0]);
+  for (const c of [a, b]) await c.exec('select now(), now ()');
+  assert.deepEqual([plans(p).kept, plans(p).reused], [1, 1]);
+});
+
+test('long statements are not kept', async () => {
+  const p = pooler();
+  const c = await Client.connect(p);
+  for (let i = 0; i < 2; i++) assert.deepEqual((await c.exec(`select length('${'x'.repeat(16 << 10)}')`)).rows, [[`${16 << 10}`]]);
+  assert.equal(plans(p).kept, 0);
+});
+
+test('a function that drops all prepared statements costs one error at most', async () => {
+  const p = pooler();
+  const [a, b] = [await Client.connect(p), await Client.connect(p)];
+  await a.query("create function drop_all() returns int language plpgsql as $$ begin execute 'deallocate all'; return 1; end $$");
+  // The statements of the reset do not exist yet, so nothing shows that the kept ones are gone.
+  await a.query('begin');
+  await a.exec('select 41');
+  await a.query('select drop_all()');
+  await a.query('commit');
+  assert.equal((await b.exec('select 41')).code, '26000');
+  assert.deepEqual((await b.exec('select 41')).rows, [['41']]);
+  // Now they do.
+  await a.query('select 1');
+  assert.deepEqual((await b.exec('select 41')).rows, [['41']]);
+  assert.deepEqual((await a.query('select drop_all()')).rows, [['1']]);
+  assert.deepEqual((await b.exec('select 41')).rows, [['41']]);
+  await a.query('drop function drop_all');
+});
+
 test('closing lets the transactions in line finish and says goodbye', async () => {
   const p = pooler();
   const [a, b, c] = [await Client.connect(p), await Client.connect(p), await Client.connect(p)];
