@@ -407,7 +407,7 @@ func TestAnswerInPieces(t *testing.T) {
 }
 
 // Every endpoint that reads series waits for its turn, no longer than a query
-// may take, and stops when nobody waits for the answer.
+// may take, and stops when its time is over.
 func TestReadersOfSeriesTakeTurns(t *testing.T) {
 	l := newLab(t, Config{})
 	api := l.s.API()
@@ -418,12 +418,12 @@ func TestReadersOfSeriesTakeTurns(t *testing.T) {
 	}
 	paths := []string{"/api/v1/query?query=up", "/api/v1/query_range?query=up&start=0&end=1&step=1", "/api/v1/query_exemplars?query=up",
 		"/api/v1/series?match[]=up", "/api/v1/labels", "/api/v1/label/job/values", "/api/graph"}
-	left, leave := context.WithCancel(t.Context())
-	leave()
+	over, cancel := context.WithDeadline(t.Context(), time.Now().Add(-time.Second))
+	defer cancel()
 	for _, path := range paths[3:] {
 		for range 20 { // a slot is free, so whether one is taken is a matter of luck
-			if w := ask(left, path); w.Code == http.StatusOK {
-				t.Fatalf("%s went on for a client that left", path)
+			if w := ask(over, path); w.Code != http.StatusServiceUnavailable {
+				t.Fatalf("%s when the time is over: %d %s", path, w.Code, w.Body)
 			}
 		}
 	}

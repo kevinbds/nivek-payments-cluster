@@ -141,7 +141,11 @@ func (s *Server) graph(w http.ResponseWriter, r *http.Request) {
 	defer done()
 	edges, err := s.edges(ctx, window)
 	if err != nil {
-		fail(w, http.StatusInternalServerError, err)
+		code := http.StatusInternalServerError
+		if ctx.Err() != nil { // its time is over
+			code = http.StatusServiceUnavailable
+		}
+		fail(w, code, err)
 		return
 	}
 	nodes := []Node{}
