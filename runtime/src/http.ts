@@ -38,7 +38,13 @@ const REASONS: Readonly<Record<number, string>> = {
 };
 const encoder = new TextEncoder();
 const decoder = new TextDecoder();
-/** Ends the exchange of a body that the program dropped before its end: the other side may be waiting for room. */
+/**
+ * Ends the exchange of a body that the program dropped before its end: the other
+ * side may be waiting for room. It watches the source of the stream, which lives
+ * as long as anybody can read. The object of the stream does not: Chromium throws
+ * it away while a reader or a Response still uses the stream, and makes another
+ * when somebody asks for it.
+ */
 const dropped = new FinalizationRegistry<() => void>((end) => end());
 
 export interface RequestOptions {
@@ -109,7 +115,7 @@ export async function request(net: PodNet, target: string, path: string, options
         resolve((stream = new Stream(conn)));
       }, reject);
     });
-    return await exchange(connected, method, path, headers, options.body ?? null, end);
+    return await exchange(connected, method, path, headers, options, end);
   } catch (err) {
     end();
     throw err;
@@ -117,7 +123,8 @@ export async function request(net: PodNet, target: string, path: string, options
 }
 
 /** Calls `end` when the body of the answer was read, failed or was dropped. */
-async function exchange(stream: Stream, method: string, path: string, headers: Headers, content: BodyInit | null, end: () => void): Promise<Response> {
+async function exchange(stream: Stream, method: string, path: string, headers: Headers, options: RequestOptions, end: () => void): Promise<Response> {
+  const { body: content = null, signal } = options;
   const body = await outgoing(content, headers, method === 'POST' || method === 'PUT' || method === 'PATCH');
   await stream.write(encodeHead(`${method} ${path} HTTP/1.1`, headers));
   // The server may answer before it reads the whole body, so both sides run together.
@@ -137,9 +144,8 @@ async function exchange(stream: Stream, method: string, path: string, headers: H
       end();
       return new Response(null, init);
     }
-    const incoming = reader.body(framing(head.headers, 'until-close'), end);
-    dropped.register(incoming, end);
-    return new Response(incoming, init);
+    // A small answer comes together with its head. An abort must reach it there too.
+    return new Response(reader.body(framing(head.headers, 'until-close'), end, async () => signal?.throwIfAborted()), init);
   }
 }
 
@@ -373,35 +379,35 @@ class Reader {
     }
   }
 
-  body(how: Framing, onfinish: () => void, onstart?: () => Promise<void>): ReadableStream<Uint8Array> {
+  /** `onfinish` runs when the body was read, failed or was dropped, and `onstart` before each read. */
+  body(how: Framing, onfinish: () => void, onstart: () => Promise<void>): ReadableStream<Uint8Array> {
     const next = how === 'chunked' ? this.#chunks() : how === 'until-close' ? () => this.#any() : this.#counted(how);
     this.#next = how === 0 ? null : next;
     const finish = (): void => {
       this.#next = null;
       onfinish();
     };
-    return new ReadableStream<Uint8Array>(
-      {
-        pull: async (out) => {
-          let chunk: Uint8Array | null;
-          try {
-            await onstart?.();
-            chunk = await next();
-          } catch (err) {
-            // Nobody can tell where the next message starts, and what is missing may never come.
-            this.#next = () => Promise.reject(err);
-            // Cancelling a stream that failed does nothing, so the reader has no way to close.
-            onfinish();
-            throw err;
-          }
-          if (chunk) return out.enqueue(chunk);
-          finish();
-          out.close();
-        },
-        cancel: () => onfinish(),
+    const source: UnderlyingDefaultSource<Uint8Array> = {
+      pull: async (out) => {
+        let chunk: Uint8Array | null;
+        try {
+          await onstart();
+          chunk = await next();
+        } catch (err) {
+          // Nobody can tell where the next message starts, and what is missing may never come.
+          this.#next = () => Promise.reject(err);
+          // Cancelling a stream that failed does nothing, so the reader has no way to close.
+          onfinish();
+          throw err;
+        }
+        if (chunk) return out.enqueue(chunk);
+        finish();
+        out.close();
       },
-      { highWaterMark: 0 },
-    );
+      cancel: () => onfinish(),
+    };
+    dropped.register(source, onfinish);
+    return new ReadableStream(source, { highWaterMark: 0 });
   }
 
   /** Reads what the handler left. False when it is too much to be worth it, or when it is malformed. */

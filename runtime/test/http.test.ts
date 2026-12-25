@@ -248,10 +248,9 @@ test('a client that leaves in the middle is not an error of the server', async (
   const { client, server, closed } = pair();
   const { mock: log } = t.mock.method(console, 'error', () => {});
   serve(server, 8080, (req) => {
-    const body = made(10 * WINDOW);
-    if (req.url.pathname === '/plain') return new Response(body);
-    // What a request to a third pod does when it gets this signal.
-    return new Response(body.pipeThrough(new TransformStream(), { signal: req.signal }));
+    if (req.url.pathname === '/plain') return new Response(made(10 * WINDOW));
+    // What a request to a third pod does when it gets this signal, and that pod takes its time.
+    return new Response(new ReadableStream<Uint8Array>().pipeThrough(new TransformStream(), { signal: req.signal }));
   });
   for (const path of ['/plain', '/signal']) {
     const res = await request(client, 'server', path);
@@ -277,11 +276,18 @@ test('a malformed body does not take the answer away', async () => {
   const { client, server } = pair();
   serve(server, 8080, async (req) => {
     if (req.url.pathname === '/ignore') return new Response('ignored');
+    if (req.url.pathname === '/release') {
+      const source = req.body.getReader();
+      await source.read().catch(() => {});
+      source.releaseLock(); // The server gets the body back, as broken as it is.
+      return new Response('released');
+    }
     const read = await req.text().catch((err: Error) => err.message);
     return new Response(read, { status: 400 });
   });
   const ask = (path: string) => raw(client, `POST ${path} HTTP/1.1\r\nHost: x\r\nTransfer-Encoding: chunked\r\n\r\nzz\r\n`, true);
   assert.match(await ask('/read'), /^HTTP\/1\.1 400 [\s\S]*connection: close[\s\S]*bad chunk size/);
+  assert.match(await ask('/release'), /^HTTP\/1\.1 200 [\s\S]*connection: close[\s\S]*released/);
   assert.match(await ask('/ignore'), /^HTTP\/1\.1 200 [\s\S]*connection: close[\s\S]*ignored/);
 });
 
@@ -327,21 +333,39 @@ test('an upload that fails says why', async () => {
 
 test('an abort is an AbortError in every phase', async () => {
   const { client, server, closed } = pair();
-  serve(server, 8080, (req) => (req.url.pathname === '/never' ? new Promise(() => {}) : new Response(made(Number(req.url.pathname.slice(1))))));
   const isAbort = { name: 'AbortError' };
+  const asked = new AbortController();
+  serve(server, 8080, (req) => {
+    const size = Number(req.url.pathname.slice(1));
+    if (size > 0) return new Response(made(size));
+    asked.abort();
+    return new Promise(() => {});
+  });
   await assert.rejects(request(client, 'server', '/1', { signal: AbortSignal.abort() }), isAbort);
-  const waiting = new AbortController();
-  setImmediate(() => waiting.abort());
-  await assert.rejects(request(client, 'server', '/never', { signal: waiting.signal }), isAbort);
-  const reading = new AbortController();
-  const half = await request(client, 'server', `/${3 * WINDOW}`, { signal: reading.signal });
-  reading.abort();
+  const dialing = new AbortController();
+  const dialed = request(client, 'server', '/1', { signal: dialing.signal });
+  dialing.abort();
+  await assert.rejects(dialed, isAbort);
+  await assert.rejects(request(client, 'server', '/0', { signal: asked.signal }), isAbort);
+  const coming = new AbortController();
+  const half = await request(client, 'server', `/${3 * WINDOW}`, { signal: coming.signal });
+  coming.abort();
   await assert.rejects(half.arrayBuffer(), isAbort);
   const late = new AbortController();
   const arrived = await request(client, 'server', '/200000', { signal: late.signal });
-  await until(() => closed.client === 3); // All of it is here, and nobody read it.
+  await until(() => closed.client === 4); // All of it is here, and nobody read it.
   late.abort();
   await assert.rejects(arrived.arrayBuffer(), isAbort);
+  // Two bytes come together with the head. They are the whole body, or the third never comes.
+  for (const [when, length] of [['before', 2], ['during', 3]] as const) {
+    const { client, server } = pair();
+    canned(server, `HTTP/1.1 200 OK\r\nContent-Length: ${length}\r\n\r\nhi`, false);
+    const reading = new AbortController();
+    const res = await request(client, 'server', '/', { signal: reading.signal });
+    if (when === 'before') reading.abort();
+    else setTimeout(() => reading.abort(), 10);
+    await assert.rejects(res.text(), isAbort, `an abort ${when} the read`);
+  }
 });
 
 test('nothing stays with a signal that outlives the request', async () => {

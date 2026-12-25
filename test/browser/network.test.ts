@@ -130,6 +130,28 @@ describe('HTTP from the page to Go', () => {
     assert.ok(result.stalled < result.total, `backpressure stopped the upload at ${result.stalled} of ${result.total}`);
   });
 
+  test('an answer that nobody reads for a while is not taken for a dropped one', async () => {
+    const size = 3 << 20;
+    const got = await b.page.evaluate(async (size) => {
+      const ask = () => cluster.fetch('web', '/echo', { method: 'POST', body: new Uint8Array(size) });
+      const reader = (await ask()).body!.getReader();
+      const response = await ask();
+      // Garbage, so that the browser collects many times what is young.
+      for (let i = 0; i < 100; i++) {
+        Array.from({ length: 20_000 }, () => ({}));
+        await new Promise((resolve) => setTimeout(resolve));
+      }
+      let read = 0;
+      for (;;) {
+        const { done, value } = await reader.read();
+        if (done) break;
+        read += value.length;
+      }
+      return [read, (await response.arrayBuffer()).byteLength];
+    }, size);
+    assert.deepEqual(got, [size, size]);
+  });
+
   test('an answer before the end of the upload is not lost', async () => {
     const res = await b.page.evaluate(async () => {
       const r = await cluster.fetch('web', '/refuse', { method: 'POST', body: new Uint8Array(8 << 20) });

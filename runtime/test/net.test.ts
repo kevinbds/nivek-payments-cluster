@@ -66,7 +66,7 @@ const settled = (): Promise<void> => new Promise((resolve) => setTimeout(resolve
 
 for (const channel of ['stays open', 'closes'] as const) {
   test(`a reset waits for the data sent before the death, when the channel ${channel}`, async (t) => {
-    const { client, server, ports } = pair(t);
+    const { client, server, said, ports } = pair(t);
     server.listen(1, (c) => {
       for (let i = 0; i < 3000; i++) c.send(new Uint8Array(100));
     });
@@ -78,6 +78,7 @@ for (const channel of ['stays open', 'closes'] as const) {
     await seen.until((e) => e.includes('reset'));
     assert.equal(seen.events.length, 3001);
     assert.equal(seen.events.at(-1), 'reset');
+    assert.deepEqual(said.map((m) => m.t), ['dial', 'closed'], 'only the program still holds the connection');
   });
 }
 
@@ -182,6 +183,8 @@ test('a stream reads to the end even when a reset follows', async (t) => {
   assert.equal(await stream.read(), null);
   assert.equal(await stream.read(), null);
   await assert.rejects(stream.write(new Uint8Array(1)), /connection reset by peer/);
+  stream.close(); // From here on nobody can say that all of it was read.
+  await assert.rejects(stream.read());
 });
 
 test('long transfers do not end in tiny messages', async () => {
