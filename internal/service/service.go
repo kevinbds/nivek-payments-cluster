@@ -5,7 +5,6 @@ package service
 import (
 	"context"
 	"errors"
-	"fmt"
 	"log/slog"
 	"maps"
 	"net"
@@ -66,10 +65,10 @@ func ServeHTTP(ctx context.Context, port int, h http.Handler, ready func(context
 
 // Serve is ServeHTTP on a listener that is already open, and closes it.
 func Serve(ctx context.Context, ln net.Listener, h http.Handler, ready func(context.Context) error) error {
-	delay, err := time.ParseDuration(platform.Env("SHUTDOWN_DELAY", "0s"))
+	delay, err := platform.EnvDuration("SHUTDOWN_DELAY", 0, 0)
 	if err != nil {
 		_ = ln.Close()
-		return fmt.Errorf("SHUTDOWN_DELAY: %w", err)
+		return err
 	}
 	if h == nil {
 		h = http.NotFoundHandler()

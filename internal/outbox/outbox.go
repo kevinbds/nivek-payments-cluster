@@ -17,6 +17,7 @@ import (
 	"strings"
 	"sync/atomic"
 	"time"
+	"uuid"
 
 	"github.com/jackc/pgx/v5"
 	"github.com/jackc/pgx/v5/pgxpool"
@@ -27,7 +28,6 @@ import (
 	"go.opentelemetry.io/otel/attribute"
 	"go.opentelemetry.io/otel/propagation"
 	"go.opentelemetry.io/otel/trace"
-	"uuid"
 )
 
 // Tables the relay publishes. Every schema with events has one, with the
@@ -59,7 +59,7 @@ type Box struct {
 
 // NewBox returns the writer of one of the tables above.
 func NewBox(table string) *Box {
-	b := &Box{table: table, dual: platform.Env("LAB_DISABLE_OUTBOX", "false") == "true"}
+	b := &Box{table: table, dual: platform.EnvBool("LAB_DISABLE_OUTBOX")}
 	if b.dual {
 		slog.Warn("lab: the outbox is off, events are published after the commit and a crash in between loses them")
 	}

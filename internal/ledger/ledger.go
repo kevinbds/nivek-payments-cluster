@@ -20,9 +20,10 @@ import (
 	"errors"
 	"fmt"
 	"log/slog"
+	"math"
 	"slices"
-	"strconv"
 	"time"
+	"uuid"
 
 	"github.com/jackc/pgx/v5"
 	"github.com/jackc/pgx/v5/pgxpool"
@@ -34,7 +35,6 @@ import (
 	"go.opentelemetry.io/otel"
 	"go.opentelemetry.io/otel/attribute"
 	"go.opentelemetry.io/otel/metric"
-	"uuid"
 )
 
 var (
@@ -61,20 +61,21 @@ type Ledger struct {
 // New reads the variables documented in service.go.
 func New(pool *pgxpool.Pool, queue *natsx.Client) (*Ledger, error) {
 	l := &Ledger{pool: pool, box: outbox.NewBox(outbox.Ledger), name: platform.Env("LEDGER_STRATEGY", "atomic"),
-		dedup: platform.Env("LAB_DISABLE_DEDUP", "false") != "true", shuffled: platform.Env("LAB_SHUFFLE_LOCKS", "false") == "true"}
+		dedup: !platform.EnvBool("LAB_DISABLE_DEDUP"), shuffled: platform.EnvBool("LAB_SHUFFLE_LOCKS")}
 	l.box.Connect(queue)
 	var ok bool
 	if l.strategy, ok = strategies[l.name]; !ok {
 		return nil, fmt.Errorf("LEDGER_STRATEGY=%q: choose naive, atomic, optimistic, pessimistic or serializable", l.name)
 	}
-	var err error
-	fee, opening := platform.Env("LEDGER_FEE_POINTS", "250"), platform.Env("LEDGER_OPENING_BALANCE", "1000000")
-	if l.feePoints, err = strconv.ParseInt(fee, 10, 64); err != nil || l.feePoints < 0 || l.feePoints > 10_000 {
-		return nil, fmt.Errorf("LEDGER_FEE_POINTS=%q: choose a whole number from 0 to 10000", fee)
+	fee, err := platform.EnvInt("LEDGER_FEE_POINTS", 250, 0, 10_000)
+	if err != nil {
+		return nil, err
 	}
-	if l.opening, err = strconv.ParseInt(opening, 10, 64); err != nil || l.opening < 0 {
-		return nil, fmt.Errorf("LEDGER_OPENING_BALANCE=%q: choose a whole number of minor units, zero or more", opening)
+	opening, err := platform.EnvInt("LEDGER_OPENING_BALANCE", 1_000_000, 0, math.MaxInt)
+	if err != nil {
+		return nil, err
 	}
+	l.feePoints, l.opening = int64(fee), int64(opening)
 	l.attributes = metric.WithAttributes(attribute.String("ledger.strategy", l.name))
 	if l.name == "naive" {
 		slog.Warn("lab: the naive strategy loses balance updates when two transfers meet")

@@ -17,6 +17,7 @@ import (
 	"context"
 	"fmt"
 	"log/slog"
+	"math"
 	"net"
 	"net/http"
 	"os"
@@ -59,20 +60,20 @@ type Config struct {
 // ConfigFromEnv reads the variables described at the top of the package.
 func ConfigFromEnv() (Config, error) {
 	var c Config
-	mib, err := strconv.ParseInt(platform.Env("TELEMETRY_MEMORY_MIB", "48"), 10, 64)
-	if err != nil || mib < 4 {
-		return c, fmt.Errorf("TELEMETRY_MEMORY_MIB: want a number of at least 4, got %q", os.Getenv("TELEMETRY_MEMORY_MIB"))
+	mib, err := platform.EnvInt("TELEMETRY_MEMORY_MIB", 48, 4, 1<<20)
+	if err != nil {
+		return c, err
 	}
-	c.MemoryBytes = mib << 20
-	if c.Retention, err = time.ParseDuration(platform.Env("TELEMETRY_RETENTION", "1h")); err != nil || c.Retention < time.Minute {
-		return c, fmt.Errorf("TELEMETRY_RETENTION: want a duration of at least 1m, got %q", os.Getenv("TELEMETRY_RETENTION"))
+	c.MemoryBytes = int64(mib) << 20
+	if c.Retention, err = platform.EnvDuration("TELEMETRY_RETENTION", time.Hour, time.Minute); err != nil {
+		return c, err
 	}
-	if c.MaxSeries, err = strconv.Atoi(platform.Env("TELEMETRY_MAX_SERIES", "10000")); err != nil || c.MaxSeries < 1 {
-		return c, fmt.Errorf("TELEMETRY_MAX_SERIES: want a number of at least 1, got %q", os.Getenv("TELEMETRY_MAX_SERIES"))
+	if c.MaxSeries, err = platform.EnvInt("TELEMETRY_MAX_SERIES", 10_000, 1, math.MaxInt); err != nil {
+		return c, err
 	}
 	// NaN is not above 0 either.
 	if c.TracesPerSecond, err = strconv.ParseFloat(platform.Env("TELEMETRY_TRACES_PER_SECOND", "5"), 64); err != nil || !(c.TracesPerSecond > 0) {
-		return c, fmt.Errorf("TELEMETRY_TRACES_PER_SECOND: want a number above 0, got %q", os.Getenv("TELEMETRY_TRACES_PER_SECOND"))
+		return c, fmt.Errorf("TELEMETRY_TRACES_PER_SECOND=%q: choose a number above 0", os.Getenv("TELEMETRY_TRACES_PER_SECOND"))
 	}
 	if file := os.Getenv("TELEMETRY_RULES_FILE"); file != "" {
 		if c.Rules, err = os.ReadFile(file); err != nil {

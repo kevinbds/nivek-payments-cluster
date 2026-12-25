@@ -3,7 +3,7 @@ package ledger
 import (
 	"context"
 	"log/slog"
-	"strconv"
+	"math"
 	"time"
 
 	"github.com/kevinbds/nivek-payments-cluster/internal/migrate"
@@ -27,11 +27,11 @@ func init() { service.Register("ledger", run) }
 //	LAB_DISABLE_OUTBOX      true publishes after the commit instead of using the outbox
 //	LAB_SHUFFLE_LOCKS       true locks accounts in random order
 func run(ctx context.Context, _ []string) error {
-	concurrency, err := strconv.Atoi(platform.Env("LEDGER_CONCURRENCY", "4"))
+	concurrency, err := platform.EnvInt("LEDGER_CONCURRENCY", 4, 1, math.MaxInt)
 	if err != nil {
 		return err
 	}
-	ackWait, err := time.ParseDuration(platform.Env("LEDGER_ACK_WAIT", "10s"))
+	ackWait, err := platform.EnvDuration("LEDGER_ACK_WAIT", 10*time.Second, time.Second)
 	if err != nil {
 		return err
 	}

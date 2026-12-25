@@ -20,8 +20,8 @@ package api
 import (
 	"context"
 	"log/slog"
+	"math"
 	"net/http"
-	"strconv"
 	"sync"
 	"sync/atomic"
 	"time"
@@ -54,12 +54,12 @@ type Server struct {
 // New returns a server that keeps its state in pool. It accepts payments
 // without a queue; Connect turns on the routes that need one.
 func New(pool *pgxpool.Pool) (*Server, error) {
-	maxPending, err := strconv.ParseInt(platform.Env("IMPORT_MAX_PENDING", "5000"), 10, 64)
+	maxPending, err := platform.EnvInt("IMPORT_MAX_PENDING", 5000, 0, math.MaxInt)
 	if err != nil {
 		return nil, err
 	}
-	s := &Server{pool: pool, box: outbox.NewBox(outbox.Payments), maxPending: maxPending, patience: 5 * time.Minute, silence: time.Minute, lease: 30 * time.Second,
-		idempotent: platform.Env("LAB_DISABLE_IDEMPOTENCY", "false") != "true"}
+	s := &Server{pool: pool, box: outbox.NewBox(outbox.Payments), maxPending: int64(maxPending), patience: 5 * time.Minute, silence: time.Minute, lease: 30 * time.Second,
+		idempotent: !platform.EnvBool("LAB_DISABLE_IDEMPOTENCY")}
 	s.audit = auditor{pool: pool, queue: &s.queue, turn: make(chan struct{}, 1)}
 	if !s.idempotent {
 		slog.Warn("lab: idempotency is off, a repeated request creates another payment")
@@ -90,7 +90,7 @@ func (s *Server) Handler() http.Handler {
 }
 
 func run(ctx context.Context, _ []string) error {
-	interval, err := time.ParseDuration(platform.Env("INVARIANTS_INTERVAL", "10s"))
+	interval, err := platform.EnvDuration("INVARIANTS_INTERVAL", 10*time.Second, 0)
 	if err != nil {
 		return err
 	}

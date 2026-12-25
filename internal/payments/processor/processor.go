@@ -17,9 +17,10 @@ import (
 	"errors"
 	"fmt"
 	"log/slog"
-	"strconv"
+	"math"
 	"strings"
 	"sync"
+	"uuid"
 
 	"github.com/jackc/pgx/v5"
 	"github.com/jackc/pgx/v5/pgxpool"
@@ -33,7 +34,6 @@ import (
 	"go.opentelemetry.io/otel"
 	"go.opentelemetry.io/otel/attribute"
 	"go.opentelemetry.io/otel/metric"
-	"uuid"
 )
 
 func init() { service.Register("processor", run) }
@@ -45,7 +45,7 @@ var settling, _ = otel.Meter("github.com/kevinbds/nivek-payments-cluster/interna
 // run is the service. PROCESSOR_CONCURRENCY (4) is how many messages of each
 // kind a pod handles at once.
 func run(ctx context.Context, _ []string) error {
-	concurrency, err := strconv.Atoi(platform.Env("PROCESSOR_CONCURRENCY", "4"))
+	concurrency, err := platform.EnvInt("PROCESSOR_CONCURRENCY", 4, 1, math.MaxInt)
 	if err != nil {
 		return err
 	}

@@ -3,7 +3,7 @@ package outbox
 import (
 	"context"
 	"log/slog"
-	"strconv"
+	"math"
 	"sync"
 	"time"
 
@@ -23,15 +23,15 @@ func init() { service.Register("outbox-relay", run) }
 //	OUTBOX_LEASE      how long a claimed event belongs to a replica (15s)
 //	OUTBOX_RETENTION  how long a published event stays in the table (10m)
 func run(ctx context.Context, _ []string) error {
-	batch, err := strconv.Atoi(platform.Env("OUTBOX_BATCH", "64"))
+	batch, err := platform.EnvInt("OUTBOX_BATCH", 64, 1, math.MaxInt)
 	if err != nil {
 		return err
 	}
-	lease, err := time.ParseDuration(platform.Env("OUTBOX_LEASE", "15s"))
+	lease, err := platform.EnvDuration("OUTBOX_LEASE", 15*time.Second, time.Second)
 	if err != nil {
 		return err
 	}
-	keep, err := time.ParseDuration(platform.Env("OUTBOX_RETENTION", "10m"))
+	keep, err := platform.EnvDuration("OUTBOX_RETENTION", 10*time.Minute, 0)
 	if err != nil {
 		return err
 	}

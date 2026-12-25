@@ -122,7 +122,7 @@ func run(ctx context.Context, _ []string) error {
 	load := defaults()
 	var err error
 	if load.Rate, err = strconv.ParseFloat(platform.Env("LOAD_RATE", "0"), 64); err != nil {
-		return err
+		return fmt.Errorf("LOAD_RATE: %w", err)
 	}
 	if errs := load.check(); errs != nil {
 		return fmt.Errorf("LOAD_RATE: %s", errs[0].Detail)
@@ -130,7 +130,7 @@ func run(ctx context.Context, _ []string) error {
 	seed := rand.Uint64()
 	if v := platform.Env("LOAD_SEED", ""); v != "" {
 		if seed, err = strconv.ParseUint(v, 10, 64); err != nil {
-			return err
+			return fmt.Errorf("LOAD_SEED: %w", err)
 		}
 	}
 	transport := platform.Transport()

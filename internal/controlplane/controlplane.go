@@ -36,7 +36,6 @@ import (
 	"os"
 	"path/filepath"
 	"slices"
-	"strconv"
 	"sync/atomic"
 	"time"
 
@@ -105,29 +104,21 @@ func run(ctx context.Context, args []string) error {
 }
 
 func configuration() (cfg controller.Config, port int, err error) {
-	number := func(name string, def int) int {
-		n, bad := strconv.Atoi(platform.Env(name, strconv.Itoa(def)))
-		if bad != nil || n < 1 {
-			err = errors.Join(err, fmt.Errorf("%s must be a positive number", name))
-		}
+	number := func(name string, fallback, high int) int {
+		n, bad := platform.EnvInt(name, fallback, 1, high)
+		err = errors.Join(err, bad)
 		return n
 	}
-	duration := func(name string) time.Duration {
-		text := platform.Env(name, "")
-		if text == "" {
-			return 0
-		}
-		d, bad := time.ParseDuration(text)
-		if bad != nil || d <= 0 {
-			err = errors.Join(err, fmt.Errorf("%s must be a positive duration such as 10s", name))
-		}
+	duration := func(name string) time.Duration { // 0 leaves it to the controller
+		d, bad := platform.EnvDuration(name, 0, time.Millisecond)
+		err = errors.Join(err, bad)
 		return d
 	}
 	cfg = controller.Config{
-		MemoryBudget: int64(number("CLUSTER_MEMORY_MIB", 2560)) << 20, AutoscalerPeriod: duration("AUTOSCALER_PERIOD"),
+		MemoryBudget: int64(number("CLUSTER_MEMORY_MIB", 2560, 1<<20)) << 20, AutoscalerPeriod: duration("AUTOSCALER_PERIOD"),
 		RestartBackoff: duration("RESTART_BACKOFF"), RestartBackoffMax: duration("RESTART_BACKOFF_MAX"),
 	}
-	port = number("CONTROL_PLANE_PORT", platform.PortHTTP)
+	port = number("CONTROL_PLANE_PORT", platform.PortHTTP, 65_535)
 	return cfg, port, err
 }
 

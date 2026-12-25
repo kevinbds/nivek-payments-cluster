@@ -9,7 +9,6 @@ import (
 	"net"
 	"net/http"
 	"os"
-	"strconv"
 	"time"
 
 	"github.com/kevinbds/nivek-payments-cluster/internal/platform"
@@ -24,11 +23,11 @@ func main() {
 }
 
 func run() error {
-	maxMem, err := strconv.ParseInt(platform.Env("NATS_MAX_MEMORY_MIB", "16"), 10, 64)
+	maxMem, err := platform.EnvInt("NATS_MAX_MEMORY_MIB", 16, 1, 1<<20)
 	if err != nil {
 		return err
 	}
-	maxStore, err := strconv.ParseInt(platform.Env("NATS_MAX_STORE_MIB", "256"), 10, 64)
+	maxStore, err := platform.EnvInt("NATS_MAX_STORE_MIB", 256, 1, 1<<20)
 	if err != nil {
 		return err
 	}
@@ -36,7 +35,7 @@ func run() error {
 	// forgets it then. A power cut loses what came after the last sync. The option
 	// that syncs every message opens files with O_SYNC, which js/wasm refuses.
 	s, err := server.NewServer(&server.Options{ServerName: platform.PodName(), DontListen: true, NoSigs: true, JetStream: true,
-		StoreDir: platform.Env("NATS_STORE_DIR", "/data"), SyncInterval: 250 * time.Millisecond, JetStreamMaxMemory: maxMem << 20, JetStreamMaxStore: maxStore << 20})
+		StoreDir: platform.Env("NATS_STORE_DIR", "/data"), SyncInterval: 250 * time.Millisecond, JetStreamMaxMemory: int64(maxMem) << 20, JetStreamMaxStore: int64(maxStore) << 20})
 	if err != nil {
 		return err
 	}

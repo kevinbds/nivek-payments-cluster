@@ -23,8 +23,8 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"math"
 	"net/http"
-	"strconv"
 	"sync"
 	"time"
 
@@ -48,33 +48,33 @@ type Status struct {
 
 // Run blocks until ctx ends.
 func Run(ctx context.Context, _ []string) error {
-	rows, err := strconv.Atoi(platform.Env("LAKE_BATCH_ROWS", "2000"))
-	if err != nil || rows < 1 {
-		return errors.New("LAKE_BATCH_ROWS must be a positive integer")
-	}
-	wait, err := duration("LAKE_BATCH_WAIT", "1s")
+	rows, err := platform.EnvInt("LAKE_BATCH_ROWS", 2000, 1, math.MaxInt)
 	if err != nil {
 		return err
 	}
-	maxWait, err := duration("LAKE_BATCH_MAX_WAIT", "5s")
+	wait, err := platform.EnvDuration("LAKE_BATCH_WAIT", time.Second, time.Millisecond)
 	if err != nil {
 		return err
 	}
-	every, err := duration("LAKE_MODELS_EVERY", "10s")
+	maxWait, err := platform.EnvDuration("LAKE_BATCH_MAX_WAIT", 5*time.Second, time.Millisecond)
 	if err != nil {
 		return err
 	}
-	tend, err := duration("LAKE_MAINTENANCE_EVERY", "1m")
+	every, err := platform.EnvDuration("LAKE_MODELS_EVERY", 10*time.Second, time.Millisecond)
 	if err != nil {
 		return err
 	}
-	maxAge, err := duration("LAKE_SNAPSHOT_AGE", "10m")
+	tend, err := platform.EnvDuration("LAKE_MAINTENANCE_EVERY", time.Minute, time.Millisecond)
 	if err != nil {
 		return err
 	}
-	keep, err := strconv.Atoi(platform.Env("LAKE_SNAPSHOTS", "100"))
-	if err != nil || keep < 1 {
-		return errors.New("LAKE_SNAPSHOTS must be a positive integer")
+	maxAge, err := platform.EnvDuration("LAKE_SNAPSHOT_AGE", 10*time.Minute, time.Millisecond)
+	if err != nil {
+		return err
+	}
+	keep, err := platform.EnvInt("LAKE_SNAPSHOTS", 100, 1, math.MaxInt)
+	if err != nil {
+		return err
 	}
 	list, err := models.Load(lake.Models)
 	if err != nil {
@@ -143,12 +143,4 @@ func Run(ctx context.Context, _ []string) error {
 		err = errors.Join(err, e)
 	}
 	return err
-}
-
-func duration(name, standard string) (time.Duration, error) {
-	d, err := time.ParseDuration(platform.Env(name, standard))
-	if err != nil || d <= 0 {
-		return 0, fmt.Errorf("%s must be a duration such as %s", name, standard)
-	}
-	return d, nil
 }
