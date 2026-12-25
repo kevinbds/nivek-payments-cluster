@@ -244,7 +244,7 @@ func (w *Writer) labelName(key string) string {
 func (sc *scope) labels(name string, attrs []labels.Label, extra, extraValue string) labels.Labels {
 	b := &sc.w.build
 	b.Reset()
-	b.Add(labels.MetricName, name)
+	b.Add(metricName, name)
 	for _, l := range sc.common {
 		b.Add(l.Name, l.Value)
 	}

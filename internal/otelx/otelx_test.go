@@ -555,7 +555,7 @@ func TestCodePointsToTheCaller(t *testing.T) {
 	for i, s := range keep.spans {
 		got := map[string]string{}
 		for _, kv := range s.Attributes() {
-			got[string(kv.Key)] = kv.Value.Emit()
+			got[string(kv.Key)] = kv.Value.String()
 		}
 		if got["code.file.path"] != "internal/otelx/otelx_test.go" || got["code.function.name"] != scope+".TestCodePointsToTheCaller" || got["code.line.number"] != fmt.Sprint(want[i%2]) {
 			t.Errorf("%s: %v, want line %d", s.Name(), got, want[i%2])

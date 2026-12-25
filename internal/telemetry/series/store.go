@@ -10,6 +10,7 @@ import (
 	"sync"
 	"time"
 
+	"github.com/prometheus/common/model"
 	"github.com/prometheus/prometheus/model/labels"
 	"github.com/prometheus/prometheus/model/value"
 	"github.com/prometheus/prometheus/tsdb/chunkenc"
@@ -67,6 +68,8 @@ type Sample struct {
 	Start, Previous int64
 	Exemplar        *Exemplar
 }
+
+const metricName = model.MetricNameLabel
 
 // Reasons to refuse a sample.
 const (
@@ -265,7 +268,7 @@ func (s *Store) crowded(point []Sample, dest []*memSeries) bool {
 		if dest[i] != nil {
 			continue
 		}
-		if n := point[i].Labels.Get(labels.MetricName); n != name {
+		if n := point[i].Labels.Get(metricName); n != name {
 			name, missing = n, 0
 		}
 		if missing++; len(s.names[name])+missing > s.lim.MaxSeriesPerMetric {
@@ -323,7 +326,7 @@ func (s *Store) find(l labels.Labels, hash uint64) *memSeries {
 
 func (s *Store) create(l labels.Labels) *memSeries {
 	m := &memSeries{labels: l, hash: l.Hash(), last: math.MinInt64}
-	m.name = l.Get(labels.MetricName)
+	m.name = l.Get(metricName)
 	s.hashes[m.hash] = append(s.hashes[m.hash], m)
 	byName := s.names[m.name]
 	if byName == nil {
@@ -344,7 +347,7 @@ func (s *Store) noteLoss(name string, at int64) {
 }
 
 func (s *Store) noteRefused(p *Sample) {
-	name, hash := p.Labels.Get(labels.MetricName), p.Labels.Hash()
+	name, hash := p.Labels.Get(metricName), p.Labels.Hash()
 	s.noteLoss(name, p.T)
 	if s.refused[name] == nil && len(s.refused) >= maxRefusedNames {
 		name = otherNames

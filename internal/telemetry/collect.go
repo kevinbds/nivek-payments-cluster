@@ -8,6 +8,7 @@ import (
 	"github.com/kevinbds/nivek-payments-cluster/internal/platform"
 	"github.com/kevinbds/nivek-payments-cluster/internal/telemetry/series"
 	"github.com/kevinbds/nivek-payments-cluster/internal/telemetry/traces"
+	"github.com/prometheus/common/model"
 	"github.com/prometheus/prometheus/model/labels"
 )
 
@@ -28,7 +29,7 @@ type collector struct {
 }
 
 func (c *collector) sample(kind series.Kind, name string, v float64, kv ...string) series.Sample {
-	return series.Sample{Labels: labels.FromStrings(append(kv, labels.MetricName, name)...), T: c.now, V: v, Kind: kind, Start: c.start, Previous: c.previous}
+	return series.Sample{Labels: labels.FromStrings(append(kv, model.MetricNameLabel, name)...), T: c.now, V: v, Kind: kind, Start: c.start, Previous: c.previous}
 }
 
 // edge uses the names of the service graph connector of the OpenTelemetry

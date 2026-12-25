@@ -163,7 +163,7 @@ func (r *rule) check(p parser.Parser) error {
 		return fmt.Errorf("the expression gives a %s, not an instant vector", t)
 	}
 	for k := range r.Labels {
-		if !model.LegacyValidation.IsValidLabelName(k) || k == labels.MetricName {
+		if !model.LegacyValidation.IsValidLabelName(k) || k == model.MetricNameLabel {
 			return fmt.Errorf("%q is not a label name", k)
 		}
 	}
@@ -212,13 +212,13 @@ func (e *Engine) eval(ctx context.Context, r *rule, now time.Time) {
 	}
 	if r.Record != "" {
 		for _, s := range vec {
-			write(r.labels(s.Metric, labels.MetricName, r.Record), s.F)
+			write(r.labels(s.Metric, model.MetricNameLabel, r.Record), s.F)
 		}
 	} else {
 		r.update(vec, now)
 		for _, a := range r.active {
 			b := labels.NewBuilder(a.Labels)
-			write(b.Set(labels.MetricName, "ALERTS").Set("alertstate", string(a.State)).Labels(), 1)
+			write(b.Set(model.MetricNameLabel, "ALERTS").Set("alertstate", string(a.State)).Labels(), 1)
 		}
 	}
 	// What is not there any more ends now. Without a marker its last value would
@@ -233,7 +233,7 @@ func (e *Engine) eval(ctx context.Context, r *rule, now time.Time) {
 
 // labels are those of the result, plus those of the rule, plus its name.
 func (r *rule) labels(metric labels.Labels, name, value string) labels.Labels {
-	b := labels.NewBuilder(metric).Del(labels.MetricName)
+	b := labels.NewBuilder(metric).Del(model.MetricNameLabel)
 	for k, v := range r.Labels {
 		b.Set(k, v)
 	}

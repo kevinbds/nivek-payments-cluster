@@ -147,7 +147,7 @@ func TestDefaultBudgetFitsThePod(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	loads := q.Select(t.Context(), false, &storage.SelectHints{End: now.UnixMilli(), Func: series.LabelsOnly}, labels.MustNewMatcher(labels.MatchRegexp, labels.MetricName, "load_.*"))
+	loads := q.Select(t.Context(), false, &storage.SelectHints{End: now.UnixMilli(), Func: series.LabelsOnly}, labels.MustNewMatcher(labels.MatchRegexp, "__name__", "load_.*"))
 	known, point := 0, make([]series.Sample, rounds*4)
 	for ; loads.Next(); known++ {
 		for i := range point {

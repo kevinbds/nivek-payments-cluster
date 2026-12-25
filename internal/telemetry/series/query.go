@@ -37,7 +37,7 @@ func (s *Store) match(matchers []*labels.Matcher) []*memSeries {
 		}
 	}
 	for _, m := range matchers {
-		if m.Name == labels.MetricName && m.Type == labels.MatchEqual {
+		if m.Name == metricName && m.Type == labels.MatchEqual {
 			filter(s.names[m.Value])
 			return out
 		}
