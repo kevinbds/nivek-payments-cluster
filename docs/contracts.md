@@ -276,7 +276,7 @@ The browser has a single Postgres session. Transactions must be short, never wai
   may hold a change twice, `silver` keeps one, and the current version of a row is the one with the highest `source.lsn`, never the last to arrive.
 - One writer reads `CDC` in order and without acks. Each commit stores in the snapshot summary the last message of the batch: its sequence
   (`cluster.nats.sequence`) and its id (`cluster.nats.message`). When every table with rows in the batch is committed, the writer purges the stream
-  up to that message and keeps the message itself. Nobody else purges `CDC`.
+  up to that message and keeps the message itself. If another message has that sequence by now, it purges nothing. Nobody else purges `CDC`.
 - A writer that starts reads from the first message in the stream: the purge is the ack, so nothing older can be missing. In each table it skips
   up to the position, but only if the stream still has a message with that sequence and that id, or was purged past it. Otherwise the position
   counts as 0. The sequence alone proves nothing: a stream that was created again, or lost its end in a crash, gives the same numbers to other

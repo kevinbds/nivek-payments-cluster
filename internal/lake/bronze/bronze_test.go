@@ -385,6 +385,17 @@ type hook func(*http.Request) (*http.Response, error)
 
 func (h hook) RoundTrip(r *http.Request) (*http.Response, error) { return h(r) }
 
+func recreate(t testing.TB, mq *natsx.Client) {
+	t.Helper()
+	if err := mq.JS.DeleteStream(t.Context(), streamName); err != nil {
+		t.Fatal(err)
+	}
+	i := slices.IndexFunc(natsx.Streams, func(c jetstream.StreamConfig) bool { return c.Name == streamName })
+	if _, err := mq.JS.CreateStream(t.Context(), natsx.Streams[i]); err != nil {
+		t.Fatal(err)
+	}
+}
+
 // The queue lost its volume and counts from 1 again. By the time the writer
 // looks, the new stream is already longer than the old one, so the sequence
 // it stored exists and names another message.
@@ -397,17 +408,8 @@ func TestStreamCreatedAgain(t *testing.T) {
 	}
 	flush(t, mq)
 	eventually(t, "an empty stream", drained(t, mq))
-	recreate := func() {
-		if err := mq.JS.DeleteStream(t.Context(), streamName); err != nil {
-			t.Fatal(err)
-		}
-		i := slices.IndexFunc(natsx.Streams, func(c jetstream.StreamConfig) bool { return c.Name == streamName })
-		if _, err := mq.JS.CreateStream(t.Context(), natsx.Streams[i]); err != nil {
-			t.Fatal(err)
-		}
-	}
 	stop()
-	recreate()
+	recreate(t, mq)
 	for i := 50; i < 130; i++ {
 		change(t, mq, "payments", int64(i), "c", fmt.Sprintf(`{"id":%d}`, i))
 	}
@@ -416,13 +418,65 @@ func TestStreamCreatedAgain(t *testing.T) {
 	eventually(t, "an empty stream", drained(t, mq))
 	onceEach(t, longs(t, url, "bronze.payments_payments", "id"), 130)
 	// And once more under a writer that is running.
-	recreate()
+	recreate(t, mq)
 	for i := 130; i < 150; i++ {
 		change(t, mq, "payments", int64(i), "c", fmt.Sprintf(`{"id":%d}`, i))
 	}
 	flush(t, mq)
 	eventually(t, "an empty stream", drained(t, mq))
 	onceEach(t, longs(t, url, "bronze.payments_payments", "id"), 150)
+}
+
+// The same while the writer has a batch in hand. The purge after its commit
+// must not hit the messages that have the numbers of that batch now.
+func TestStreamCreatedAgainDuringABatch(t *testing.T) {
+	testkit.NATS(t)
+	url, mq := laketest.Store(t, nil), queue(t)
+	send := func(from, to int) {
+		for i := from; i < to; i++ {
+			change(t, mq, "payments", int64(i), "c", fmt.Sprintf(`{"id":%d}`, i))
+		}
+		flush(t, mq)
+	}
+	send(0, 50)
+	s, asked, release := newStream(t, url), make(chan struct{}), make(chan struct{})
+	once := sync.OnceFunc(func() { close(asked) })
+	s.Catalog.S3.HTTP.Transport = hook(func(r *http.Request) (*http.Response, error) {
+		once()
+		<-release
+		return http.DefaultTransport.RoundTrip(r)
+	})
+	start(t, s)
+	<-asked
+	recreate(t, mq)
+	send(50, 120)
+	close(release)
+	eventually(t, "an empty stream", drained(t, mq))
+	onceEach(t, longs(t, url, "bronze.payments_payments", "id"), 120)
+}
+
+// Somebody empties the bucket. The writer goes on with what comes next.
+func TestTableDisappears(t *testing.T) {
+	testkit.NATS(t)
+	url, mq := laketest.Store(t, nil), queue(t)
+	s := newStream(t, url)
+	start(t, s)
+	change(t, mq, "payments", 1, "c", `{"id":1}`)
+	flush(t, mq)
+	eventually(t, "the first commit", func() bool { return s.Committed.Load() == 1 })
+	for o, err := range s.Catalog.S3.List(t.Context(), "lake", "", "") {
+		if err == nil {
+			err = s.Catalog.S3.Delete(t.Context(), "lake", o.Key)
+		}
+		if err != nil {
+			t.Fatal(err)
+		}
+	}
+	change(t, mq, "payments", 2, "c", `{"id":2}`)
+	flush(t, mq)
+	// The stream still has the first change, because it keeps the last one.
+	eventually(t, "the second table", func() bool { return s.Committed.Load() == 3 })
+	onceEach(t, longs(t, url, "bronze.payments_payments", "id"), 2)
 }
 
 // Columns appear, values stop fitting, and messages are garbage. An

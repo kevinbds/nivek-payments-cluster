@@ -254,7 +254,11 @@ func (r *reader) commit(ctx context.Context, msgs []received) (err error) {
 	// The purge is the acknowledgement. It keeps the last message, whose id
 	// proves the position of the tables, and where cdc finds its own. It also
 	// runs when every row was in the lake already: whoever wrote them may have
-	// died before its purge, or lost another table of the batch.
+	// died before its purge, or lost another table of the batch. A stream that
+	// was created again meanwhile has other messages under these numbers.
+	if ok, err := r.valid(ctx, last); err != nil || !ok {
+		return errors.Join(err, fmt.Errorf("the stream does not have message %d of this batch anymore", last.seq))
+	}
 	return r.st.Purge(ctx, jetstream.WithPurgeSequence(last.seq))
 }
 
@@ -291,29 +295,29 @@ func (r *reader) cursor(ctx context.Context, name string) (*cursor, error) {
 	if err != nil {
 		return nil, err
 	}
-	if err := t.Refresh(ctx); err != nil {
-		return nil, err
-	}
 	c = &cursor{table: t, stored: positionOf(t.Metadata().Current())}
 	if c.stored.seq > 0 && c.stored.id != "" {
-		m, err := r.st.GetMsg(ctx, c.stored.seq)
-		if errors.Is(err, jetstream.ErrMsgNotFound) {
-			// If it was purged, so were the messages before it, and a purge comes
-			// after the commit of every table. This pass may still hold some that
-			// it received earlier.
-			var info *jetstream.StreamInfo
-			if info, err = r.st.Info(ctx); err == nil && info.State.FirstSeq > c.stored.seq {
-				c.skip = c.stored.seq
-			}
-		} else if err == nil && m.Header.Get(jetstream.MsgIDHeader) == c.stored.id {
-			c.skip = c.stored.seq
-		}
-		if err != nil {
+		if ok, err := r.valid(ctx, c.stored); err != nil {
 			return nil, err
+		} else if ok {
+			c.skip = c.stored.seq
 		}
 	}
 	r.mu.Lock()
 	defer r.mu.Unlock()
 	r.at[name] = c
 	return c, nil
+}
+
+// valid tells if a position still means what it did when its message arrived.
+func (r *reader) valid(ctx context.Context, p position) (bool, error) {
+	m, err := r.st.GetMsg(ctx, p.seq)
+	if errors.Is(err, jetstream.ErrMsgNotFound) {
+		// If it was purged, so were the messages before it, and a purge comes
+		// after the commit of every table. This pass may still hold some that
+		// it received earlier.
+		info, err := r.st.Info(ctx)
+		return err == nil && info.State.FirstSeq > p.seq, err
+	}
+	return err == nil && m.Header.Get(jetstream.MsgIDHeader) == p.id, err
 }
