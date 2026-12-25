@@ -1,6 +1,6 @@
 // Downloads images and compiles each one once, however many pods run it.
 
-import type { Program } from './protocol.ts';
+import type { Download, Program } from './protocol.ts';
 import type { ImageIndex, PodSpec, SplitFile } from './types.ts';
 import { importMemory, PAGES_PER_MIB } from './wasm.ts';
 
@@ -29,12 +29,12 @@ export class Images {
     const image = this.#index[spec.image];
     if (!image) throw new Error(`image ${JSON.stringify(spec.image)} does not exist`);
     if (image.kind === 'js') {
-      const assets = Object.entries(image.assets).map(([path, file]) => [path, this.#urls(file)] as const);
+      const assets = Object.entries(image.assets).map(([path, file]) => [path, this.#download(file)] as const);
       return { kind: 'js', entry: this.#url(image.entry, image.sha256), assets: Object.fromEntries(assets) };
     }
     let compiling = this.#programs.get(spec.image);
     if (!compiling) {
-      compiling = compile(this.#urls(image));
+      compiling = compile(this.#download(image));
       this.#programs.set(spec.image, compiling);
       // The next pod tries again after a network failure.
       compiling.catch(() => this.#programs.delete(spec.image));
@@ -46,8 +46,8 @@ export class Images {
     return program;
   }
 
-  #urls(file: SplitFile): string[] {
-    return file.parts.map((p) => this.#url(p, file.sha256));
+  #download({ parts, size, sha256 }: SplitFile): Download {
+    return { urls: parts.map((p) => this.#url(p, sha256)), size, sha256 };
   }
 
   /** The hash in the address keeps an old copy in a cache from being mixed with a new one. */
@@ -56,10 +56,10 @@ export class Images {
   }
 }
 
-async function compile(urls: string[]): Promise<GoProgram> {
+async function compile(image: Download): Promise<GoProgram> {
   let pages: number | undefined;
   const { readable, writable } = importMemory((minimum) => (pages = minimum));
-  const reading = joined(urls).pipeTo(writable);
+  const reading = joined(image).pipeTo(writable);
   reading.catch(() => {});
   try {
     const module = await WebAssembly.compileStreaming(new Response(readable, { headers: { 'content-type': 'application/wasm' } }));
@@ -72,9 +72,27 @@ async function compile(urls: string[]): Promise<GoProgram> {
   }
 }
 
-/** Files one after the other as a single stream. */
-export function joined(urls: string[]): ReadableStream<Uint8Array> {
-  const { readable, writable } = new TransformStream<Uint8Array, Uint8Array>();
+/**
+ * The parts of a file as a single stream. It breaks instead of ending when they
+ * are not what the build wrote: a site that was updated while the page is open
+ * gives new files under old names, and some hosts answer a wrong path with a page.
+ */
+export function joined({ urls, size, sha256 }: Download): ReadableStream<Uint8Array> {
+  // The reader gets views of this copy, so nothing is held twice while the hash waits for the end.
+  const bytes = new Uint8Array(size);
+  let at = 0;
+  const wrong = (what: string): Error => new Error(`${new URL(urls[0] ?? '').pathname}: ${what}. If the site was updated, reload the page`);
+  const { readable, writable } = new TransformStream<Uint8Array, Uint8Array>({
+    transform(chunk, out) {
+      if (at + chunk.byteLength > size) throw wrong(`more than the ${size} bytes of the build`);
+      bytes.set(chunk, at);
+      out.enqueue(bytes.subarray(at, (at += chunk.byteLength)));
+    },
+    async flush() {
+      if (at < size) throw wrong(`${at} bytes instead of ${size}`);
+      if (hex(await crypto.subtle.digest('SHA-256', bytes)) !== sha256) throw wrong('not the bytes of the build');
+    },
+  });
   void (async () => {
     try {
       for (const url of urls) {
@@ -88,4 +106,8 @@ export function joined(urls: string[]): ReadableStream<Uint8Array> {
     }
   })();
   return readable;
+}
+
+function hex(bytes: ArrayBuffer): string {
+  return Array.from(new Uint8Array(bytes), (b) => b.toString(16).padStart(2, '0')).join('');
 }

@@ -6,7 +6,7 @@ import { joined } from './images.ts';
 import { type Limiter, limitGlobals } from './limits.ts';
 import { Network } from './net.ts';
 import { openVolume } from './opfs.ts';
-import type { KernelToPod, PodToKernel, Program } from './protocol.ts';
+import type { Download, KernelToPod, PodToKernel, Program } from './protocol.ts';
 import type { JsPodContext, JsPodMain, PodHost, PodNet, PodSpec } from './types.ts';
 import { MEMORY, PAGES_PER_MIB } from './wasm.ts';
 
@@ -223,7 +223,7 @@ async function runJs(spec: PodSpec, program: Program & { kind: 'js' }): Promise<
   for (const level of ['warn', 'error'] as const) console[level] = (...v: unknown[]) => print('stderr', text(v));
 
   const limits = (limiter = limitGlobals(spec.memoryMiB));
-  const urls = (path: string): string[] => {
+  const file = (path: string): Download => {
     const found = program.assets[path];
     if (!found) throw new Error(`image ${spec.image} has no asset ${JSON.stringify(path)}`);
     return found;
@@ -242,13 +242,13 @@ async function runJs(spec: PodSpec, program: Program & { kind: 'js' }): Promise<
     },
     log: (line) => print('stdout', line),
     asset: (path) => {
-      const [url, ...more] = urls(path);
+      const [url, ...more] = file(path).urls;
       if (url === undefined || more.length > 0) throw new Error(`asset ${path} is split: use fetchAsset`);
       return url;
     },
     fetchAsset: async (path) => {
       const type = path.endsWith('.wasm') ? 'application/wasm' : 'application/octet-stream';
-      return new Response(joined(urls(path)), { headers: { 'content-type': type } });
+      return new Response(joined(file(path)), { headers: { 'content-type': type } });
     },
   };
   const image = (await import(program.entry)) as { run?: JsPodMain };

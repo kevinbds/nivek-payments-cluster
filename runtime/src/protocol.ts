@@ -35,7 +35,14 @@ export type KernelToPod =
 export type Program =
   /** `pages` is the memory that the module needs to start. It imports it, so that each pod brings its own. */
   | { kind: 'go'; module: WebAssembly.Module; pages: number }
-  | { kind: 'js'; entry: string; assets: Record<string, string[]> };
+  | { kind: 'js'; entry: string; assets: Record<string, Download> };
+
+/** A published file: where its parts are and what they must add up to. */
+export interface Download {
+  urls: string[];
+  size: number;
+  sha256: string;
+}
 
 export type PageToKernel =
   | NetToKernel
