@@ -29,8 +29,8 @@ import { inspect } from './sql.ts';
 const KEPT = 150;
 /** Longer messages are generated texts, which seldom repeat, and memory that Postgres got once never comes back. */
 const MAX_BYTES = 16 << 10;
-/** The function now() has its value when the statement runs, unlike 'now' and even 'now()' in a literal. */
-const DATED = /\b(today|tomorrow|yesterday|now(?!\s*\())\b|'\s*now\b/i;
+/** Only a letter next to one of these makes it another word: 'today12:00' is a date. The function now() has its value when the statement runs, 'now()' has not. */
+const DATED = /(?<![a-z])(today|tomorrow|yesterday|now(?!\s*\())(?![a-z])|'[\s{["]*now/i;
 /** What Postgres says when a function did something to the kept statements. */
 const STALE = /^(cached plan must not change result type|prepared statement "kept \d+" does not exist)$/;
 

@@ -435,6 +435,7 @@ test('what would silently do nothing is refused before it runs', async () => {
     'select 1 as a$b$; copy t from stdin',
     'select 1; -- note\rcopy t from stdin',
     "select e'it\\'s'\n 'it\\'s'; copy t from stdin",
+    "select e'a' -- b\n -- c\n 'it\\'s'; copy t from stdin; select 'x'",
     "select 1 as re, 'x\\'; copy t from stdin",
     "select 'it''s'; copy t from stdin",
     'set work_mem = 1000',
@@ -459,6 +460,7 @@ test('what would silently do nothing is refused before it runs', async () => {
     'copy (select 1) to stdout',
     'select $$;copy t from stdin$$',
     "select e'\\';copy t from stdin'",
+    "select e'a' -- b\n '\\';copy t from stdin'",
     'select $a$;$b$;copy t from stdin$a$',
   ];
   for (const sql of allowed) assert.equal((await c.query(sql)).code, undefined, sql);
@@ -789,6 +791,11 @@ test('a plain BEGIN does not take the session, the first statement does', async 
   assert.deepEqual((await a.query('listen x')).log.map((l) => l.slice(0, 13)), ['E ERROR 0A000', 'Z E']);
   assert.deepEqual((await a.query('commit')).log, ['C ROLLBACK', 'Z I']);
 
+  // There is one thread for everybody, and it must not spend seconds to see that this is not plain.
+  const start = performance.now();
+  for (const sql of ['begin read only', "begin; set local a.b = 'x'"]) assert.equal((await a.query(`${sql}${' '.repeat(50_000)}y`)).code, '42601');
+  assert.ok(performance.now() - start < 1000, `${performance.now() - start} ms`);
+
   await a.query('begin isolation level serializable read only');
   assert.deepEqual((await a.query('show transaction_isolation')).rows, [['serializable']]);
   assert.equal(metrics(p).active?.pid, a.pid);
@@ -945,11 +952,11 @@ test('kept statements have a limit and survive a client that drops them', async 
 test("a statement with 'today' or 'now' is read again each time", async () => {
   const p = pooler();
   const [a, b] = [await Client.connect(p), await Client.connect(p)];
-  for (const literal of ["'now'", "'now()'", "' NOW'"]) {
-    const sql = `select ${literal}::timestamptz = now(), $1::int`;
+  for (const literal of ["'now'::timestamptz", "'now()'::timestamptz", "' NOW'::timestamptz", "('{now()}'::timestamptz[])[1]"]) {
+    const sql = `select ${literal} = now(), $1::int`;
     for (const c of [a, b, a]) assert.deepEqual((await c.exec(sql, '1')).rows, [['t', '1']], sql);
   }
-  for (const day of ['today', 'yesterday', 'tomorrow']) await a.exec(`select '${day}'::date`);
+  for (const day of ['today', 'yesterday', 'tomorrow', 'today12:00']) await a.exec(`select '${day}'::timestamp`);
   assert.deepEqual([plans(p).kept, plans(p).reused], [0, 0]);
   for (const c of [a, b]) await c.exec('select now(), now ()');
   assert.deepEqual([plans(p).kept, plans(p).reused], [1, 1]);

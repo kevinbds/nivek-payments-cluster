@@ -621,7 +621,7 @@ const READY = 6;
 
 const LEVEL = '(isolation\\s+level\\s+(serializable|repeatable\\s+read|read\\s+committed|read\\s+uncommitted)|read\\s+(only|write)|(not\\s+)?deferrable)';
 /** Only what hardly fails: BEGIN, and after it SET LOCAL for a name that belongs to the application. */
-const BEGIN = new RegExp(`^\\s*begin(\\s+${LEVEL}((\\s*,\\s*|\\s+)${LEVEL})*)?\\s*(;\\s*(set\\s+local\\s+(?!plpgsql\\.|pg_)[a-z_]+\\.[a-z_]+\\s*=\\s*'[^'\\\\]*'\\s*;?\\s*)?)?$`, 'i');
+const BEGIN = new RegExp(`^\\s*begin(\\s+${LEVEL}((\\s*,\\s*|\\s+)${LEVEL})*)?\\s*(;\\s*(set\\s+local\\s+(?!plpgsql\\.|pg_)[a-z_]+\\.[a-z_]+\\s*=\\s*'[^'\\\\]*'\\s*(;\\s*)?)?)?$`, 'i');
 
 /** What Postgres will answer to a plain BEGIN, or null for anything else. */
 function begins(sql: string): Uint8Array | null {

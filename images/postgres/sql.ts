@@ -103,9 +103,9 @@ export function statements(sql: string): string[] {
   return out.map((s) => s.trim()).filter(Boolean);
 }
 
-/** The end of E'...', which may have an escaped quote, or go on in the next line like any literal. */
+/** The end of E'...', which may have an escaped quote, or go on in a later line like any literal, even after a comment. */
 function endOfEscapes(sql: string, start: number): number {
-  const edge = /\\.|''|'[ \t\v\f]*[\n\r]\s*'|'/gs;
+  const edge = /\\.|''|'[ \t\v\f]*(?:--[^\n\r]*)?[\n\r](?:\s*--[^\n\r]*[\n\r])*\s*'|'/gs;
   edge.lastIndex = start;
   for (let m = edge.exec(sql); m; m = edge.exec(sql)) if (m[0] === "'") return edge.lastIndex;
   return sql.length;
