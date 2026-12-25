@@ -623,6 +623,20 @@ func TestLateCommit(t *testing.T) {
 	}
 }
 
+// A file has fewer rows than the table says. Merging it would hide that for ever.
+func TestCompactionCountsRows(t *testing.T) {
+	tb := create(t, catalog(laketest.Store(t, nil)))
+	files := []DataFile{file(t, tb, 0, 10, day0), file(t, tb, 10, 10, day0)}
+	files[1].Rows++
+	if err := tb.Commit(t.Context(), func(tx *Tx) error { return tx.Append(files, nil) }); err != nil {
+		t.Fatal(err)
+	}
+	if n, err := tb.CompactTable(t.Context(), Compaction{MinFiles: 2, SmallBytes: 1 << 20, MaxBytes: 1 << 20}); n != 0 || err == nil {
+		t.Errorf("%d files were merged (%v)", n, err)
+	}
+	checkIDs(t, ids(t, tb), 20)
+}
+
 // Two pods chose the same small files. The second one to finish must throw its
 // work away, or every row would be there twice.
 func TestTwoCompactors(t *testing.T) {

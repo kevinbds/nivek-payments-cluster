@@ -314,6 +314,14 @@ func TestClaims(t *testing.T) {
 			t.Errorf("%s: no error", name)
 		}
 	}
+	f, err := Open(fetch(b), int64(len(b)))
+	if err != nil {
+		t.Fatal(err)
+	}
+	f.meta[3] = int64(61)
+	if err := (&File{size: f.size, meta: f.meta}).describe(); err == nil {
+		t.Error("rows of the file: no error")
+	}
 }
 
 // pyarrow is the referee: it must read the same values, types, field ids and

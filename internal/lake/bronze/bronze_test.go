@@ -5,6 +5,7 @@ package bronze
 import (
 	"context"
 	"encoding/json"
+	"encoding/json/jsontext"
 	"fmt"
 	"maps"
 	"math"
@@ -556,6 +557,13 @@ func TestDigits(t *testing.T) {
 		if string(rescued["decimal"]) != number || row["decimal"] != nil {
 			t.Errorf("%s: stored %v, rescued %s", number, row["decimal"], rescued)
 		}
+	}
+	long := newBlock(iceberg.Schema{Fields: []iceberg.Field{{Name: "n", Type: parquet.Long}}}, nil)
+	if err := long.json("n", jsontext.Value("1.0")); err != nil {
+		t.Error(err)
+	}
+	if err := long.json("n", jsontext.Value("1.00000000000000000001")); err == nil {
+		t.Error("a column of integers took a fraction that a double does not show")
 	}
 	// Integers become doubles with the first fraction, unless they are too long.
 	if row, rescued := rowOf(t, `{"n":9007199254740992}`, `{"n":0.5}`); row["n"] != 0.5 || rescued != nil {
