@@ -599,6 +599,74 @@ func TestStreamOutlivesReadTimeout(t *testing.T) {
 	}
 }
 
+// serve runs h with the deadlines of the service, shortened to one for writing.
+func serve(t *testing.T, h http.Handler, writeTimeout time.Duration) string {
+	t.Helper()
+	srv := httptest.NewUnstartedServer(nil)
+	srv.Config = newHTTPServer(t.Context(), h)
+	if srv.Config.WriteTimeout <= 0 {
+		t.Fatal("an answer may take forever")
+	}
+	srv.Config.WriteTimeout = writeTimeout
+	srv.Start()
+	t.Cleanup(srv.Close)
+	return srv.URL
+}
+
+// Silence is normal, and the batch after it must arrive whole. It is larger than
+// the buffers of net/http, which hide a connection that cannot write any more.
+func TestStreamSurvivesSilence(t *testing.T) {
+	const timeout = 300 * time.Millisecond
+	l := newLab(t, Config{})
+	l.s.hub.writeTimeout = timeout
+	res, err := http.Get(serve(t, l.s.API(), timeout) + "/api/stream")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer func() { _ = res.Body.Close() }()
+	batch := []*model.Log{}
+	for range 100 {
+		batch = append(batch, &model.Log{Service: "x", Body: strings.Repeat("x", 100)})
+	}
+	lines := bufio.NewScanner(res.Body)
+	for round := range 2 {
+		time.Sleep(timeout * 3 / 2) // the timeout itself is under test
+		l.s.hub.logs(batch)
+		for i := range batch {
+			if !lines.Scan() {
+				t.Fatalf("round %d ended after %d of %d lines: %v", round, i, len(batch), lines.Err())
+			}
+		}
+	}
+}
+
+func TestStalledClientLetsGo(t *testing.T) {
+	l := newLab(t, Config{MemoryBytes: 1 << 30})
+	records := []*model.Log{}
+	for range maxLimit {
+		records = append(records, &model.Log{Service: "x", Body: strings.Repeat("x", 16<<10)})
+	}
+	l.s.logs.Add(records)
+	api, returned := l.s.API(), make(chan struct{})
+	addr := serve(t, http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		defer close(returned)
+		api.ServeHTTP(w, r)
+	}), 100*time.Millisecond)
+	conn, err := net.Dial("tcp", strings.TrimPrefix(addr, "http://"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer func() { _ = conn.Close() }()
+	if _, err := io.WriteString(conn, "GET /api/logs?limit=1000 HTTP/1.1\r\nHost: x\r\n\r\n"); err != nil {
+		t.Fatal(err)
+	}
+	select { // nobody reads from conn, and 16 MiB do not fit in the sockets
+	case <-returned:
+	case <-time.After(10 * time.Second):
+		t.Error("the answer is still in memory")
+	}
+}
+
 func TestSlowReaderIsDropped(t *testing.T) {
 	l := newLab(t, Config{})
 	conn, err := net.Dial("tcp", strings.TrimPrefix(l.api, "http://"))

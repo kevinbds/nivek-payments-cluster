@@ -185,6 +185,15 @@ func (s *Server) API() http.Handler {
 	return mux
 }
 
+func newHTTPServer(ctx context.Context, h http.Handler) *http.Server {
+	return &http.Server{Handler: h, ReadHeaderTimeout: 5 * time.Second, ReadTimeout: 15 * time.Second,
+		// Whoever stops reading must not hold an answer in memory. Streams set
+		// their own deadline.
+		WriteTimeout: 30 * time.Second,
+		// Streams end with the service instead of holding it back.
+		BaseContext: func(net.Listener) context.Context { return ctx }}
+}
+
 // Run serves both ports until ctx ends.
 func (s *Server) Run(ctx context.Context) error {
 	ctx, cancel := context.WithCancel(ctx)
@@ -196,9 +205,7 @@ func (s *Server) Run(ctx context.Context) error {
 		if err != nil {
 			return err
 		}
-		srv := &http.Server{Handler: h, ReadHeaderTimeout: 5 * time.Second, ReadTimeout: 15 * time.Second,
-			// Streams end with the service instead of holding it back.
-			BaseContext: func(net.Listener) context.Context { return ctx }}
+		srv := newHTTPServer(ctx, h)
 		servers = append(servers, srv)
 		go func() { failed <- srv.Serve(ln) }()
 	}

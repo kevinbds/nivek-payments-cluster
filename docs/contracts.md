@@ -382,6 +382,8 @@ A table counts from its first version, so 200 with no rows means that there is n
   how a payment leads to the lake commit that stored it.
 - `/api/logs?trace_id=&service=&severity=&limit=`, `/api/graph?window=` (calls between services, queues included) and
   `/api/stream?service=&trace_id=` (spans and logs as they arrive).
+- The stream has one JSON object per line. Its `type` is `span` or `log`, with the data in the field of that name. `end` is the last line, with a
+  `reason`: this reader was more than 1 MiB behind. At most 16 can read at the same time, and the next one gets 503. After either, connect again.
 - Every consumer counts `messaging.client.consumed.messages` with `outcome` (`ack`, `retry`, `dead`) and records `messaging.process.duration` in seconds,
   in any language: the alert rules and the panels read these names. `lake-writer` reads `CDC` in batches: it counts only `dead`, and
   `lake.bronze.rows` has the rest.

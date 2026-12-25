@@ -16,13 +16,14 @@ const (
 	maxReaders = 16
 	// A reader that falls this far behind is disconnected. It can connect
 	// again; memory lost to a stalled one does not come back.
-	maxBacklog   = 1 << 20
-	writeTimeout = 10 * time.Second
+	maxBacklog = 1 << 20
 )
 
 // hub hands finished spans and logs to whoever is watching. Ingestion never
 // waits for a reader.
 type hub struct {
+	writeTimeout time.Duration // for one batch
+
 	mu      sync.Mutex
 	readers map[*reader]struct{}
 	dropped int64
@@ -38,10 +39,12 @@ type reader struct {
 	wake    chan struct{} // holds one token while there is something to do
 }
 
-func newHub() *hub { return &hub{readers: map[*reader]struct{}{}} }
+func newHub() *hub {
+	return &hub{writeTimeout: 10 * time.Second, readers: map[*reader]struct{}{}}
+}
 
 type streamLine struct {
-	Type string      `json:"type"` // span or log
+	Type string      `json:"type"` // span or log; the last line of a stream may be end
 	Span *model.Span `json:"span,omitempty"`
 	Log  *model.Log  `json:"log,omitempty"`
 }
@@ -154,7 +157,9 @@ func (s *Server) stream(w http.ResponseWriter, r *http.Request) {
 	w.WriteHeader(http.StatusOK)
 	var buf []byte
 	for {
-		if ctl.SetWriteDeadline(time.Now().Add(writeTimeout)) != nil || ctl.Flush() != nil {
+		// Nothing may arrive for hours, and a deadline that passed meanwhile
+		// cannot be moved any more: the wait has none.
+		if ctl.Flush() != nil || ctl.SetWriteDeadline(time.Time{}) != nil {
 			return
 		}
 		select {
@@ -166,6 +171,9 @@ func (s *Server) stream(w http.ResponseWriter, r *http.Request) {
 		buf, slow = rd.take(buf)
 		if slow {
 			buf = append(buf, `{"type":"end","reason":"the reader was too slow"}`+"\n"...)
+		}
+		if ctl.SetWriteDeadline(time.Now().Add(s.hub.writeTimeout)) != nil {
+			return
 		}
 		if _, err := w.Write(buf); err != nil || slow {
 			return
