@@ -71,7 +71,8 @@ function judge(all: string[]): Verdict {
 
 /** Splits a query string, with comments removed and the contents of literals and quoted names blanked. */
 export function statements(sql: string): string[] {
-  const token = /\be'(?:[^'\\]|\\.|'')*'|'(?:[^']|'')*'|"(?:[^"]|"")*"|--[^\n]*|\/\*|\$(?:[a-z_\u0080-\uffff][\w\u0080-\uffff]*)?\$|;/gis;
+  // A doubled quote reads as two literals side by side, which is the same once they are blank.
+  const token = /'[^']*'|"[^"]*"|--[^\n\r]*|\/\*|(?<![\w$\u0080-\uffff])(?:e'|\$(?:[a-z_\u0080-\uffff][\w\u0080-\uffff]*)?\$)|;/gi;
   const out: string[] = [];
   let current = '';
   let at = 0;
@@ -90,6 +91,9 @@ export function statements(sql: string): string[] {
       current += "''";
     } else if (text.startsWith('--')) {
       current += ' ';
+    } else if (/^e/i.test(text)) {
+      token.lastIndex = endOfEscapes(sql, token.lastIndex);
+      current += "''";
     } else {
       current += text.endsWith('"') ? '""' : "''";
     }
@@ -97,6 +101,14 @@ export function statements(sql: string): string[] {
   }
   out.push(current + sql.slice(at));
   return out.map((s) => s.trim()).filter(Boolean);
+}
+
+/** The end of E'...', which may have an escaped quote, or go on in the next line like any literal. */
+function endOfEscapes(sql: string, start: number): number {
+  const edge = /\\.|''|'[ \t\v\f]*[\n\r]\s*'|'/gs;
+  edge.lastIndex = start;
+  for (let m = edge.exec(sql); m; m = edge.exec(sql)) if (m[0] === "'") return edge.lastIndex;
+  return sql.length;
 }
 
 /** Comments nest in Postgres. */

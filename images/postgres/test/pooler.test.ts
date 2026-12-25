@@ -352,6 +352,11 @@ test('what would silently do nothing is refused before it runs', async () => {
     'PREPARE q as select 1',
     'copy t from stdin',
     'select 1; /* ; */ copy t (id, v) from stdin with (format csv)',
+    'select 1 as a$b$; copy t from stdin',
+    'select 1; -- note\rcopy t from stdin',
+    "select e'it\\'s'\n 'it\\'s'; copy t from stdin",
+    "select 1 as re, 'x\\'; copy t from stdin",
+    "select 'it''s'; copy t from stdin",
     'set work_mem = 1000',
     'create temp table x(i int)',
     'select pg_advisory_lock(1)',
@@ -373,6 +378,8 @@ test('what would silently do nothing is refused before it runs', async () => {
     'begin; select pg_advisory_xact_lock(1); commit',
     'copy (select 1) to stdout',
     'select $$;copy t from stdin$$',
+    "select e'\\';copy t from stdin'",
+    'select $a$;$b$;copy t from stdin$a$',
   ];
   for (const sql of allowed) assert.equal((await c.query(sql)).code, undefined, sql);
 });
@@ -397,6 +404,28 @@ test('after an error in a pipeline everything is skipped until Sync', async () =
   c.send(Client.extended('insert into t values (500, 1)'), pg.sync, pg.query('select count(*) from t where id = 500'));
   assert.deepEqual((await c.answer()).log, ['Z I']);
   assert.deepEqual((await c.answer()).rows, [['0']]);
+});
+
+test('an error in a pipeline and then a Query, without Sync, is the problem of one client', async () => {
+  const p = pooler();
+  const [a, b] = [await Client.connect(p), await Client.connect(p)];
+  const query = pg.query('insert into t values (550, 1)');
+  for (const wrong of [[pg.parse('select nope'), query], [pg.parse('select nope'), frame('H'), query], [Client.extended('select 1 / 0'), frame('F', [0, 0, 0, 0])]]) {
+    a.send(...wrong);
+    assert.match((await a.answer('E')).code ?? '', /^(42703|22012)$/);
+    const waiting = b.query('select 1');
+    a.send(pg.sync, pg.query('select 2'));
+    assert.deepEqual((await a.answer()).log, ['Z I']);
+    assert.deepEqual((await a.answer()).rows, [['2']]);
+    assert.deepEqual((await waiting).rows, [['1']]);
+  }
+  // In a transaction, which then has failed.
+  await a.query('begin');
+  await a.query('insert into t values (551, 1)');
+  a.send(pg.parse('select nope'), query, pg.sync);
+  assert.deepEqual((await a.answer()).log.map((l) => l.slice(0, 13)), ['E ERROR 42703', 'Z E']);
+  assert.deepEqual((await a.query('commit')).log, ['C ROLLBACK', 'Z I']);
+  assert.deepEqual((await b.query('select count(*) from t where id in (550, 551)')).rows, [['0']]);
 });
 
 test('COPY from the client in a disguise the pooler does not see fails cleanly', async () => {
@@ -464,6 +493,37 @@ test('garbage and huge messages end only their own connection', async () => {
   }
   assert.deepEqual((await good.query('select 1')).rows, [['1']]);
   assert.equal(metrics(p).clients, 1);
+
+  // Postgres has a limit of its own for the messages that are short, and ends when one is not.
+  await p.close();
+  const roomy = pooler();
+  const other = await Client.connect(roomy);
+  for (const type of ['S', 'H', 'E', 'D', 'C']) {
+    const bad = await Client.connect(roomy);
+    bad.send(frame(type, 'S' + 'x'.repeat(10_000)));
+    assert.equal((await bad.answer()).code, '08P01', type);
+  }
+  assert.deepEqual((await other.query('select 1')).rows, [['1']]);
+});
+
+test('a literal of many megabytes', async () => {
+  const c = await Client.connect(pooler());
+  const [many, some] = [16 << 20, 1 << 18];
+  assert.deepEqual((await c.query(`select length('${'x'.repeat(many)}${"''".repeat(some)}')`)).rows, [[`${many + some}`]]);
+});
+
+test('a failure of the pooler itself is not silent', async (t) => {
+  const log = t.mock.method(console, 'error', () => {});
+  const broken: Session = {
+    get parameters(): never {
+      throw new Error('a bug');
+    },
+    run: (input) => engine.run(input),
+  };
+  const c = new Client(closed(new Pooler(broken, data)));
+  c.send(pg.startup({ user: 'postgres', database: 'postgres' }));
+  assert.deepEqual((await c.answer()).log, ['E FATAL XX000 the pooler failed: Error: a bug', 'closed']);
+  assert.equal(log.mock.callCount(), 1);
 });
 
 test('recursion without end and very long expressions fail alone', async () => {
@@ -639,13 +699,14 @@ test('what a statement changes, and when in doubt everything', () => {
       'with a as (insert into t values (1, 2) returning id) select * from a',
       'merge into t using u on true when matched then delete',
       "select 'create table x', \"into\" from t",
+      "select e'\\' into x', ';create table x()'",
       "begin; set local cluster.traceparent = 'x'",
       "select set_config('cluster.traceparent', $1, true)",
       "set application_name = 'x'; set local statement_timeout = 5",
       'commit',
     ],
     settings: ["set local search_path = 'x'", 'select 1; reset all', "select set_config('datestyle', 'dmy', true)", "select set_config('a.b', '', true), set_config($1, $2, true)", 'set role x'],
-    schema: ['create table x()', 'select 1; drop table x', 'select * into x from t', 'with a as (select 1) select * into x from a', 'explain analyze create table x as select 1', '(select 1)', 'call x()', 'do $$ begin end $$', 'set search_path = x; alter table x add y int'],
+    schema: ['create table x()', 'select 1; drop table x', 'select * into x from t', 'with a as (select 1) select * into x from a', 'explain analyze create table x as select 1', '(select 1)', 'call x()', 'do $$ begin end $$', 'set search_path = x; alter table x add y int', '-- x\rdrop table t', 'select 1 as a$b$; drop table t'],
   };
   for (const [expected, all] of Object.entries(cases)) for (const sql of all) assert.equal(inspect(sql).changes ?? 'nothing', expected, sql);
 });

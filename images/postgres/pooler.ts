@@ -161,8 +161,13 @@ export class Pooler {
     try {
       if (await this.#welcome(client)) await this.#serve(client);
     } catch (err) {
-      if (err instanceof Refusal) await stream.write(pg.errorResponse({ ...err.error, severity: 'FATAL' })).catch(() => {});
-      // Anything else is a broken connection: there is nobody to tell.
+      const error = err instanceof Refusal ? err.error : { code: 'XX000', message: `the pooler failed: ${String(err)}` };
+      try {
+        await stream.write(pg.errorResponse({ ...error, severity: 'FATAL' }));
+        if (!(err instanceof Refusal)) console.error('pooler:', err);
+      } catch {
+        // The connection is broken, which is also why we are here: there is nobody to tell.
+      }
     } finally {
       this.#leave(client);
       stream.close();
@@ -224,7 +229,7 @@ export class Pooler {
           await client.stream.write(Uint8Array.of('N'.charCodeAt(0)));
         } else if (code === pg.CANCEL_REQUEST) {
           const view = new DataView(body.buffer, body.byteOffset, body.byteLength);
-          this.#cancel(view.getInt32(0), view.getInt32(4));
+          if (body.length >= 8) this.#cancel(view.getInt32(0), view.getInt32(4));
           return false;
         } else if (code >> 16 === 3) {
           // From here on it waits like any other client.
@@ -474,12 +479,16 @@ export class Pooler {
     const { input, restore } = this.#plans.rewrite(batch, client.dialect);
     const out = restore(await this.#session.run(input));
     let status: pg.TransactionStatus | null = null;
+    let failed = false;
     for (const m of pg.messages(out)) {
+      if (m.type === 'E') failed = true;
       if (m.type === 'Z') status = String.fromCharCode(m.bytes[5] ?? 0) as pg.TransactionStatus;
       // None are known during the login, which sets them.
       if (m.type === 'S' && client.parameters.size > 0) client.changed.add(pair(m)[0]);
     }
-    if (status === null && batch.at(-1)?.type !== 'H') throw new EngineCrash('no answer to a query');
+    // Postgres ignores the rest until Sync too, even a Query, and does not answer it.
+    if (status === null && failed) client.skipping = true;
+    else if (status === null && batch.at(-1)?.type !== 'H') throw new EngineCrash('no answer to a query');
     this.#status = status ?? 'T';
     if (status !== 'I') {
       this.#watch(client);
@@ -626,6 +635,9 @@ function options(text: string): [string, string][] {
   return out;
 }
 
+/** For a longer Sync, Flush, Execute, Describe or Close Postgres ends its process. */
+const MAX_SHORT_MESSAGE = 10_000;
+
 /** Finds messages in a stream whose chunks may split or join them. */
 class Reader {
   readonly #stream: Stream;
@@ -651,10 +663,12 @@ class Reader {
   async message(): Promise<pg.Message | null> {
     if (!(await this.#fill(5))) return null;
     const head = this.#peek(5);
+    const type = String.fromCharCode(head[0] ?? 0);
+    const max = 'SHEDC'.includes(type) ? Math.min(this.#max, MAX_SHORT_MESSAGE) : this.#max;
     const length = new DataView(head.buffer).getInt32(1);
-    if (length < 4 || length > this.#max) throw new Refusal({ code: '08P01', message: 'invalid message length' });
+    if (length < 4 || length > max) throw new Refusal({ code: '08P01', message: 'invalid message length' });
     if (!(await this.#fill(length + 1))) return null;
-    return new pg.Message(String.fromCharCode(head[0] ?? 0), this.#take(length + 1));
+    return new pg.Message(type, this.#take(length + 1));
   }
 
   async #fill(n: number): Promise<boolean> {
