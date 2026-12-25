@@ -78,6 +78,10 @@ func (s *Server) importPayments(w http.ResponseWriter, r *http.Request) {
 		if err == nil {
 			parse, err = csvParser(header)
 		}
+		if errors.Is(err, errSilent) {
+			stalled(w, r)
+			return
+		}
 		if err != nil {
 			fail(w, r, http.StatusBadRequest, "csv-header", err.Error())
 			return
@@ -105,7 +109,7 @@ func (s *Server) importPayments(w http.ResponseWriter, r *http.Request) {
 	renewing.Wait()
 	run.Status = "done"
 	if err != nil {
-		run.Status, run.Detail = "interrupted", "Send the same file with the same Idempotency-Key to continue."
+		run.Status, run.Detail = "interrupted", howToContinue
 		slog.WarnContext(ctx, "import interrupted", "import", id, "rows", run.Rows, "err", err)
 	}
 	// The client may be gone, and the status still has to be written.
@@ -118,12 +122,18 @@ func (s *Server) importPayments(w http.ResponseWriter, r *http.Request) {
 	case err == nil:
 		s.answerImport(w, r, id)
 	case errors.Is(err, errSilent):
-		fail(w, r, http.StatusRequestTimeout, "upload-stalled", "The file stopped arriving. "+run.Detail)
+		stalled(w, r)
 	case errors.Is(err, errTaken):
 		fail(w, r, http.StatusConflict, "import-running", "This import is being read right now.")
 	default:
 		broken(w, r, err)
 	}
+}
+
+const howToContinue = "Send the same file with the same Idempotency-Key to continue."
+
+func stalled(w http.ResponseWriter, r *http.Request) {
+	fail(w, r, http.StatusRequestTimeout, "upload-stalled", "The file stopped arriving. "+howToContinue)
 }
 
 // upload is the body of an import. A read that waits for too long ends it.

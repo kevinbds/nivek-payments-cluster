@@ -716,6 +716,13 @@ func TestStalledImport(t *testing.T) {
 	}
 	f.follow("stalled", func(p progress) bool { return p.Status == "interrupted" })
 
+	// The same before the first line, when there is no import yet.
+	nothing, end := io.Pipe()
+	defer end.Close()
+	if r := f.call("POST", "/v1/payments:import", "silent", "text/csv", nothing); r.status != http.StatusRequestTimeout {
+		t.Fatalf("%d %s", r.status, r.body)
+	}
+
 	f.pay("k", body("ana", 100)) // its event makes the import wait
 	done := make(chan result, 1)
 	go func() {
