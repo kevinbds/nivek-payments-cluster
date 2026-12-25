@@ -52,8 +52,8 @@ patches:
       - op: add
         path: /data/SHUTDOWN_DELAY
         value: 3s
-  # What no image here needs. Without capabilities, as another user than root and
-  # with a file system that is read-only need a test of each image first.
+  # Rights that no image here needs. To drop all capabilities, to run as another
+  # user than root and to make the file system read-only, test each image first.
   - target:
       kind: Deployment
     patch: |

@@ -21,9 +21,10 @@
 //
 // The API has no authorization, and a manifest says which programs run and with
 // which arguments. Whoever reaches it can do on this machine what the user of
-// the control plane can, so another LISTEN_HOST needs a network where everybody
-// may. An address such as 0.0.0.0 includes the ones of the pods: then
-// CONTROL_PLANE_PORT must be a port that no pod uses.
+// the control plane can. With the default that is every user of the machine, and
+// another LISTEN_HOST needs a network where everybody may. An address such as
+// 0.0.0.0 includes the ones of the pods: then CONTROL_PLANE_PORT must be a port
+// that no pod uses.
 package controlplane
 
 import (
