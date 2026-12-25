@@ -170,9 +170,6 @@ func (t *Table) key(uri string) string { return strings.TrimPrefix(uri, "s3://"+
 // Metadata returns the last version seen. It may be old; see Refresh.
 func (t *Table) Metadata() *Metadata { return t.current().meta }
 
-// MetadataLocation is the URI that query engines open.
-func (t *Table) MetadataLocation() string { return t.uri(t.metadataKey(t.current().file)) }
-
 func (t *Table) current() state {
 	t.mu.Lock()
 	defer t.mu.Unlock()

@@ -71,35 +71,6 @@ func (b *block) end() {
 	}
 }
 
-// undo forgets the values given since the last end.
-func (b *block) undo() {
-	for _, c := range b.cols {
-		v := c.values
-		for v.Rows() > b.rows {
-			last := len(v.Defined) - 1
-			if v.Defined[last] {
-				switch {
-				case v.Type == parquet.String:
-					v.Ends = v.Ends[:len(v.Ends)-1]
-					v.Text = v.Text[:end(v.Ends)]
-				case v.Type == parquet.Double || v.Type == parquet.Float:
-					v.Floats = v.Floats[:len(v.Floats)-1]
-				default:
-					v.Ints = v.Ints[:len(v.Ints)-1]
-				}
-			}
-			v.Defined = v.Defined[:last]
-		}
-	}
-}
-
-func end(ends []uint32) uint32 {
-	if len(ends) == 0 {
-		return 0
-	}
-	return ends[len(ends)-1]
-}
-
 // long, text and moment write the columns that this package adds to every row.
 func (b *block) long(name string, v int64) {
 	if c, err := b.column(name, parquet.Long); err == nil {

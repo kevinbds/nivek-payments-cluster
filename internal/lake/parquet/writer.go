@@ -105,9 +105,6 @@ func (w *Writer) EndRows(n int) error {
 	return w.err
 }
 
-// Size written so far.
-func (w *Writer) Size() int64 { return w.info.Size }
-
 // Rows added so far.
 func (w *Writer) Rows() int64 { return w.info.Rows + int64(w.rows) }
 

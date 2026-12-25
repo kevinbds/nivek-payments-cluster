@@ -28,7 +28,7 @@ Everything two parts of the system must agree on. Change this file and the code 
 | `loadgen` | `payments-cluster.wasm` | `loadgen` | 8080 | sends payments over HTTP like any client, stopped until asked |
 | `cdc` | `payments-cluster.wasm` | `cdc` | 8080 | change log to queue |
 | `object-store` | `payments-cluster.wasm` | `object-store` | 8080 | S3 subset, volume `/data` |
-| `lake-writer` | `lake-writer.wasm` | | 8080 | CDC and files to Iceberg |
+| `lake-writer` | `lake-writer.wasm` | | 8080 | CDC to Iceberg, silver and gold |
 | `query` | JS (DuckDB) | | 8080 | SQL over the lake |
 
 Every Go service is `service.Register("<name>", run)` in its own package under `internal/`, blank-imported by

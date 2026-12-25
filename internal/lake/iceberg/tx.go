@@ -53,15 +53,6 @@ type Tx struct {
 // Base is the snapshot this attempt starts from, nil when the table is empty.
 func (tx *Tx) Base() *Snapshot { return tx.base.meta.Current() }
 
-// Set changes a table property. An empty value removes it.
-func (tx *Tx) Set(key, value string) {
-	if value == "" {
-		delete(tx.Meta.Properties, key)
-		return
-	}
-	tx.Meta.Properties[key] = value
-}
-
 // ErrColumnType means that a column already exists with another type.
 var ErrColumnType = errors.New("the column has another type")
 

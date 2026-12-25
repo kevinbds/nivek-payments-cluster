@@ -1,5 +1,5 @@
 // Package bronze writes raw data to the lake as it arrives: the changes of
-// the database, in micro-batches from the queue, and large files, over HTTP.
+// the database, in micro-batches from the queue.
 //
 // # Position
 //
@@ -26,8 +26,8 @@
 // A new column enters the table with its first value that is not null. The
 // type of a column never changes: a value that does not fit goes, by name, to
 // the _rescued column of its row, and so does a number with more digits than a
-// double can hold. A message that is not a change at all goes
-// to the dead letters, and a bad row of a file to the quarantine table.
+// double can hold. A message that is not a change at all goes to the dead
+// letters.
 package bronze
 
 import (

@@ -1,5 +1,6 @@
-// Command lake-writer moves changes and files into the lake. It is an image
-// of its own because the table format adds code that no other pod needs.
+// Command lake-writer moves changes into the lake and builds silver and gold.
+// It is an image of its own because the table format adds code that no other
+// pod needs.
 package main
 
 import (

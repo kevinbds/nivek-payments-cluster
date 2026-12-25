@@ -4,7 +4,7 @@
 // packing for integers. The footer reader also accepts files of other writers.
 //
 // The general purpose libraries add 13 MB (parquet-go) or 40 MB (arrow-go) to
-// a binary that every visitor downloads. lake/README.md has the comparison.
+// a binary that every visitor downloads.
 package parquet
 
 import (
