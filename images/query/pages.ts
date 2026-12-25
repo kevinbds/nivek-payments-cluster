@@ -15,6 +15,8 @@ const SMALL = 4 * BLOCK;
 /** The longest range of one request, and the end of the read-ahead. */
 const RUN = 64 * BLOCK;
 const PARALLEL = 6;
+/** With more sizes than this, a new query forgets the ones of files that are not here. */
+const SIZES = 10_000;
 
 export interface Part {
   bytes: Uint8Array;
@@ -64,6 +66,10 @@ export class Pages {
     this.#order = [];
     this.#ahead = 1;
     this.#missing.clear();
+    if (this.#sizes.size > SIZES) {
+      const here = new Set(Array.from(this.#blocks.keys(), (key) => key.slice(0, key.lastIndexOf('#'))));
+      for (const path of this.#sizes.keys()) if (!here.has(path)) this.#sizes.delete(path);
+    }
   }
 
   /** Tells the sizes of files that a scan will open, which saves a request for each. */

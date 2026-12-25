@@ -106,6 +106,22 @@ test('a small part of a large file does not bring the rest', async () => {
   assert.ok(bytes < 1 * MIB, `${bytes} bytes read`);
 });
 
+test('the sizes of files that are not in the cache are forgotten one day', async () => {
+  const { requests, read } = store({ here: 100 });
+  const pages = new Pages(read, MIB);
+  pages.begin();
+  await scan(pages, [{ path: 'here', at: 0, length: 100 }]);
+  for (let query = 0; query < 2; query++) {
+    pages.begin();
+    pages.expect(Array.from({ length: 5000 }, (_, i) => ({ path: `f${query}/${i}`, size: 100 })));
+  }
+  assert.equal(pages.size('f0/0'), 100);
+  pages.begin();
+  assert.equal(pages.size('f0/0'), undefined);
+  assert.equal(pages.size('here'), 100);
+  assert.equal(requests.length, 1);
+});
+
 test('a failed request fails the load, and the next load asks again', async () => {
   const { files, read } = store({ f: 100 });
   let broken = true;

@@ -5,7 +5,7 @@
 // is replaced by one that knows nothing but `s3://` objects and is read only.
 
 import type { DuckDBBindings, DuckDBModule, DuckDBRuntime } from '../../node_modules/@duckdb/duckdb-wasm/dist/duckdb-browser-blocking.js';
-import { BROWSER_RUNTIME, createDuckDB, VoidLogger } from '../../node_modules/@duckdb/duckdb-wasm/dist/duckdb-browser-blocking.mjs';
+import { BROWSER_RUNTIME, createDuckDB, DuckDBDataProtocol, VoidLogger } from '../../node_modules/@duckdb/duckdb-wasm/dist/duckdb-browser-blocking.mjs';
 import type { Pages } from './pages.ts';
 
 /** Where the engine believes its extensions are. No request ever leaves for it. */
@@ -131,6 +131,14 @@ export class DuckDB {
     } finally {
       this.#db.dropFile(file);
     }
+  }
+
+  /**
+   * Gives the engine a file in reads of any size, until it is dropped. Any other file comes in pages of 16 KiB, and the
+   * Avro reader, which asks for a whole file at once, takes the first page for all of it.
+   */
+  unpaged(path: string): void {
+    this.#db.registerFileURL(path, path, DuckDBDataProtocol.S3, true);
   }
 
   /** Makes the engine forget what it has of a file. */

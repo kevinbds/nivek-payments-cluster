@@ -117,6 +117,9 @@ interface Contents {
   files: { path: string; size: number }[];
 }
 
+/** How many snapshots to know at once. Each one has the path of every file of its table. */
+const KNOWN_SNAPSHOTS = 32;
+
 /** A table that has the columns that the request declares and no rows. */
 const PLANS = 'plans';
 
@@ -128,6 +131,8 @@ export class Engine {
   /** What each view points at. */
   readonly #views = new Map<string, string>();
   readonly #contents = new Map<string, Contents>();
+  /** Metadata files that the engine knows by name since this query started. */
+  readonly #unpaged = new Set<string>();
   readonly #totals = { queries: 0, failed: 0, passes: 0 };
   #trace: string | undefined;
   #timeZones = false;
@@ -281,6 +286,8 @@ export class Engine {
   /** Points the tables of a statement at what it has to read. */
   async #prepare(q: Request, signal: AbortSignal, asOf?: number): Promise<[string, Version | null][]> {
     this.#pages.begin();
+    for (const path of this.#unpaged) this.#duck.drop(path);
+    this.#unpaged.clear();
     const names = this.#tablesOf(q.sql);
     for (const name of Object.keys(q.sources ?? {})) {
       if (!names.includes(name)) throw new NoSuchTable(`the request says how to read ${name}, but the query does not use it`);
@@ -339,7 +346,7 @@ export class Engine {
     if (snapshot) {
       const contents = await this.#learn(v.table.location, snapshot['manifest-list'], signal);
       // The engine stops for good when it cannot open one of these, so they are all here before it starts.
-      await this.#pages.need(contents.metadata, signal);
+      await this.#need(contents.metadata, signal);
       this.#pages.expect(contents.files);
       from = `iceberg_scan(${literal(v.table.location)}, snapshot_from_id = ${snapshot['snapshot-id']})`;
     } else if (source.files?.length) {
@@ -391,16 +398,27 @@ export class Engine {
   async #learn(location: string, list: string, signal: AbortSignal): Promise<Contents> {
     const known = this.#contents.get(list);
     if (known) return { ...known, metadata: [location, ...known.metadata] };
-    await this.#pages.need([location, list], signal);
+    await this.#need([location, list], signal);
     const manifests = this.#small(`select manifest_path from read_avro(${literal(list)})`).map(([path]) => String(path));
-    await this.#pages.need(manifests, signal);
+    await this.#need(manifests, signal);
     const files = manifests.length
       ? this.#small(`select data_file.file_path, data_file.file_size_in_bytes from read_avro([${manifests.map(literal).join(', ')}]) where status <> 2`)
       : [];
     const contents = { metadata: [list, ...manifests], files: files.map(([path, size]) => ({ path: String(path), size: Number(size) })) };
-    if (this.#contents.size >= 256) this.#contents.clear();
+    const [oldest] = this.#contents.keys();
+    if (oldest !== undefined && this.#contents.size >= KNOWN_SNAPSHOTS) this.#contents.delete(oldest);
     this.#contents.set(list, contents);
     return { ...contents, metadata: [location, ...contents.metadata] };
+  }
+
+  /** Loads metadata files and keeps them until the next query. */
+  async #need(paths: string[], signal: AbortSignal): Promise<void> {
+    await this.#pages.need(paths, signal);
+    for (const path of paths) {
+      if (this.#unpaged.has(path)) continue;
+      this.#duck.unpaged(path);
+      this.#unpaged.add(path);
+    }
   }
 
   /** The rows of a statement that reads only what is loaded. */

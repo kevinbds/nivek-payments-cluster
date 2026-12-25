@@ -481,6 +481,23 @@ describe('what the builder of the models uses', () => {
   });
 });
 
+test('a table can have hundreds of commits', async () => {
+  // Their manifest is longer than 16 KiB, which is how much DuckDB-Wasm reads at a time.
+  const pod = await Pod.start(['-rows', '2000', '-files', '200', '-days', '4']);
+  try {
+    const count = `select count(*), max(amount) from ${TABLE}`;
+    assert.deepEqual(await pod.rows(count), [[2000, 1999]]);
+    const { body } = await pod.get(`/v1/tables/${TABLE}`);
+    const snapshots = body['snapshots'] as { id: string; rows: number }[];
+    assert.equal(snapshots.length, 200);
+    for (const { id, rows } of [snapshots[1]!, snapshots[100]!, snapshots[199]!]) {
+      assert.deepEqual(await pod.rows(count, { snapshots: { [TABLE]: id } }), [[rows, rows - 1]]);
+    }
+  } finally {
+    await pod.close();
+  }
+});
+
 test('a query reads no more than the cache holds', async () => {
   const pod = await Pod.start(['-rows', '4000000', '-files', '2'], { QUERY_CACHE_MIB: '1', QUERY_MEMORY_MIB: '32' });
   try {
