@@ -38,6 +38,8 @@ const REASONS: Readonly<Record<number, string>> = {
 };
 const encoder = new TextEncoder();
 const decoder = new TextDecoder();
+/** Ends the exchange of a body that the program dropped before its end: the other side may be waiting for room. */
+const dropped = new FinalizationRegistry<() => void>((end) => end());
 
 export interface RequestOptions {
   method?: string;
@@ -91,35 +93,31 @@ export async function request(net: PodNet, target: string, path: string, options
   const headers = new Headers(options.headers);
   if (!headers.has('host')) headers.set('host', `${host}:${port}`);
   headers.set('connection', 'close');
-  const dialing = net.dial(host, Number(port));
   let stream: Stream | undefined;
-  const aborted = new Promise<never>((_, reject) => {
-    signal?.addEventListener(
-      'abort',
-      () => {
-        reject(signal.reason);
-        stream?.close();
-      },
-      { once: true },
-    );
-  });
-  aborted.catch(() => {});
+  let onabort = (): void => {};
+  // The signal may outlive many requests, so it must not keep anything of one that is over.
+  const end = (): void => {
+    signal?.removeEventListener('abort', onabort);
+    stream?.close();
+  };
   try {
-    stream = new Stream(await Promise.race([dialing, aborted]));
+    const connected = await new Promise<Stream>((resolve, reject) => {
+      onabort = () => (stream ? stream.close(signal?.reason) : reject(signal?.reason));
+      signal?.addEventListener('abort', onabort);
+      net.dial(host, Number(port)).then((conn) => {
+        if (signal?.aborted) return conn.close(); // The kernel may still answer an abandoned dial.
+        resolve((stream = new Stream(conn)));
+      }, reject);
+    });
+    return await exchange(connected, method, path, headers, options.body ?? null, end);
   } catch (err) {
-    // The kernel may still answer an abandoned dial.
-    dialing.then((c) => c.close()).catch(() => {});
-    throw err;
-  }
-  try {
-    return await Promise.race([exchange(stream, method, path, headers, options.body ?? null), aborted]);
-  } catch (err) {
-    stream.close();
+    end();
     throw err;
   }
 }
 
-async function exchange(stream: Stream, method: string, path: string, headers: Headers, content: BodyInit | null): Promise<Response> {
+/** Calls `end` when the body of the answer was read, failed or was dropped. */
+async function exchange(stream: Stream, method: string, path: string, headers: Headers, content: BodyInit | null, end: () => void): Promise<Response> {
   const body = await outgoing(content, headers, method === 'POST' || method === 'PUT' || method === 'PATCH');
   await stream.write(encodeHead(`${method} ${path} HTTP/1.1`, headers));
   // The server may answer before it reads the whole body, so both sides run together.
@@ -136,10 +134,11 @@ async function exchange(stream: Stream, method: string, path: string, headers: H
     if (status < 200) continue;
     const init = { status, statusText: m[2] ?? '', headers: head.headers };
     if (method === 'HEAD' || NO_BODY.has(status)) {
-      stream.close();
+      end();
       return new Response(null, init);
     }
-    const incoming = reader.body(framing(head.headers, 'until-close'), () => stream.close());
+    const incoming = reader.body(framing(head.headers, 'until-close'), end);
+    dropped.register(incoming, end);
     return new Response(incoming, init);
   }
 }
@@ -256,6 +255,12 @@ async function outgoing(body: BodyInit | null, headers: Headers, usuallyHasBody:
     headers.set('transfer-encoding', 'chunked');
     return { data: body, chunked: true };
   }
+  if (body instanceof Blob) {
+    // It may be a file of any size, so it is never whole in memory.
+    if (body.type && !headers.has('content-type')) headers.set('content-type', body.type);
+    headers.set('content-length', String(body.size));
+    return { data: body.stream(), chunked: false };
+  }
   const plain = new Response(body);
   const type = plain.headers.get('content-type');
   if (type && !headers.has('content-type')) headers.set('content-type', type);
@@ -270,7 +275,7 @@ async function sendBody(stream: Stream, body: Outgoing): Promise<void> {
   for (;;) {
     const { done, value } = await source.read().catch((err: unknown) => {
       // The other side must not take a truncated body for a complete one.
-      stream.close();
+      stream.close(err);
       throw err;
     });
     try {
@@ -368,8 +373,17 @@ class Reader {
     return new ReadableStream<Uint8Array>(
       {
         pull: async (out) => {
-          await onstart?.();
-          const chunk = await next();
+          let chunk: Uint8Array | null;
+          try {
+            await onstart?.();
+            chunk = await next();
+          } catch (err) {
+            // Nobody can tell where the next message starts, and what is missing may never come.
+            this.#next = () => Promise.reject(err);
+            // Cancelling a stream that failed does nothing, so the reader has no way to close.
+            onfinish();
+            throw err;
+          }
           if (chunk) return out.enqueue(chunk);
           finish();
           out.close();

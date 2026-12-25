@@ -43,6 +43,7 @@ class PortConn implements PodConn {
   /** onclose(true) was the last callback. */
   #over = false;
   #closed = false;
+  #left = false;
 
   constructor(port: MessagePort, forget: () => void, answer: ((refused: string | null) => void) | null) {
     this.#port = port;
@@ -92,8 +93,7 @@ class PortConn implements PodConn {
     this.#early = [];
     this.#handlers = null;
     if (!this.#peerGone) this.#port.postMessage('close' satisfies Frame);
-    this.#port.close();
-    this.#forget();
+    this.#leave();
   }
 
   /** Gives up on a dial that has no answer yet. A target that wakes up later finds the connection closed. */
@@ -134,6 +134,7 @@ class PortConn implements PodConn {
       this.#deliver((h) => h.onclose(false));
     } else if (frame === 'close') {
       this.#peerGone = true;
+      this.#leave();
       // The peer left without reading everything: the writer must know it was lost.
       if (this.#unread > 0) this.#reset();
       else if (!this.#peerFinished) this.#deliver((h) => h.onclose(false));
@@ -146,8 +147,20 @@ class PortConn implements PodConn {
   #died(): void {
     if (this.#closed || this.#peerGone) return;
     this.#peerGone = true;
+    this.#leave();
     if (this.#answer) this.#settle('connection reset');
     else this.#reset();
+  }
+
+  /**
+   * Nothing more can come or go. From here on only the program holds the
+   * connection, so one that it dropped without closing goes away with its data.
+   */
+  #leave(): void {
+    if (this.#left) return;
+    this.#left = true;
+    this.#port.close();
+    this.#forget();
   }
 
   #reset(): void {

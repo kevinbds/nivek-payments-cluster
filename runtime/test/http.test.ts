@@ -2,22 +2,49 @@
 // ends of a real MessageChannel.
 
 import assert from 'node:assert/strict';
+import { getEventListeners } from 'node:events';
 import { test } from 'node:test';
+import { setFlagsFromString } from 'node:v8';
+import { runInNewContext } from 'node:vm';
 import { request, serve } from '../src/http.ts';
 import { Network } from '../src/net.ts';
 import type { NetToKernel } from '../src/protocol.ts';
-import { Stream, WINDOW } from '../src/stream.ts';
+import { ConnReset, Stream, WINDOW } from '../src/stream.ts';
 
-/** Two participants and the shortest possible kernel between them. */
-function pair(): { client: Network; server: Network } {
+/** Two participants and the shortest possible kernel between them. `closed` counts the connections that each one gave up. */
+function pair(): { client: Network; server: Network; closed: { client: number; server: number } } {
+  const closed = { client: 0, server: 0 };
   const nets: Record<'client' | 'server', Network> = {
     client: new Network('client', (m) => connect(m, 'server')),
     server: new Network('server', (m) => connect(m, 'client')),
   };
   const connect = (m: NetToKernel, to: 'client' | 'server') => {
-    if (m.t === 'dial') nets[to].handle({ t: 'conn', id: m.id, port: m.port, from: to === 'server' ? 'client' : 'server', via: m.via });
+    const from = to === 'server' ? 'client' : 'server';
+    if (m.t === 'dial') nets[to].handle({ t: 'conn', id: m.id, port: m.port, from, via: m.via });
+    else closed[from]++;
   };
-  return nets;
+  return { ...nets, closed };
+}
+
+/** The timeout of the test is the limit. */
+async function until(done: () => boolean): Promise<void> {
+  while (!done()) await new Promise((resolve) => setImmediate(resolve));
+}
+
+/** A body of `size` bytes, made as it is read. */
+function made(size: number): ReadableStream<Uint8Array> {
+  let left = size;
+  return new ReadableStream<Uint8Array>(
+    {
+      pull(out) {
+        const n = Math.min(left, 1 << 16);
+        if (n === 0) return out.close();
+        left -= n;
+        out.enqueue(new Uint8Array(n).fill(7));
+      },
+    },
+    { highWaterMark: 0 },
+  );
 }
 
 /** Sends raw bytes to a server and returns everything it answers. */
@@ -188,6 +215,124 @@ test('a body that fails half way is not a complete answer', async (t) => {
     return new Response(body);
   });
   await assert.rejects(request(client, 'server', '/').then((r) => r.text()));
+});
+
+test('a file is sent as it is read, with its size and type', async () => {
+  const { client, server } = pair();
+  let read = 0;
+  const file = new Blob(Array(64).fill(new Uint8Array(WINDOW / 16)), { type: 'text/csv' });
+  file.stream = () =>
+    Blob.prototype.stream.call(file).pipeThrough(
+      new TransformStream({
+        transform(chunk, out) {
+          read += chunk.byteLength;
+          out.enqueue(chunk);
+        },
+      }),
+    );
+  serve(server, 8080, async (req) => {
+    const early = read;
+    const { length } = await req.bytes();
+    return Response.json([early < 2 * WINDOW, length, req.headers.get('content-length'), req.headers.get('content-type')]);
+  });
+  const send = async (headers = {}) => (await request(client, 'server', '/', { method: 'POST', body: file, headers })).json();
+  assert.deepEqual(await send(), [true, 4 * WINDOW, String(4 * WINDOW), 'text/csv']);
+  read = 0;
+  assert.deepEqual(await send({ 'content-type': 'text/plain' }), [true, 4 * WINDOW, String(4 * WINDOW), 'text/plain']);
+});
+
+test('an upload that fails says why', async () => {
+  const { client, server, closed } = pair();
+  serve(server, 8080, async (req) => new Response(await req.text().catch(() => 'cut')));
+  const lost = new Error('the file was deleted');
+  let first = true;
+  const body = new ReadableStream<Uint8Array>({
+    pull(out) {
+      if (!first) throw lost;
+      first = false;
+      out.enqueue(new Uint8Array(10));
+    },
+  });
+  await assert.rejects(request(client, 'server', '/', { method: 'POST', body }), (err) => err === lost);
+  assert.equal(closed.client, 1);
+});
+
+test('an abort is an AbortError in every phase', async () => {
+  const { client, server, closed } = pair();
+  serve(server, 8080, (req) => (req.url.pathname === '/never' ? new Promise(() => {}) : new Response(made(Number(req.url.pathname.slice(1))))));
+  const isAbort = { name: 'AbortError' };
+  await assert.rejects(request(client, 'server', '/1', { signal: AbortSignal.abort() }), isAbort);
+  const waiting = new AbortController();
+  setImmediate(() => waiting.abort());
+  await assert.rejects(request(client, 'server', '/never', { signal: waiting.signal }), isAbort);
+  const reading = new AbortController();
+  const half = await request(client, 'server', `/${3 * WINDOW}`, { signal: reading.signal });
+  reading.abort();
+  await assert.rejects(half.arrayBuffer(), isAbort);
+  const late = new AbortController();
+  const arrived = await request(client, 'server', '/200000', { signal: late.signal });
+  await until(() => closed.client === 3); // All of it is here, and nobody read it.
+  late.abort();
+  await assert.rejects(arrived.arrayBuffer(), isAbort);
+});
+
+test('nothing stays with a signal that outlives the request', async () => {
+  const { signal } = new AbortController();
+  const ask = async (answer: string, read: (res: Response) => Promise<unknown>) => {
+    const { client, server } = pair();
+    if (answer !== '') canned(server, answer);
+    await request(client, 'server', '/', { signal }).then(read, () => {});
+    assert.equal(getEventListeners(signal, 'abort').length, 0, JSON.stringify(answer));
+  };
+  await ask('HTTP/1.1 200 OK\r\nContent-Length: 2\r\n\r\nhi', (res) => res.text());
+  await ask('HTTP/1.1 200 OK\r\nContent-Length: 2\r\n\r\nhi', async (res) => res.body!.cancel());
+  await ask('HTTP/1.1 204 No Content\r\n\r\n', async () => {});
+  await ask('HTTP/1.1 200 OK\r\nContent-Length: 9\r\n\r\nhi', (res) => assert.rejects(res.text()));
+  await ask('nonsense\r\n\r\n', async () => {});
+  await ask('', async () => {}); // Nobody listens.
+});
+
+test('a body that fails closes the connection on both sides', async () => {
+  for (const answer of ['HTTP/1.1 200 OK\r\nContent-Length: 10\r\n\r\nshort', 'HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\n\r\nzz\r\n']) {
+    const { client, server, closed } = pair();
+    let writer: unknown = null;
+    server.listen(8080, async (c) => {
+      const s = new Stream(c);
+      await s.read();
+      await s.write(new TextEncoder().encode(answer));
+      // The first answer ends here. In the second the server has more to say than anybody will read.
+      if (answer.includes('zz')) await s.write(new Uint8Array(3 * WINDOW)).catch((err: unknown) => (writer = err));
+      s.close();
+    });
+    await assert.rejects(request(client, 'server', '/').then((r) => r.text()));
+    await until(() => closed.client === 1 && closed.server === 1);
+    if (answer.includes('zz')) assert.ok(writer instanceof ConnReset, String(writer));
+  }
+});
+
+test('answers whose body nobody reads do not hold on to the connection', async () => {
+  const { client, server, closed } = pair();
+  serve(server, 8080, (req) => new Response(req.url.pathname === '/empty' ? null : made(100_000)));
+  const kept: Response[] = [];
+  for (let i = 0; i < 10; i++) kept.push(await request(client, 'server', i % 2 === 0 ? '/empty' : '/data'));
+  await until(() => closed.client === 10);
+  assert.equal((await kept[1]!.arrayBuffer()).byteLength, 100_000, 'what arrived can still be read');
+});
+
+test('an answer larger than the window is given up when the program drops it, and not before', async () => {
+  setFlagsFromString('--expose-gc');
+  const gc = runInNewContext('gc') as () => void;
+  const { client, server, closed } = pair();
+  serve(server, 8080, () => new Response(made(3 * WINDOW)));
+  // As long as a page: it must not keep the answers either.
+  const { signal } = new AbortController();
+  const kept = await request(client, 'server', '/', { signal });
+  for (let i = 0; i < 5; i++) assert.ok((await request(client, 'server', '/', { signal })).ok);
+  await until(() => {
+    gc();
+    return closed.client === 5 && closed.server === 5;
+  });
+  assert.equal((await kept.arrayBuffer()).byteLength, 3 * WINDOW);
 });
 
 test('requests that cannot be written are refused before the network', async () => {
