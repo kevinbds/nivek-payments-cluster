@@ -5,6 +5,7 @@ import logging
 import re
 import unittest
 
+from antifraud import http
 from antifraud.http import Request, Response, serve
 from antifraud.telemetry import QUEUE, Telemetry, parse_traceparent
 from tests.support import free_port, until
@@ -85,6 +86,27 @@ class TelemetryTest(unittest.IsolatedAsyncioTestCase):
                 pass
             await t.flush()
             self.assertEqual(len(t._spans), left, status)
+
+    async def test_an_answer_that_is_not_http(self) -> None:
+        logging.disable(logging.CRITICAL)
+        self.addCleanup(logging.disable, logging.NOTSET)
+        answer = b""
+
+        async def connected(reader: asyncio.StreamReader, writer: asyncio.StreamWriter) -> None:
+            _, headers = await http._head(reader)
+            await http._body(reader, headers)
+            writer.write(answer + b"\r\n\r\n")
+            writer.close()
+
+        server = await asyncio.start_server(connected, "127.0.0.1", 0)
+        self.addCleanup(server.close)
+        t = Telemetry("s", "i", "v", f"http://127.0.0.1:{server.sockets[0].getsockname()[1]}")
+        with t.span("a"):
+            pass
+        for answer, left in ((b"garbage", 1), (b"HTTP/1.1", 1), (b"HTTP/1.1 ok", 1), (b"SSH-2.0 200", 1), (b"HTTP/1.1 200", 0)):
+            with self.subTest(answer):
+                await t.flush()
+                self.assertEqual(len(t._spans), left)
 
     async def test_without_an_endpoint_nothing_piles_up(self) -> None:
         t = Telemetry("s", "i", "v", None)

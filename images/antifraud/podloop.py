@@ -207,7 +207,8 @@ def install(net: Any) -> None:
 
     async def create_connection(factory: Callable[[], asyncio.Protocol], host: str, port: int, **options: Any):
         if options.get("ssl"):
-            raise NotImplementedError("the pod network has no TLS")
+            # An OSError, like every other reason not to get a connection.
+            raise ConnectionError("the pod network has no TLS")
         dialing = net.dial(host, port)
         try:
             conn = await dialing

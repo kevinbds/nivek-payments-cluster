@@ -99,17 +99,22 @@ async def _exchange(app: App, reader: asyncio.StreamReader, writer: asyncio.Stre
 async def post(url: str, body: bytes, content_type: str) -> int:
     """Sends the body over a new connection and returns the status."""
     parts = urlsplit(url)
-    reader, writer = await asyncio.open_connection(parts.hostname, parts.port or 80)
+    secure = parts.scheme == "https"
+    reader, writer = await asyncio.open_connection(parts.hostname, parts.port or (443 if secure else 80), ssl=secure or None)
     try:
         head = f"POST {parts.path} HTTP/1.1\r\nhost: {parts.netloc}\r\ncontent-type: {content_type}\r\ncontent-length: {len(body)}\r\nconnection: close\r\n\r\n"
         writer.write(head.encode() + body)
         await writer.drain()
         start, _ = await _head(reader)
+        status = re.fullmatch(r"HTTP/1\.[01] ([1-5][0-9][0-9])( .*)?", start)
+        if not status:
+            raise BadMessage("bad status line")
         # Reading to the end tells the server that nothing was lost.
         await reader.read()
-        return int(start.split(" ", 2)[1])
+        return int(status[1])
     finally:
-        writer.close()
+        # After a failure close() would keep the body until the other side has read it.
+        writer.transport.abort()
 
 
 async def _head(reader: asyncio.StreamReader) -> tuple[str, dict[str, str]]:

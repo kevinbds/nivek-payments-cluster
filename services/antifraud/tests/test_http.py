@@ -114,6 +114,39 @@ class HttpTest(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(await post(f"http://127.0.0.1:{self.port}/v1/traces", b"x" * 100_000, "application/x-protobuf"), 200)
         self.assertEqual((self.seen[0].path, len(self.seen[0].body)), ("/v1/traces", 100_000))
 
+    async def test_post_drops_what_nobody_reads(self) -> None:
+        gave_up, read = asyncio.Event(), asyncio.get_running_loop().create_future()
+
+        async def connected(reader: asyncio.StreamReader, writer: asyncio.StreamWriter) -> None:
+            await gave_up.wait()
+            try:
+                read.set_result(len(await reader.read()))
+            except ConnectionResetError:
+                read.set_result(0)
+            writer.close()
+
+        server = await asyncio.start_server(connected, "127.0.0.1", 0)
+        self.addCleanup(server.close)
+        size = 16 << 20
+        with self.assertRaises(TimeoutError):
+            async with asyncio.timeout(0.2):
+                await post(f"http://127.0.0.1:{server.sockets[0].getsockname()[1]}/", b"x" * size, "text/plain")
+        gave_up.set()
+        self.assertLess(await asyncio.wait_for(read, 5), size)
+
+    async def test_post_to_https_is_never_in_clear(self) -> None:
+        first = asyncio.get_running_loop().create_future()
+
+        async def connected(reader: asyncio.StreamReader, writer: asyncio.StreamWriter) -> None:
+            first.set_result(await reader.readexactly(1))
+            writer.close()
+
+        server = await asyncio.start_server(connected, "127.0.0.1", 0)
+        self.addCleanup(server.close)
+        with self.assertRaises(OSError):
+            await post(f"https://127.0.0.1:{server.sockets[0].getsockname()[1]}/v1/traces", b"secret", "application/x-protobuf")
+        self.assertEqual(await first, b"\x16", "the start of a TLS handshake")
+
 
 class BodyTest(unittest.TestCase):
     def test_the_work_for_tiny_chunks_grows_with_the_body(self) -> None:
