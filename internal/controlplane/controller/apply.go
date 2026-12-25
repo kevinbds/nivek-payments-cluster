@@ -123,6 +123,9 @@ func (a *applier) deployment(o manifest.Object, v *manifest.Deployment) string {
 	if v.ScaleToZero() && old == nil {
 		replicas = 0
 	}
+	if v.Spec.Template.Claim() != "" {
+		replicas = min(replicas, 1) // the current number is from before the volume
+	}
 	d.Spec.Replicas = &replicas
 	return put(&a.t.Deployments, o.Name, d, func(old *store.Deployment) bool {
 		if !same(old.Spec, d.Spec) {

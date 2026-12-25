@@ -87,6 +87,9 @@ func (c *Cluster) autoscale(ctx context.Context, name string) (time.Duration, er
 		active.Status, active.Reason, active.Message = false, "FailedGetScale", "deployment "+a.Spec.ScaleTargetRef.Name+" not found"
 	case d.Replicas() == 0:
 		active.Status, active.Reason, active.Message = false, "ScalingDisabled", "the deployment is at zero replicas"
+	case d.Spec.Template.Claim() != "":
+		// Apply refuses this, but a rollback can bring the volume back.
+		active.Status, active.Reason, active.Message = false, "ScalingDisabled", "the deployment has a persistentVolumeClaim: "+manifest.OneWriter
 	default:
 		labels := a.Spec.Metrics[0].External.Metric.Selector.MatchLabels
 		limited, cancel := context.WithTimeout(ctx, c.Config.AutoscalerPeriod)

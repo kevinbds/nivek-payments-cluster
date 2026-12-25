@@ -51,6 +51,9 @@ type Rollout struct {
 	FewestOld     int       `json:"fewestOld"`
 	// FailedHash is the revision that was abandoned by the last rollback.
 	FailedHash string `json:"failedHash,omitempty"`
+	// RolledBackTo is the current revision when a rollback chose it, and not a
+	// manifest.
+	RolledBackTo string `json:"rolledBackTo,omitempty"`
 }
 
 // Condition types of a Deployment and of an Autoscaler.
@@ -92,8 +95,9 @@ type ReplicaSet struct {
 	Replicas   int                   `json:"replicas"`
 	Template   *manifest.PodTemplate `json:"template"`
 	CreatedAt  time.Time             `json:"createdAt"`
-	// Proven is set when all replicas of the revision were available. Only a
-	// proven revision is a target for a rollback.
+	// Proven is set when all replicas of the revision were available, the last
+	// time a manifest asked for it. Only a proven revision is a target for a
+	// rollback.
 	Proven bool `json:"proven"`
 }
 

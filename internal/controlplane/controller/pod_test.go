@@ -1,6 +1,7 @@
 package controller
 
 import (
+	"context"
 	"errors"
 	"slices"
 	"strings"
@@ -325,12 +326,52 @@ func TestVolumeHasOnePodAtATime(t *testing.T) {
 	})
 }
 
+const claimYAML = "apiVersion: v1\nkind: PersistentVolumeClaim\nmetadata: {name: data}\nspec: {accessModes: [ReadWriteOnce], resources: {requests: {storage: 1Gi}}}\n---"
+
+// A Deployment gets a volume while it has three replicas, once from a file that
+// leaves the number out and once from a rollback.
+func TestNewVolumeLeavesOnePod(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		c := newCluster(t, Config{})
+		c.apply(options{replicas: 3}.yaml())
+		c.after(time.Second)
+		with := options{version: "v2", volume: "data", strategy: "{type: Recreate}"}
+		c.apply(claimYAML + strings.Replace(with.yaml(), "  replicas: 0\n", "", 1))
+		c.after(10 * time.Second)
+		if d := c.deployment("web"); d.Replicas() != 1 || !c.onlyPod().Ready || !d.Status.Rollout.Complete {
+			t.Errorf("%d replicas, rollout %+v", d.Replicas(), d.Status.Rollout)
+		}
+	})
+	synctest.Test(t, func(t *testing.T) {
+		c := newCluster(t, Config{})
+		c.fake.health = func(spec host.Spec, _ string) int {
+			if spec.Env["VERSION"] == "bad" {
+				return 503
+			}
+			return 200
+		}
+		c.Pending = func(context.Context, string, string) (int64, error) { return 1000, nil }
+		const deadline = "  progressDeadlineSeconds: 60"
+		c.apply(claimYAML + options{replicas: 1, volume: "data", strategy: "{type: Recreate}", extra: deadline}.yaml())
+		c.after(10 * time.Second)
+		c.apply(options{version: "bad", replicas: 3, extra: deadline}.yaml())
+		c.apply(autoscalerYAML)
+		c.after(3 * time.Minute)
+		d := c.deployment("web")
+		if d.Spec.Template.Claim() != "data" || d.Spec.Strategy.Type != manifest.Recreate || d.Replicas() != 1 || !d.Status.Rollout.Complete {
+			t.Errorf("claim %q, strategy %+v, %d replicas, rollout %+v", d.Spec.Template.Claim(), d.Spec.Strategy, d.Replicas(), d.Status.Rollout)
+		}
+		if p := c.onlyPod(); !p.Ready || p.Template.Claim() != "data" {
+			t.Errorf("pod %+v", p)
+		}
+	})
+}
+
 // The rules about files are in package manifest; these are about the objects
 // that are already in the cluster.
 func TestVolumeHasOneWriter(t *testing.T) {
 	synctest.Test(t, func(t *testing.T) {
 		c := newCluster(t, Config{})
-		const claim = "apiVersion: v1\nkind: PersistentVolumeClaim\nmetadata: {name: data}\nspec: {accessModes: [ReadWriteOnce], resources: {requests: {storage: 1Gi}}}\n---"
 		const autoscaler = `
 apiVersion: autoscaling/v2
 kind: HorizontalPodAutoscaler
@@ -355,7 +396,7 @@ spec:
 				t.Errorf("got %v", err)
 			}
 		}
-		c.apply(claim + with.yaml())
+		c.apply(claimYAML + with.yaml())
 		refused(autoscaler, "HorizontalPodAutoscaler/store", "spec.scaleTargetRef.name")
 		for _, n := range []int{0, 2} {
 			if err := c.Scale("store", n); err == nil || !strings.Contains(err.Error(), manifest.OneWriter) {

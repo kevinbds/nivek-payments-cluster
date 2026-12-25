@@ -145,8 +145,11 @@ func (r *rollout) findCurrent() {
 		r.t.ReplicaSets.Put(rs.Name, rs)
 		r.current = rs
 	case r.current.Revision < last:
-		// An old template came back: it is the newest revision now.
-		r.t.ReplicaSets.Modify(r.current.Name, func(rs *store.ReplicaSet) { rs.Revision = last + 1 })
+		// An old template came back: it is the newest revision now. That it
+		// worked once does not count when it comes from a manifest.
+		r.t.ReplicaSets.Modify(r.current.Name, func(rs *store.ReplicaSet) {
+			rs.Revision, rs.Proven = last+1, rs.Proven && r.d.Status.Rollout.RolledBackTo == rs.Hash
+		})
 	}
 	r.load()
 }
@@ -215,10 +218,13 @@ func (r *rollout) occupied() (n int) {
 	return n
 }
 
+// limits of a rolling update. With Recreate every replica must be available.
 func (r *rollout) limits() (surge, unavailable int) {
-	if u := r.d.Spec.Strategy.RollingUpdate; u != nil {
-		surge, unavailable = u.MaxSurge.Of(r.d.Replicas(), true), u.MaxUnavailable.Of(r.d.Replicas(), false)
+	u := r.d.Spec.Strategy.RollingUpdate
+	if u == nil {
+		return 0, 0
 	}
+	surge, unavailable = u.MaxSurge.Of(r.d.Replicas(), true), u.MaxUnavailable.Of(r.d.Replicas(), false)
 	if surge == 0 && unavailable == 0 {
 		unavailable = 1 // percentages of a small number can round to nothing
 	}
@@ -286,7 +292,11 @@ func (r *rollout) follow() {
 	available := r.pods[r.current.Name].available
 	p := r.d.Status.Rollout
 	if p.Hash != r.current.Hash {
-		p = store.Rollout{Hash: r.current.Hash, ProgressAt: r.now, FewestOld: oldPods, FailedHash: p.FailedHash}
+		next := store.Rollout{Hash: r.current.Hash, ProgressAt: r.now, FewestOld: oldPods, FailedHash: p.FailedHash}
+		if p.RolledBackTo == next.Hash {
+			next.RolledBackTo = next.Hash
+		}
+		p = next
 	}
 	p.Revision = r.current.Revision
 	done := r.current.Replicas == r.d.Replicas() && available >= r.d.Replicas() && oldPods == 0
@@ -318,7 +328,11 @@ func (r *rollout) follow() {
 	r.modify(func(d *store.Deployment) { d.Status.Rollout = p })
 	if expired {
 		r.say(journal.Warning, "ProgressDeadlineExceeded", r.object, "Revision %d (%s) made no progress in %s", p.Revision, p.Hash, deadline)
-		r.rollBack()
+		// The revision of a rollback worked before, so the cause is somewhere
+		// else and an even older one would not help.
+		if p.RolledBackTo == "" {
+			r.rollBack()
+		}
 	}
 }
 
@@ -338,8 +352,13 @@ func (r *rollout) rollBack() {
 	failed := r.current.Hash
 	r.modify(func(d *store.Deployment) {
 		d.Spec.Template = *target.Template
+		if target.Template.Claim() != "" {
+			// The failed revision may have had no volume, and then other rules.
+			replicas := min(d.Replicas(), 1)
+			d.Spec.Strategy, d.Spec.Replicas, d.OnDemand = manifest.DeploymentStrategy{Type: manifest.Recreate}, &replicas, 1
+		}
 		d.Generation++
-		d.Status.Rollout.FailedHash = failed
+		d.Status.Rollout.FailedHash, d.Status.Rollout.RolledBackTo = failed, target.Hash
 	})
 }
 

@@ -162,6 +162,106 @@ func TestBrokenRevisionKeepsTheOldOneAndRollsBack(t *testing.T) {
 	})
 }
 
+// With a dependency down no revision becomes ready, and that is no reason to
+// leave the last one that worked.
+func TestOutageRollsBackOnlyOnce(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		c := newCluster(t, Config{})
+		var outage atomic.Bool
+		c.fake.health = func(host.Spec, string) int {
+			if outage.Load() {
+				return 503
+			}
+			return 200
+		}
+		o := options{replicas: 2, extra: "  progressDeadlineSeconds: 60"}
+		for _, o.version = range []string{"v1", "v2", "v3"} {
+			c.apply(o.yaml())
+			c.after(10 * time.Second)
+		}
+		outage.Store(true)
+		o.version = "v4"
+		c.apply(o.yaml())
+		c.after(10 * time.Minute)
+		d := c.deployment("web")
+		if v := d.Spec.Template.Container().Env[0].Value; v != "v3" || c.count("RolledBack") != 1 {
+			t.Errorf("on %s after %d rollbacks", v, c.count("RolledBack"))
+		}
+		if r := d.Status.Rollout; !r.Expired || r.RolledBackTo != r.Hash || c.count("ProgressDeadlineExceeded") != 2 {
+			t.Errorf("the rollback must be reported too: %+v", r)
+		}
+		outage.Store(false)
+		c.after(10 * time.Second)
+		if v := versions(c.pods()); v["v3"] != 2 || len(v) != 1 || !c.deployment("web").Status.Rollout.Complete {
+			t.Errorf("after the outage: %v", v)
+		}
+	})
+}
+
+// What a person applies can always be rolled back, also when it worked once and
+// also after other rollbacks.
+func TestEveryAppliedRevisionCanRollBack(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		c := newCluster(t, Config{})
+		var broken sync.Map
+		c.fake.health = func(spec host.Spec, _ string) int {
+			if _, bad := broken.Load(spec.Env["VERSION"]); bad {
+				return 503
+			}
+			return 200
+		}
+		o := options{replicas: 1, strategy: "{type: Recreate}", extra: "  progressDeadlineSeconds: 60"}
+		apply := func(version string, wait time.Duration) {
+			t.Helper()
+			o.version = version
+			c.apply(o.yaml())
+			c.after(wait)
+		}
+		apply("v1", 10*time.Second)
+		apply("v2", 10*time.Second)
+		broken.Store("v1", true)
+		apply("v1", 90*time.Second)
+		if v := versions(c.pods()); v["v2"] != 1 || c.count("RolledBack") != 1 {
+			t.Fatalf("v1 worked before and does not now: %v, %d rollbacks", v, c.count("RolledBack"))
+		}
+		broken.Store("v3", true)
+		apply("v1", 30*time.Second) // replaced before its deadline
+		apply("v3", 90*time.Second)
+		if v := versions(c.pods()); v["v2"] != 1 || c.count("RolledBack") != 2 {
+			t.Errorf("a new revision after the one that failed: %v, %d rollbacks", v, c.count("RolledBack"))
+		}
+	})
+}
+
+func TestAvailableNeedsAPodWithAnyStrategy(t *testing.T) {
+	for _, strategy := range []string{"{type: Recreate}", "{type: RollingUpdate, rollingUpdate: {maxSurge: 1, maxUnavailable: 0}}"} {
+		synctest.Test(t, func(t *testing.T) {
+			c := newCluster(t, Config{})
+			var ready atomic.Bool
+			c.fake.health = func(host.Spec, string) int {
+				if ready.Load() {
+					return 200
+				}
+				return 503
+			}
+			available := func() store.Condition {
+				list := c.deployment("web").Status.Conditions
+				return list[slices.IndexFunc(list, func(x store.Condition) bool { return x.Type == store.Available })]
+			}
+			c.apply(options{replicas: 1, strategy: strategy}.yaml())
+			c.after(5 * time.Second)
+			if a := available(); a.Status || a.Reason != "MinimumReplicasUnavailable" {
+				t.Errorf("%s without a ready pod: %+v", strategy, a)
+			}
+			ready.Store(true)
+			c.after(5 * time.Second)
+			if a := available(); !a.Status {
+				t.Errorf("%s with a ready pod: %+v", strategy, a)
+			}
+		})
+	}
+}
+
 // A pod that becomes ready and dies again and again is not progress.
 func TestFlappingRevisionStillMeetsTheDeadline(t *testing.T) {
 	synctest.Test(t, func(t *testing.T) {

@@ -164,7 +164,8 @@ enforce them. The same files must apply to a real k3s, so browser-only choices g
 `deploy/base/*.yaml` alone. The image name is the same on both sides; on Linux it is a container with the same code. Images in Python and
 JavaScript keep their logic apart from the transport, because there they use ordinary sockets.
 
-- A rollout past its progress deadline goes back to the last revision that worked. Kubernetes only reports it.
+- A rollout past its progress deadline goes back to the last revision that worked. Kubernetes only reports it. A rollback
+  that misses its deadline too is only reported: the cause is then outside the revision.
 - The limits of all pods together must fit `CLUSTER_MEMORY_MIB` (2560). A pod that does not fit waits.
 - A Deployment with a volume has one replica, the strategy `Recreate` and no autoscaler. Anything else is refused.
 - `nats_consumer_pending` is what is waiting plus what was delivered and not acked (`num_pending + num_ack_pending`). Without the
