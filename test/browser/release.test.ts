@@ -64,6 +64,7 @@ describe('a release', () => {
         return ['.go', '.py'].every((language) => found.some((s) => s.file.endsWith(language))) && found;
       });
     });
+    assert.equal(await b.page.evaluate(() => crossOriginIsolated), false, 'as on a host that sends no special headers');
     const listed = await b.page.evaluate(async () => (await (await fetch('/cluster/source/index.json')).json()) as string[]);
     for (const { file, line } of spans) {
       assert.ok(listed.includes(file), `${file} is not in source/`);

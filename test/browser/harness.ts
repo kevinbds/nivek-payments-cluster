@@ -189,11 +189,9 @@ const PAGE = `<!doctype html>
 
 const TYPES: Record<string, string> = { '.js': 'text/javascript', '.mjs': 'text/javascript', '.json': 'application/json', '.wasm': 'application/wasm' };
 
+/** No special headers, because the cluster must run from any static host. */
 async function serveFiles(folder: string): Promise<Server> {
   const server = createServer(async (req, res) => {
-    // What SharedArrayBuffer and precise clocks need. Some images depend on it.
-    res.setHeader('cross-origin-opener-policy', 'same-origin');
-    res.setHeader('cross-origin-embedder-policy', 'require-corp');
     const { pathname } = new URL(req.url ?? '/', 'http://localhost');
     if (pathname === '/') return res.setHeader('content-type', 'text/html').end(PAGE);
     const file = path.join(folder, path.normalize(pathname.replace('/cluster/', '/')));
