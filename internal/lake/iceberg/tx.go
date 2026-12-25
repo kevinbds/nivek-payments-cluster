@@ -305,7 +305,8 @@ func (tx *Tx) snapshot(id int64, op string, list []manifest, plus, minus []DataF
 	s := Snapshot{ID: id, Sequence: tx.Meta.LastSequence, TimestampMS: tx.now(), Summary: map[string]string{}, SchemaID: tx.Meta.CurrentSchemaID}
 	total := func(key string) int64 { return 0 }
 	if base != nil {
-		s.Parent = &base.ID
+		parent := base.ID // a pointer into base would keep that whole version in memory
+		s.Parent = &parent
 		for k, v := range base.Summary {
 			if strings.HasPrefix(k, inherited) {
 				s.Summary[k] = v

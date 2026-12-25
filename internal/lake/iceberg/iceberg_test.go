@@ -16,6 +16,7 @@ import (
 	"sync/atomic"
 	"testing"
 	"time"
+	"weak"
 
 	"github.com/kevinbds/nivek-payments-cluster/internal/lake/laketest"
 	"github.com/kevinbds/nivek-payments-cluster/internal/lake/parquet"
@@ -464,6 +465,19 @@ func TestLargeTable(t *testing.T) {
 		t.Errorf("%d files are missing", len(want))
 	}
 	t.Logf("%d MiB for the largest commit, %d manifests", most>>20, len(list))
+}
+
+// A version that points into the one before it keeps all of them in memory.
+func TestOldVersionsAreFreed(t *testing.T) {
+	tb := create(t, catalog(laketest.Store(t, nil)))
+	appendRows(t, tb, 0, 1, day0)
+	old := weak.Make(&tb.Metadata().Snapshots[0])
+	appendRows(t, tb, 1, 1, day0)
+	runtime.GC()
+	if old.Value() != nil {
+		t.Error("the version before the current one is still in memory")
+	}
+	runtime.KeepAlive(tb)
 }
 
 // A manifest with fewer entries than its list says is damaged. Copying what is
