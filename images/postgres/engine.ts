@@ -79,6 +79,8 @@ export class Engine {
       startParams: ['--single', '-O', '-j', ...Object.entries({ ...settings, ...overrides }).flatMap(([k, v]) => ['-c', `${k}=${v}`])],
       // The data directory always exists, but PGlite downloads initdb anyway unless it gets a module.
       ...(assets && { pgliteWasmModule: assets.wasm, fsBundle: assets.bundle, initdbWasmModule: new WebAssembly.Module(EMPTY_MODULE) }),
+    }).catch((err: unknown) => {
+      throw new EngineCrash(err, said);
     });
     const engine = new Engine(db, [], said);
     engine.#watch();

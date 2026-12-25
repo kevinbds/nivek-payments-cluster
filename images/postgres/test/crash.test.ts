@@ -135,4 +135,8 @@ test('a crash is reported with its cause and the last words of Postgres', async 
   const crash = new EngineCrash('Program terminated with exit(99); LOG:  invalid message length');
   await assert.rejects(engine.run(message('S', new Uint8Array(10_001))), { name: crash.name, message: crash.message });
   await engine.close();
+
+  // Also when it cannot even start.
+  data.truncate('/global/pg_control');
+  await assert.rejects(Engine.start(data), { name: 'EngineCrash', message: /global\/pg_control/ });
 });
