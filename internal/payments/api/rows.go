@@ -10,13 +10,16 @@ import (
 	"slices"
 	"strconv"
 	"strings"
+	"unicode"
 
 	"github.com/kevinbds/nivek-payments-cluster/internal/payments"
 	"github.com/kevinbds/nivek-payments-cluster/internal/payments/httpjson"
 )
 
-// maxLine is the longest row accepted, and all the memory a row can take.
-const maxLine = 16 << 10
+const (
+	maxLine = 16 << 10 // longest row accepted, and all the memory a row can take
+	maxName = 200      // bytes of the name of an unknown field that its error repeats
+)
 
 // lines splits a stream in lines without ever holding more than one. A line
 // that is too long is skipped, not accumulated.
@@ -132,7 +135,22 @@ func validated(o order) (order, []fieldError) {
 func describe(errs []fieldError) string {
 	parts := make([]string, len(errs))
 	for i, e := range errs {
-		parts[i] = strings.TrimSpace(e.Field + " " + e.Detail)
+		parts[i] = strings.TrimSpace(short(e.Field) + " " + e.Detail)
 	}
 	return strings.Join(parts, "; ")
+}
+
+// short makes the name of an unknown field fit to be stored. It comes from the
+// file: it may be as long as a row, or have a NUL, which Postgres refuses.
+func short(name string) string {
+	name = strings.Map(func(r rune) rune {
+		if unicode.IsControl(r) {
+			return unicode.ReplacementChar
+		}
+		return r
+	}, name)
+	if len(name) > maxName {
+		name = strings.ToValidUTF8(name[:maxName], "") + "..."
+	}
+	return name
 }

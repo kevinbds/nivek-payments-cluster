@@ -15,6 +15,7 @@ import (
 	"sync"
 	"testing"
 	"time"
+	"unicode/utf8"
 
 	"github.com/jackc/pgx/v5/pgxpool"
 	"github.com/kevinbds/nivek-payments-cluster/db"
@@ -414,6 +415,22 @@ func TestImportWithBadRows(t *testing.T) {
 	}
 	if n := f.count("select count(*) from payments.payments"); n != 4 {
 		t.Fatalf("%d payments", n)
+	}
+
+	// The error repeats the name of an unknown field, whatever is in it.
+	lines = `{"a\u0000b":1}` + "\n{\"" + strings.Repeat("é", 5000) + "\":1}\n{}\n" + body("caio", 9)
+	f.call("POST", "/v1/payments:import", "file-4", "application/x-ndjson", strings.NewReader(lines)).decode(t, &p)
+	if p.Status != "done" || p.Accepted != 1 || p.Rejected != 3 || len(p.Errors) != 3 {
+		t.Fatalf("names nobody expects: %+v", p)
+	}
+	if d := p.Errors[0].Detail; d != "a\ufffdb unknown object member name" {
+		t.Errorf("a NUL in a name: %q", d)
+	}
+	if d := p.Errors[1].Detail; len(d) > 300 || !utf8.ValidString(d) || !strings.HasSuffix(d, "é... unknown object member name") {
+		t.Errorf("a long name: %d bytes, %q", len(d), d)
+	}
+	if d := p.Errors[2].Detail; !strings.HasPrefix(d, "merchant_id must") || !strings.HasSuffix(d, "method must be card, pix or boleto") {
+		t.Errorf("everything missing: %q", d)
 	}
 	for _, header := range []string{"amount,shoe_size\n", "amount,amount\n", "amount\n", ""} {
 		if r := f.call("POST", "/v1/payments:import", "file-3", "text/csv", strings.NewReader(header)); r.status != 400 {
