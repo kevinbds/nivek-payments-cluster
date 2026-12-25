@@ -310,8 +310,14 @@ func TestBadRequests(t *testing.T) {
 		}
 	}
 	for path, status := range map[string]int{"/v1/nothing": 404, "/v1/payments/x": 404, "/v1/payments/00000000-0000-0000-0000-000000000000": 404,
-		"/v1/payments?limit=0": 400, "/v1/payments?cursor=x": 400, "/v1/payments?status=x": 400, "/v1/imports/x": 404, "/v1/dead-letters": 503} {
-		if r := f.get(path); r.status != status || r.header.Get("Content-Type") != "application/problem+json" {
+		"/v1/payments?limit=0": 400, "/v1/payments?cursor=x": 400, "/v1/payments?status=x": 400, "/v1/imports/x": 404, "/v1/dead-letters": 503,
+		"/v1/imports/x/errors": 404, "/v1/accounts?kind=nope": 400, "/v1/%ff": 404,
+		"/v1/payments?merchant_id=%00": 400, "/v1/payments?customer_id=%ff": 400, "/v1/accounts?cursor=%00": 400, "/v1/accounts?kind=%00": 400,
+		"/v1/imports/%00": 400, "/v1/imports/%00/errors": 400} {
+		r := f.get(path)
+		var p struct{ Status int }
+		r.decode(t, &p)
+		if r.status != status || p.Status != status || r.header.Get("Content-Type") != "application/problem+json" {
 			t.Errorf("%s: %d %s", path, r.status, r.body)
 		}
 	}
@@ -320,6 +326,29 @@ func TestBadRequests(t *testing.T) {
 	}
 	if n := f.count("select count(*) from payments.payments"); n != 0 {
 		t.Fatalf("%d payments came out of bad requests", n)
+	}
+}
+
+// The metrics take the status from the answer, also when nobody reads it.
+func TestTheClientLeavesBeforeTheAnswer(t *testing.T) {
+	f := start(t)
+	tx, err := f.pool.Begin(t.Context())
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer func() { _ = tx.Rollback(context.Background()) }()
+	if _, err := tx.Exec(t.Context(), "lock table payments.idempotency_keys in access exclusive mode"); err != nil {
+		t.Fatal(err)
+	}
+	ctx, leave := context.WithTimeout(t.Context(), 100*time.Millisecond)
+	defer leave()
+	req := httptest.NewRequestWithContext(ctx, "POST", "/v1/payments", strings.NewReader(body("ana", 100)))
+	req.Header.Set("Idempotency-Key", "k")
+	req.Header.Set("Content-Type", "application/json")
+	w := httptest.NewRecorder()
+	f.api.Handler().ServeHTTP(w, req)
+	if w.Code != clientLeft {
+		t.Fatalf("%d %s", w.Code, w.Body)
 	}
 }
 
@@ -523,6 +552,9 @@ func TestImportContinuesAfterTheConnectionDrops(t *testing.T) {
 	}
 	if n := f.count("select count(*) from payments.payments"); n != total {
 		t.Fatalf("%d payments", n)
+	}
+	if r := f.get("/v1/imports/big/errors"); r.status != http.StatusOK {
+		t.Fatalf("an import without errors: %d %s", r.status, r.body)
 	}
 }
 

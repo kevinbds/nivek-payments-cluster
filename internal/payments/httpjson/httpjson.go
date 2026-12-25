@@ -31,8 +31,9 @@ type problem struct {
 func Fail(w http.ResponseWriter, r *http.Request, status int, kind, detail string, fields ...FieldError) {
 	w.Header().Set("Content-Type", "application/problem+json")
 	w.WriteHeader(status)
+	// The path may have bytes that are not UTF-8, which JSON cannot hold.
 	_ = json.MarshalWrite(w, problem{Type: "urn:payments-cluster:problem:" + kind, Title: http.StatusText(status), Status: status,
-		Detail: detail, Instance: r.URL.Path, Errors: fields})
+		Detail: detail, Instance: r.URL.Path, Errors: fields}, jsontext.AllowInvalidUTF8(true))
 }
 
 // Answer writes v as JSON.

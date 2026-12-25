@@ -392,6 +392,18 @@ func (s *Server) listImportErrors(w http.ResponseWriter, r *http.Request) {
 		broken(w, r, err)
 		return
 	}
+	if len(errs) == 0 && q.cursor == "" {
+		// No errors, or no import.
+		var exists bool
+		if err := s.pool.QueryRow(r.Context(), "select exists (select from payments.imports where id = $1)", r.PathValue("id")).Scan(&exists); err != nil {
+			broken(w, r, err)
+			return
+		}
+		if !exists {
+			fail(w, r, http.StatusNotFound, "not-found", "There is no import with this id.")
+			return
+		}
+	}
 	errs, more := cut(errs, q.limit)
 	next := ""
 	if more {

@@ -126,6 +126,8 @@ func (s *Server) getPayment(w http.ResponseWriter, r *http.Request) {
 	}{p, history})
 }
 
+var accountKinds = []string{"customer", "merchant", "fees", "cash"}
+
 type account struct {
 	ID        string    `json:"id"`
 	Kind      string    `json:"kind"`
@@ -141,8 +143,13 @@ func (s *Server) listAccounts(w http.ResponseWriter, r *http.Request) {
 	if !ok {
 		return
 	}
+	kind := r.URL.Query().Get("kind")
+	if kind != "" && !slices.Contains(accountKinds, kind) {
+		fail(w, r, http.StatusBadRequest, "bad-query", "There is no such kind.")
+		return
+	}
 	rows, err := s.pool.Query(r.Context(), `select id, kind, owner, currency, balance, version, updated_at from ledger.accounts
-		where id > $1 and ($2::text = '' or kind = $2) order by id limit $3`, p.cursor, r.URL.Query().Get("kind"), p.limit+1)
+		where id > $1 and ($2::text = '' or kind = $2) order by id limit $3`, p.cursor, kind, p.limit+1)
 	if err != nil {
 		broken(w, r, err)
 		return
