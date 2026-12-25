@@ -47,11 +47,12 @@ func (a Attrs) Get(key string) any {
 	return nil
 }
 
-// String returns the first of the keys that holds a non-empty string.
+// String returns the first of the keys that holds a non-empty string, cut like a
+// name: what is looked up here ends in labels and on the service map.
 func (a Attrs) String(keys ...string) string {
 	for _, k := range keys {
 		if s, ok := a.Get(k).(string); ok && s != "" {
-			return s
+			return Cut(s, MaxName)
 		}
 	}
 	return ""

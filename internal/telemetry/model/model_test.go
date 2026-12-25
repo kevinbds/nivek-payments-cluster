@@ -86,6 +86,9 @@ func TestLongNamesAreCut(t *testing.T) {
 	if b, _ := s.Attributes[0].Value.([]byte); len(b) != maxValue || cap(b) > 2*maxValue {
 		t.Errorf("kept %d bytes in a slice of %d", len(b), cap(b))
 	}
+	if peer := (Attrs{{"server.address", long[:1_000]}}).String("server.address"); len(peer) > MaxName+16 {
+		t.Errorf("a name of %d bytes on the service map", len(peer))
+	}
 }
 
 func TestLogs(t *testing.T) {
