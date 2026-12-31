@@ -1,6 +1,6 @@
 // Messages between the kernel worker and what runs around it.
 
-import type { PodEvent, PodSpec } from './types.ts';
+import type { JsPodContext, PodEvent, PodSpec } from './types.ts';
 
 /** From any network participant: a pod or the page. */
 export type NetToKernel =
@@ -27,7 +27,7 @@ export type PodToKernel =
 
 export type KernelToPod =
   | KernelToNet
-  | { t: 'boot'; uid: string; spec: PodSpec; program: Program; host: boolean }
+  | { t: 'boot'; uid: string; spec: PodSpec; program: Program; host: boolean; scoring?: JsPodContext['scoring'] }
   | { t: 'stop' }
   | { t: 'created'; call: number; error?: string }
   | { t: 'event'; event: string };
@@ -46,13 +46,14 @@ export interface Download {
 
 export type PageToKernel =
   | NetToKernel
-  | { t: 'start'; uid: string; controlPlane: PodSpec }
+  | { t: 'start'; uid: string; controlPlane: PodSpec; scorePrefix?: string }
   | { t: 'kill'; call: number; pod: string }
   | { t: 'stop'; call: number; graceMs: number };
 
 export type KernelToPage =
   | KernelToNet
   | { t: 'ready' }
+  | { t: 'scoring'; port: MessagePort }
   | { t: 'failed'; error: string }
   | { t: 'done'; call: number; error?: string }
   | { t: 'event'; event: PodEvent };

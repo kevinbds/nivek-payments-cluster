@@ -106,6 +106,7 @@ class Kernel {
     const pod = this.#pods.get(name);
     return pod?.worker ? pod : undefined;
   });
+  scorePrefix?: string;
   #created = 0;
   #watcher: Pod | null = null;
   #restartDelay = RESTART_MIN;
@@ -147,7 +148,13 @@ class Kernel {
       this.#emit({ pod: spec.name, type: 'log', at: Date.now(), stream: 'stderr', line: e.message || 'the worker could not start' });
       this.#end(pod, 1, 'Error');
     };
-    pod.send({ t: 'boot', uid: pod.uid, spec, program, host: spec === this.#controlPlane });
+    let scoring;
+    if (spec.image === 'antifraud' && this.scorePrefix) {
+      const { port1, port2 } = new MessageChannel();
+      this.#page({ t: 'scoring', port: port1 }, [port1]);
+      scoring = { prefix: this.scorePrefix, port: port2 };
+    }
+    pod.send({ t: 'boot', uid: pod.uid, spec, program, host: spec === this.#controlPlane, scoring }, scoring ? [scoring.port] : []);
   }
 
   kill(name: string): void {
@@ -293,7 +300,7 @@ let kernel: Kernel | undefined;
 
 self.onmessage = ({ data: m }: MessageEvent<PageToKernel>) => {
   if (m.t === 'start') {
-    start(m.controlPlane).then(
+    start(m.controlPlane, m.scorePrefix).then(
       () => toPage({ t: 'ready' }),
       (err: unknown) => toPage({ t: 'failed', error: message(err) }),
     );
@@ -315,7 +322,7 @@ self.onmessage = ({ data: m }: MessageEvent<PageToKernel>) => {
 /** How long to wait for the lock: after a reload the workers of the old page take a moment to end. */
 const LOCK_PATIENCE = 10_000;
 
-async function start(controlPlane: PodSpec): Promise<void> {
+async function start(controlPlane: PodSpec, scorePrefix?: string): Promise<void> {
   // Volumes have one writer, so the origin runs one cluster at a time.
   await new Promise<void>((resolve, reject) => {
     navigator.locks
@@ -327,5 +334,6 @@ async function start(controlPlane: PodSpec): Promise<void> {
   });
   const images = await Images.open(new URL('.', import.meta.url).href);
   kernel = new Kernel(images, controlPlane, toPage);
+  kernel.scorePrefix = scorePrefix;
   await kernel.startControlPlane();
 }

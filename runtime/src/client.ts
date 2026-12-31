@@ -1,5 +1,6 @@
 // What a page uses to run a cluster.
 
+import { listenForScores } from './scoring.ts';
 import { request } from './http.ts';
 import { Network } from './net.ts';
 import type { KernelToPage, PageToKernel } from './protocol.ts';
@@ -7,7 +8,36 @@ import type { PodEvent, PodSpec } from './types.ts';
 
 export type { PodEvent, PodSpec } from './types.ts';
 
+export type RiskSignals = [number, number, number, number, number, number, number, number, number];
+
+export interface RiskResult {
+  score: number;
+  reasons: string[];
+  decision: 'approve' | 'decline';
+}
+
+export interface ScoreTask {
+  paymentId: string;
+  deviceId: string;
+  attemptId: string;
+  signals: RiskSignals;
+}
+
+export interface ScoreEvent {
+  paymentId: string;
+  attemptId: string;
+  outcome: 'accepted' | 'invalid' | 'timeout' | 'local' | 'late';
+}
+
 export interface ClusterOptions {
+  /** Only synthetic device ids starting with this nonempty prefix can call score. */
+  scoreDevicePrefix?: string;
+  /** Return null for local scoring. Never send paymentId or deviceId to another device. */
+  score?: (task: ScoreTask, signal: AbortSignal) => Promise<RiskResult | null> | RiskResult | null;
+  /** Time to answer the page request. Default 3500 ms, range 100..6000 ms. */
+  scoreTimeoutMs?: number;
+  /** Accepted means the image has already checked the answer against its built-in model. */
+  onscore?: (event: ScoreEvent) => void;
   /** Directory with the output of `npm run build`. Must be on the origin of the page. */
   baseUrl: string;
   /** YAML documents to apply after the control plane starts. Empty keeps the state of the last visit. */
@@ -46,6 +76,9 @@ export interface Cluster {
 }
 
 export class Cluster extends EventTarget {
+  static readonly supportsScoring = true;
+  readonly #scoring = new AbortController();
+  readonly #options: Pick<ClusterOptions, 'score' | 'onscore' | 'scoreTimeoutMs'>;
   readonly #kernel: Worker;
   readonly #network: Network;
   readonly #calls = new Map<number, (error?: string) => void>();
@@ -53,12 +86,14 @@ export class Cluster extends EventTarget {
   #called = 0;
   #stopped: Promise<void> | null = null;
 
-  private constructor(baseUrl: string) {
+  private constructor(baseUrl: string, { score, onscore, scoreTimeoutMs }: ClusterOptions) {
     super();
+    this.#options = { score, onscore, scoreTimeoutMs };
     this.#kernel = new Worker(new URL(`kernel.js?v=${BUILD}`, baseUrl), { type: 'module', name: 'kernel' });
     this.#network = new Network('page', (m, transfer) => this.#send(m, transfer));
     this.#kernel.onmessage = (e: MessageEvent<KernelToPage>) => this.#receive(e.data);
     this.#kernel.onerror = (e) => {
+      this.#scoring.abort();
       const error = new Error(e.message || 'the kernel worker could not start');
       this.#started.reject(error);
       this.dispatchEvent(new ErrorEvent('error', { message: error.message, error }));
@@ -71,12 +106,16 @@ export class Cluster extends EventTarget {
     signal?.throwIfAborted();
     const baseUrl = new URL(options.baseUrl, document.baseURI);
     if (!baseUrl.pathname.endsWith('/')) baseUrl.pathname += '/';
-    const cluster = new Cluster(baseUrl.href);
+    const scorePrefix = options.score ? options.scoreDevicePrefix : undefined;
+    if (options.score && !scorePrefix?.trim()) throw new Error('score needs a nonempty scoreDevicePrefix');
+    const ms = options.scoreTimeoutMs ?? 3500;
+    if (!Number.isInteger(ms) || ms < 100 || ms > 6000) throw new Error('scoreTimeoutMs must be an integer from 100 to 6000');
+    const cluster = new Cluster(baseUrl.href, options);
     if (onpod) cluster.addEventListener('pod', (e) => onpod(e.detail));
     const onabort = (): void => cluster.#started.reject(signal?.reason);
     signal?.addEventListener('abort', onabort);
     try {
-      cluster.#send({ t: 'start', uid: 'page', controlPlane: { ...CONTROL_PLANE, ...options.controlPlane } });
+      cluster.#send({ t: 'start', uid: 'page', scorePrefix, controlPlane: { ...CONTROL_PLANE, ...options.controlPlane } });
       await cluster.#started.promise;
       await cluster.#ready(signal);
       if (options.manifests.trim() !== '') {
@@ -92,6 +131,7 @@ export class Cluster extends EventTarget {
       return cluster;
     } catch (err) {
       // Takes the pods with it and frees the lock, so another start can follow at once.
+      cluster.#scoring.abort();
       cluster.#kernel.terminate();
       throw err;
     } finally {
@@ -123,6 +163,7 @@ export class Cluster extends EventTarget {
    * rest. Volumes stay. The browser takes back the memory when it resolves.
    */
   stop(graceMs = 5_000): Promise<void> {
+    this.#scoring.abort();
     this.#stopped ??= this.#call((call) => ({ t: 'stop', call, graceMs })).then(() => this.#kernel.terminate());
     return this.#stopped;
   }
@@ -159,6 +200,8 @@ export class Cluster extends EventTarget {
 
   #receive(m: KernelToPage): void {
     switch (m.t) {
+      case 'scoring':
+        return listenForScores(m.port, this.#options, this.#scoring.signal);
       case 'ready':
         return this.#started.resolve();
       case 'failed':

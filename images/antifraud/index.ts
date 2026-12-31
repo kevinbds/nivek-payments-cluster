@@ -5,13 +5,14 @@
 import { loadPyodide } from 'pyodide';
 import type { JsPodMain } from '../../runtime/src/types.ts';
 import main from './main.py';
+import { submit } from './scoring.ts';
 
 declare global {
   /** The runtime calls it when the pod is asked to stop. */
   var onpodstop: (() => void) | undefined;
 }
 
-export const run: JsPodMain = async ({ pod, net, asset, fetchAsset }) => {
+export const run: JsPodMain = async ({ pod, net, asset, fetchAsset, scoring }) => {
   const stopping = new Promise<void>((resolve) => (globalThis.onpodstop = resolve));
   const indexURL = new URL('.', asset('pyodide-314.0.8/python_stdlib.zip')).href;
   const [python, app] = await Promise.all([
@@ -25,7 +26,7 @@ export const run: JsPodMain = async ({ pod, net, asset, fetchAsset }) => {
     fetchAsset('app.zip').then((r) => r.arrayBuffer()),
   ]);
   python.unpackArchive(app, 'zip', { extractDir: '/app' });
-  const globals = python.toPy({ net, stopping });
+  const globals = python.toPy({ net, stopping, prefix: scoring?.prefix ?? '', submit: scoring ? submit(scoring.port) : null });
   await python.runPythonAsync(`import sys; sys.path.insert(0, '/app')`);
   await python.runPythonAsync(main, { globals, filename: 'main.py' });
 };

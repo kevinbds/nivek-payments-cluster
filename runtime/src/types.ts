@@ -52,6 +52,8 @@ export interface PodHost {
 
 /** What a JavaScript image receives. The module exports `run` with this shape. */
 export interface JsPodContext {
+  /** A private connection to the page, only for the built-in antifraud image. */
+  scoring?: { prefix: string; port: MessagePort };
   pod: PodSpec;
   net: PodNet;
   /**

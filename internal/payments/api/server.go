@@ -3,6 +3,7 @@
 //	POST /v1/payments                      create, with an Idempotency-Key
 //	GET  /v1/payments                      list, newest first, keyset pagination
 //	GET  /v1/payments/{id}                 one payment and its history
+//	GET  /v1/payments/{id}/proof           posted transfers and entries of one payment
 //	POST /v1/payments:import               create from a CSV or JSONL stream
 //	GET  /v1/imports/{id}                  progress of an import
 //	GET  /v1/imports/{id}/errors           rows that were refused
@@ -79,6 +80,7 @@ func (s *Server) Handler() http.Handler {
 	mux.HandleFunc("POST /v1/payments", s.createPayment)
 	mux.HandleFunc("GET /v1/payments", s.listPayments)
 	mux.HandleFunc("GET /v1/payments/{id}", s.getPayment)
+	mux.HandleFunc("GET /v1/payments/{id}/proof", s.paymentProof)
 	mux.HandleFunc("POST /v1/payments:import", s.importPayments)
 	mux.HandleFunc("GET /v1/imports/{id}", s.getImport)
 	mux.HandleFunc("GET /v1/imports/{id}/errors", s.listImportErrors)

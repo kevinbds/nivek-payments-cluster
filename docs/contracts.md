@@ -111,8 +111,12 @@ heap, which no page can limit. PGlite answers with an SQL error when its memory 
 
 ```ts
 class Cluster extends EventTarget {
+  static readonly supportsScoring = true;
   static start(opts: { baseUrl: string; manifests: string;        // baseUrl on the origin of the page; empty manifests keep the saved state
                        controlPlane?: Partial<PodSpec>; onpod?: (e: PodEvent) => void;
+                       scoreDevicePrefix?: string; scoreTimeoutMs?: number;
+                       score?: (task: ScoreTask, signal: AbortSignal) => RiskResult | null | Promise<RiskResult | null>;
+                       onscore?: (event: ScoreEvent) => void;
                        signal?: AbortSignal }): Promise<Cluster>;             // the signal gives up a start that did not resolve yet
   fetch(service: string, path: string, init?: RequestInit): Promise<Response>;  // real HTTP/1.1 over the pod network
   kill(pod: string): Promise<void>;
@@ -133,15 +137,51 @@ for it and then fails with a clear message. The same is true for the whole clust
 Volumes also outlive releases. Payloads only gain optional fields, migrations only move forward, and a new release reads the volumes
 of the old one. `nats`, `postgres` and `object-store` refer to each other's data, so a reset clears all of them together.
 
+### Optional scoring by the page
+
+The page can help score synthetic payments. Set both `score` and a nonempty `scoreDevicePrefix` at start.
+The antifraud image calls the page only for the built-in logistic-1 model and when the payment's device ID
+starts with that prefix. All other work stays inside the pod. A prefix selects a workload, not a security boundary.
+If relaying tasks, also check the exact synthetic device ID and the participant's consent in the page.
+The runtime itself never connects to another device.
+
+```ts
+type ScoreTask = { paymentId: string; deviceId: string; attemptId: string; signals: RiskSignals };
+type RiskSignals = [number, number, number, number, number, number, number, number, number];
+type RiskResult = { score: number; decision: 'approve' | 'decline'; reasons: string[] };
+type ScoreEvent = { paymentId: string; attemptId: string; outcome: 'accepted' | 'invalid' | 'timeout' | 'local' | 'late' };
+```
+
+Only `attemptId` and `signals` should cross devices. The latter can reveal approximate amounts, so use invented inputs.
+The vector is card, amount, amount above usual, new device, new country, many payments, repeated payment
+(the seven outputs of `signals` in [model.py](../services/antifraud/antifraud/model.py)), then two flags, 0 or 1:
+at least five other customers on the device in an hour, at least five repeats by the customer in ten minutes.
+The score is rounded to four decimal places before applying the threshold, with reasons strongest first.
+
+A fresh random attempt ID and a private message port belong to each delivery. The pod still owns velocity, the queue
+and publication. It checks the proposed score, decision and reasons against its current Python model before accepting.
+A malformed or mismatched result (`invalid`), a null result or exception (`local`), or expiration (`timeout`) uses
+the local result. The page timeout defaults to 3500 ms, configurable from 100 to 6000 ms, and aborts the signal.
+A callback that later returns a value yields `late` and cannot change the result. The pod waits at most 7 seconds
+for the page, independently of its timers. `onscore` is best effort. `accepted` confirms verification only.
+To establish settlement check the status and ledger separately. Callback failure must never require another payment.
+
 ## Payments API (`payments-api:8080`)
 
 | Route | |
 |---|---|
 | `POST /v1/payments` | needs `Idempotency-Key`; answers 202 as soon as the payment and its event are committed, also with the queue down |
 | `GET /v1/payments`, `GET /v1/payments/{id}` | the second includes the history, with the trace of each step |
+| `GET /v1/payments/{id}/proof` | uncached ledger totals for this payment at one instant, 404 for an unknown id |
 | `POST /v1/payments:import`, `GET /v1/imports/{id}`, `GET /v1/imports/{id}/errors` | a file of any size, read as a stream; the same key resumes it |
 | `GET /v1/accounts`, `GET /v1/invariants` | balances, and whether the money adds up |
 | `GET /v1/dead-letters`, `POST /v1/dead-letters/{seq}/replay` | 404 when it is gone, 422 when it cannot be replayed |
+
+The proof returns `payment_id`, `transfers` (posted payments only), `entries`, `debits` and `credits` (both positive magnitudes in minor units),
+and `accounts_match`. The last flag requires exactly one posted transfer with the customer's debit for the full amount, a positive credit
+to the merchant, and any remaining credits to platform fees in the payment currency. A 100% fee means no merchant credit and a false flag.
+An existing payment without a posting has zero counts and totals and a false flag. A receipt should also check that both totals equal
+the expected amount and the status is `settled`. The global balance audit remains a separate check.
 
 **There is no authentication.** Whoever reaches the port can read every payment and balance and replay dead letters, `merchant_id` is what the
 request says, and all callers share one space of idempotency keys. In a browser only the page can connect. Anywhere else, put a gateway in front

@@ -42,7 +42,7 @@ self.addEventListener('message', ({ data: m }: MessageEvent<KernelToPod>) => {
       network = new Network(m.uid, post);
       globalThis.podnet = network;
       if (m.host) globalThis.podhost = host = new Host();
-      main(m.spec, m.program).catch(crash);
+      main(m.spec, m.program, m.scoring).catch(crash);
       return;
     case 'stop':
       return stop();
@@ -66,8 +66,8 @@ self.addEventListener('unhandledrejection', (e) => {
   crash(e.reason);
 });
 
-async function main(spec: PodSpec, program: Program): Promise<void> {
-  if (program.kind === 'js') return runJs(spec, program);
+async function main(spec: PodSpec, program: Program, scoring?: JsPodContext['scoring']): Promise<void> {
+  if (program.kind === 'js') return runJs(spec, program, scoring);
   return runGo(spec, program);
 }
 
@@ -217,7 +217,7 @@ async function runGo(spec: PodSpec, { module, pages }: Program & { kind: 'go' })
 
 // ---- JavaScript
 
-async function runJs(spec: PodSpec, program: Program & { kind: 'js' }): Promise<void> {
+async function runJs(spec: PodSpec, program: Program & { kind: 'js' }, scoring?: JsPodContext['scoring']): Promise<void> {
   const text = (values: unknown[]): string => values.map(show).join(' ');
   for (const level of ['log', 'info', 'debug'] as const) console[level] = (...v: unknown[]) => print('stdout', text(v));
   for (const level of ['warn', 'error'] as const) console[level] = (...v: unknown[]) => print('stderr', text(v));
@@ -231,6 +231,7 @@ async function runJs(spec: PodSpec, program: Program & { kind: 'js' }): Promise<
   let stopping: AbortSignal | undefined;
   const ctx: JsPodContext = {
     pod: spec,
+    scoring,
     net: globalThis.podnet,
     get stopping() {
       if (!stopping) {

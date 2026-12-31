@@ -33,9 +33,9 @@ from nats.js import JetStreamContext
 from .http import Request, Response, serve
 from .payment import InvalidPayment, Payment
 from .queue import Consumer, KvBucket, Permanent, Worker, attach, connect, eventually, publish
-from .registry import ModelError, NothingToRollBack, Registry, test_set
+from .registry import ModelError, NothingToRollBack, Registry, Score, test_set
 from .telemetry import JsonLines, Telemetry
-from .velocity import VelocityStore
+from .velocity import Velocity, VelocityStore
 
 log = logging.getLogger(__name__)
 
@@ -128,7 +128,7 @@ class Service:
             raise Permanent(str(err)) from None
         with self.telemetry.span("score payment", attributes={"payment.id": payment.payment_id}) as span:
             velocity = await self._velocity.observe(payment)
-            score = await self._registry.score(payment, velocity)
+            score = await self.predict(self._registry, payment, velocity)
             span.set("antifraud.score", score.value)
             span.set("antifraud.decision", score.decision)
             span.set("antifraud.reasons", score.reasons)
@@ -136,6 +136,9 @@ class Service:
             if span.sampled:  # the same rule as payments.Log
                 log.info("payment scored", extra={"payment_id": payment.payment_id, "score": score.value, "decision": score.decision, "reasons": score.reasons, "model": score.model})
         return {"payment_id": payment.payment_id, "score": score.value, "decision": score.decision, "reasons": score.reasons, "model": score.model}
+
+    async def predict(self, registry: Registry, payment: Payment, velocity: Velocity) -> Score:
+        return await registry.score(payment, velocity)
 
     async def _refresh(self, registry: Registry) -> None:
         while True:
