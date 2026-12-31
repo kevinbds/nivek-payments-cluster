@@ -70,3 +70,48 @@ test('stopping aborts an outstanding request and the answer cannot win later', a
   await t.waitFor(() => assert.equal(events.length, 2));
   assert.deepEqual(events.map((e) => e.outcome), ['local', 'late']);
 });
+
+test('a request queued while the page was suspended never calls the scorer', async (t) => {
+  let now = 0;
+  t.mock.method(performance, 'now', () => now);
+  let calls = 0;
+  const { request, events } = connect(t, () => {
+    calls++;
+    return valid;
+  });
+  const pending = request();
+  // The port delivers the request to the page only after this turn.
+  now = 3500;
+  assert.equal(await pending, undefined);
+  assert.equal(calls, 0);
+  assert.deepEqual(events.map((e) => e.outcome), ['timeout']);
+});
+
+test('queue time reduces the remaining deadline even if the timer has not fired', async (t) => {
+  let now = 0;
+  t.mock.method(performance, 'now', () => now);
+  const { request, events } = connect(t, () => {
+    now = 3500;
+    return valid;
+  });
+  const pending = request();
+  now = 3000;
+  assert.equal(await pending, undefined);
+  assert.deepEqual(events.map((e) => e.outcome), ['timeout', 'late']);
+});
+
+test('the pod checks its own deadline when a queued answer beats the timer', async (t) => {
+  let now = 0;
+  t.mock.method(performance, 'now', () => now);
+  const { port1, port2 } = new MessageChannel();
+  t.after(() => {
+    port1.close();
+    port2.close();
+  });
+  port1.onmessage = ({ ports }: MessageEvent) => {
+    now = 7000;
+    ports[0]!.postMessage(JSON.stringify(valid));
+    ports[0]!.close();
+  };
+  assert.equal(await submit(port2)('payment', 'device', '[0,1,0,1,0,0,0,0,0]'), undefined);
+});

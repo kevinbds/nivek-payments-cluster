@@ -4,8 +4,15 @@ import type { ClusterOptions, RiskResult, ScoreEvent, ScoreTask } from './client
 
 type Options = Pick<ClusterOptions, 'score' | 'scoreTimeoutMs' | 'onscore'>;
 
+// The page and its workers share a monotonic clock, but have different
+// performance.timeOrigin values. Keep timing out of the public task.
+export interface ScoreRequest {
+  task: ScoreTask;
+  issuedAt: number;
+}
+
 export function listenForScores(port: MessagePort, options: Options, stop: AbortSignal): void {
-  port.onmessage = ({ data, ports }: MessageEvent<ScoreTask>) => {
+  port.onmessage = ({ data, ports }: MessageEvent<ScoreRequest>) => {
     const reply = ports[0];
     if (reply) attempt(data, reply, options, stop);
   };
@@ -19,7 +26,7 @@ function encode({ score, decision, reasons }: RiskResult): string {
   return JSON.stringify({ score, decision, reasons: [...reasons] });
 }
 
-function attempt(task: ScoreTask, reply: MessagePort, { score, scoreTimeoutMs = 3500, onscore }: Options, stop: AbortSignal): void {
+function attempt({ task, issuedAt }: ScoreRequest, reply: MessagePort, { score, scoreTimeoutMs = 3500, onscore }: Options, stop: AbortSignal): void {
   const { paymentId, attemptId } = task;
   const controller = new AbortController();
   const notify = (outcome: ScoreEvent['outcome']) => {
@@ -32,8 +39,8 @@ function attempt(task: ScoreTask, reply: MessagePort, { score, scoreTimeoutMs = 
 
   let answered = false;
   const local = () => done('local');
-  const timeout = setTimeout(() => done('timeout'), scoreTimeoutMs);
-  const deadline = performance.now() + scoreTimeoutMs;
+  const deadline = issuedAt - performance.timeOrigin + scoreTimeoutMs;
+  let timeout: ReturnType<typeof setTimeout> | undefined;
   function done(outcome: 'local' | 'timeout' | 'invalid' | 'candidate', candidate = ''): void {
     if (answered) return;
     answered = true;
@@ -56,6 +63,10 @@ function attempt(task: ScoreTask, reply: MessagePort, { score, scoreTimeoutMs = 
     }
   }
   if (stop.aborted || !score) return local();
+  // A suspended page can receive the request after the pod has moved on.
+  const remaining = deadline - performance.now();
+  if (!(remaining > 0)) return done('timeout');
+  timeout = setTimeout(() => done('timeout'), Math.ceil(remaining));
   stop.addEventListener('abort', local, { once: true });
   void (async () => {
     try {

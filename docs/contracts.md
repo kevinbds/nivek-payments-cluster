@@ -162,6 +162,8 @@ A fresh random attempt ID and a private message port belong to each delivery. Th
 and publication. It checks the proposed score, decision and reasons against its current Python model before accepting.
 A malformed or mismatched result (`invalid`), a null result or exception (`local`), or expiration (`timeout`) uses
 the local result. The page timeout defaults to 3500 ms, configurable from 100 to 6000 ms, and aborts the signal.
+It starts when the pod submits the request, including time queued while the page is suspended.
+The page skips the callback altogether for a request that has already expired.
 A callback that later returns a value yields `late` and cannot change the result. The pod waits at most 7 seconds
 for the page, independently of its timers. `onscore` is best effort. `accepted` confirms verification only.
 To establish settlement check the status and ledger separately. Callback failure must never require another payment.

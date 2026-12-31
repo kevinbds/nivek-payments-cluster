@@ -1,4 +1,5 @@
 import type { RiskSignals, ScoreTask } from '../../runtime/src/client.ts';
+import type { ScoreRequest } from '../../runtime/src/scoring.ts';
 
 /** The page may be suspended. Keep enough of the consumer's 9 s to score
  * locally and publish even if its timer never fires. */
@@ -18,12 +19,16 @@ export function submit(port: MessagePort) {
         port1.postMessage(message);
         port1.close();
       };
-      const deadline = setTimeout(() => {
+      const issued = performance.now();
+      const expire = () => {
         finish('timeout');
         resolve(undefined);
-      }, MAX_WAIT);
+      };
+      const timer = setTimeout(expire, MAX_WAIT);
       port1.onmessage = ({ data }) => {
-        clearTimeout(deadline);
+        clearTimeout(timer);
+        // A queued message may run before a delayed timer on a busy worker.
+        if (performance.now() - issued >= MAX_WAIT) return expire();
         if (!data) {
           port1.close();
           resolve(undefined);
@@ -31,7 +36,8 @@ export function submit(port: MessagePort) {
           resolve({ text: data, checked: finish });
         }
       };
-      port.postMessage(task, [port2]);
+      const request: ScoreRequest = { task, issuedAt: performance.timeOrigin + issued };
+      port.postMessage(request, [port2]);
     });
   };
 }
