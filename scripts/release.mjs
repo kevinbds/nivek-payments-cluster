@@ -2,7 +2,8 @@
 // host can serve:
 //
 //   client.js, kernel.js, pod.js, wasm_exec.js, images/   what build.mjs made
-//   client.d.ts      the types of client.js
+//   multiverse.js, multiverse-worker.js   plays universes without a cluster, see docs/multiverse.md
+//   client.d.ts, multiverse.d.ts          the types of client.js and multiverse.js
 //   manifests.yaml   everything in deploy/base, to give to Cluster.start
 //   source/          the code inside the images and the manifests, at the paths that
 //                    code.file.path has in a span; index.json lists them, because
@@ -22,16 +23,17 @@ const root = path.resolve(import.meta.dirname, '..');
 /** Static hosts limit the size of a file; the smallest limit in common use is 25 MB. */
 export const PART = 20 << 20;
 
-const RUNTIME = ['client.js', 'kernel.js', 'pod.js', 'wasm_exec.js', 'images'];
-const ADDED = ['client.d.ts', 'manifests.yaml', 'source', 'LICENSES.txt'];
+const RUNTIME = ['client.js', 'kernel.js', 'pod.js', 'multiverse.js', 'multiverse-worker.js', 'wasm_exec.js', 'images'];
+const ADDED = ['client.d.ts', 'multiverse.d.ts', 'manifests.yaml', 'source', 'LICENSES.txt'];
 /** What is worth reading. The inputs of an image may also have models and test data. */
 const CODE = /\.(go|ts|py|sql|yaml|txt)$/;
 
-/** The files of this module that the compiler puts in a Go image, embedded ones included. @returns {Promise<string[]>} */
-export async function goSources(pkg) {
+/** The files of this module that the compiler puts in a Go image, or in a test binary, embedded ones included. @returns {Promise<string[]>} */
+export async function goSources(pkg, test = false) {
   const format = '{{if .Module}}{{if .Module.Main}}{{$d := .Dir}}{{range .GoFiles}}{{$d}}/{{.}}\n{{end}}{{range .EmbedFiles}}{{$d}}/{{.}}\n{{end}}{{end}}{{end}}';
-  const { stdout } = await run('go', ['list', '-deps', '-f', format, pkg], { cwd: root, env: { ...process.env, GOOS: 'js', GOARCH: 'wasm' }, maxBuffer: 16 << 20 });
-  return stdout.split('\n').filter((f) => f !== '');
+  const { stdout } = await run('go', ['list', '-deps', `-test=${test}`, '-f', format, pkg], { cwd: root, env: { ...process.env, GOOS: 'js', GOARCH: 'wasm' }, maxBuffer: 16 << 20 });
+  // The main function of a test binary is in the cache of Go, under a full path.
+  return stdout.split('\n').filter((f) => f !== '' && !f.includes('//'));
 }
 
 /**
@@ -42,7 +44,7 @@ export async function goSources(pkg) {
  */
 export async function finish(out, images, contents, manifests = path.join(root, 'deploy/base')) {
   for (const f of ADDED) await rm(path.join(out, f), { recursive: true, force: true });
-  await writeFile(path.join(out, 'client.d.ts'), await clientTypes());
+  for (const [name, text] of Object.entries(await pageTypes())) await writeFile(path.join(out, name), text);
   const yaml = (await readdir(manifests)).filter((f) => f.endsWith('.yaml')).sort().map((f) => path.join(manifests, f));
   await writeFile(path.join(out, 'manifests.yaml'), join(await Promise.all(yaml.map((f) => readFile(f, 'utf8'))), images));
   await copySources(path.join(out, 'source'), [...yaml, ...Object.values(contents).flatMap((c) => c.sources)]);
@@ -52,22 +54,26 @@ export async function finish(out, images, contents, manifests = path.join(root, 
   await check(out);
 }
 
-/** The types of client.js in one file: the interfaces that client.ts takes from types.ts are copied into it. */
-export async function clientTypes() {
+/** The types of client.js and of multiverse.js, each in one file: the interfaces that client.ts takes from types.ts are copied into it. */
+export async function pageTypes() {
   const types = await readFile(path.join(root, 'runtime/src/types.ts'), 'utf8');
-  const to = await mkdtemp(path.join(tmpdir(), 'client-types-'));
-  let outputText;
+  const to = await mkdtemp(path.join(tmpdir(), 'page-types-'));
+  let client;
+  let multiverse;
   try {
     const tsc = path.join(root, 'node_modules/typescript/bin/tsc');
     await run(process.execPath, [tsc, '--project', root, '--noEmit', 'false', '--declaration', '--emitDeclarationOnly', '--rootDir', root, '--outDir', to]);
-    outputText = await readFile(path.join(to, 'runtime/src/client.d.ts'), 'utf8');
+    [client, multiverse] = await Promise.all(['client', 'multiverse'].map((f) => readFile(path.join(to, 'runtime/src', `${f}.d.ts`), 'utf8')));
   } finally {
     await rm(to, { recursive: true, force: true });
   }
   const copy = (name) => new RegExp(`^export interface ${name} \\{.*?^\\}\\n`, 'ms').exec(types)[0];
-  return outputText
-    .replace(/^export type \{.*\} from '\.\/types\.ts';\n/m, '')
-    .replace(/^import type \{ (.*) \} from '\.\/types\.ts';\n/m, (_, names) => names.split(', ').map(copy).join(''));
+  return {
+    'client.d.ts': client
+      .replace(/^export type \{.*\} from '\.\/types\.ts';\n/m, '')
+      .replace(/^import type \{ (.*) \} from '\.\/types\.ts';\n/m, (_, names) => names.split(', ').map(copy).join('')),
+    'multiverse.d.ts': multiverse,
+  };
 }
 
 /** One YAML document after the other. A pod whose image is missing would only fail in the browser. */

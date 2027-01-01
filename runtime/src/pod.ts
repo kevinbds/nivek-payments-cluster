@@ -1,30 +1,20 @@
 // What runs inside the worker of a pod: it gives the program a network, files,
 // standard output and a way to die.
 
-import { FileSystem, nodeFs, type Output } from './fs.ts';
-import { joined } from './images.ts';
+import { FileSystem, type Output } from './fs.ts';
+import { instantiate, newGo } from './go.ts';
+import { opened } from './images.ts';
 import { type Limiter, limitGlobals } from './limits.ts';
 import { Network } from './net.ts';
 import { openVolume } from './opfs.ts';
 import type { Download, KernelToPod, PodToKernel, Program } from './protocol.ts';
 import type { JsPodContext, JsPodMain, PodHost, PodNet, PodSpec } from './types.ts';
-import { MEMORY, PAGES_PER_MIB } from './wasm.ts';
-
-/** wasm_exec.js of the Go toolchain defines this class. */
-interface GoProgram {
-  argv: string[];
-  env: Record<string, string>;
-  exit: (code: number) => void;
-  importObject: WebAssembly.Imports;
-  run(instance: WebAssembly.Instance): Promise<void>;
-}
 
 declare global {
   var podnet: PodNet;
   var podhost: PodHost | undefined;
   /** Set by a program that wants to end by itself when it is asked to stop. */
   var onpodstop: (() => void) | undefined;
-  var Go: new () => GoProgram;
 }
 
 /** Long lines are cut, as container runtimes do. */
@@ -152,7 +142,7 @@ function watchUsage(read: () => number): void {
 
 // ---- Go
 
-async function runGo(spec: PodSpec, { module, pages }: Program & { kind: 'go' }): Promise<void> {
+async function runGo(spec: PodSpec, program: Program & { kind: 'go' }): Promise<void> {
   const files = new FileSystem();
   if (spec.volume) files.mount(spec.volume.path, await openVolume(spec.volume.name, (m) => out.stderr.line(m)));
 
@@ -169,26 +159,7 @@ async function runGo(spec: PodSpec, { module, pages }: Program & { kind: 'go' })
     }
     out[stream].write(bytes);
   };
-  // Set before wasm_exec.js loads, which otherwise installs versions that always fail.
-  Object.assign(globalThis, {
-    fs: nodeFs(files, output),
-    path: { resolve: (...parts: string[]) => '/' + files.resolve(parts.join('/')).join('/') },
-    process: {
-      pid: 1,
-      ppid: 0,
-      getuid: () => 0,
-      getgid: () => 0,
-      geteuid: () => 0,
-      getegid: () => 0,
-      getgroups: () => [],
-      umask: () => 0o022,
-      cwd: () => files.cwd(),
-      chdir: (dir: string) => files.chdir(dir),
-    },
-  });
-
-  await import(new URL(`wasm_exec.js?v=${BUILD}`, import.meta.url).href);
-  const go = new Go();
+  const go = await newGo(files, output);
   go.argv = [spec.image, ...spec.args];
   go.env = {
     HOME: '/',
@@ -203,8 +174,7 @@ async function runGo(spec: PodSpec, { module, pages }: Program & { kind: 'go' })
   let memory: WebAssembly.Memory;
   let instance: WebAssembly.Instance;
   try {
-    memory = new WebAssembly.Memory({ initial: pages, maximum: spec.memoryMiB * PAGES_PER_MIB });
-    instance = await WebAssembly.instantiate(module, { ...go.importObject, [MEMORY.module]: { [MEMORY.name]: memory } });
+    ({ memory, instance } = await instantiate(go, program, spec.memoryMiB));
   } catch (err) {
     out.stderr.line(String(err));
     return exit(1, err instanceof RangeError);
@@ -246,10 +216,7 @@ async function runJs(spec: PodSpec, program: Program & { kind: 'js' }): Promise<
       if (url === undefined || more.length > 0) throw new Error(`asset ${path} is split: use fetchAsset`);
       return url;
     },
-    fetchAsset: async (path) => {
-      const type = path.endsWith('.wasm') ? 'application/wasm' : 'application/octet-stream';
-      return new Response(joined(file(path)), { headers: { 'content-type': type } });
-    },
+    fetchAsset: async (path) => opened(path, file(path)),
   };
   const image = (await import(program.entry)) as { run?: JsPodMain };
   if (typeof image.run !== 'function') throw new Error(`image ${spec.image} does not export run`);

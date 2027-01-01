@@ -5,9 +5,10 @@ import { tmpdir } from 'node:os';
 import path from 'node:path';
 import { after, before, describe, test } from 'node:test';
 import { build } from './build.mjs';
-import { check, clientTypes, finish, goSources, join, PART } from './release.mjs';
+import { check, finish, goSources, join, pageTypes, PART } from './release.mjs';
 
 const root = path.resolve(import.meta.dirname, '..');
+const RUNTIME = ['client.js', 'kernel.js', 'pod.js', 'multiverse.js', 'multiverse-worker.js', 'wasm_exec.js'];
 
 describe('generated assets of an image', () => {
   let dir;
@@ -70,6 +71,9 @@ describe('a release', () => {
     const files = (await goSources('./cmd/payments-cluster')).map((f) => path.relative(root, f));
     for (const f of ['cmd/payments-cluster/main.go', 'internal/platform/net_js.go', 'db/migrations/0001_payments.sql']) assert.ok(files.includes(f), f);
     assert.deepEqual(files.filter((f) => /^\.\.|_test\.go$|_linux\.go$|stop_native/.test(f)), []);
+    const tested = (await goSources('./cmd/multiverse', true)).map((f) => path.relative(root, f));
+    for (const f of ['cmd/multiverse/page_js_test.go', 'internal/multiverse/world.go', 'internal/ledger/atomic.go']) assert.ok(tested.includes(f), f);
+    assert.deepEqual(tested.filter((f) => /^\.\./.test(f)), []);
   });
 
   test('replaces the one before it and leaves the page of the user alone', async () => {
@@ -77,7 +81,7 @@ describe('a release', () => {
     try {
       const out = path.join(dir, 'dist');
       await mkdir(path.join(dir, 'manifests'));
-      for (const f of ['client.js', 'kernel.js', 'pod.js', 'wasm_exec.js', 'images/index.json', 'source/old.go', 'index.html']) {
+      for (const f of [...RUNTIME, 'images/index.json', 'source/old.go', 'index.html']) {
         await mkdir(path.dirname(path.join(out, f)), { recursive: true });
         await writeFile(path.join(out, f), f);
       }
@@ -89,13 +93,14 @@ describe('a release', () => {
     }
   });
 
-  test('has the types of its client in one file', async () => {
+  test('has the types that a page needs, each in one file', async () => {
     const dir = await mkdtemp(path.join(tmpdir(), 'types-'));
     try {
-      await writeFile(path.join(dir, 'client.d.ts'), await clientTypes());
+      for (const [name, text] of Object.entries(await pageTypes())) await writeFile(path.join(dir, name), text);
       await writeFile(
         path.join(dir, 'page.ts'),
         `import { Cluster, type ClusterEvent, type ClusterOptions, type PodEvent, type PodSpec } from './client.js';
+         import { Multiverse, type Protections } from './multiverse.js';
          const onpod = (e: PodEvent): number => e.at;
          const options: ClusterOptions = { baseUrl: '/', manifests: '', onpod, signal: new AbortController().signal };
          const cluster: Cluster = await Cluster.start(options);
@@ -104,7 +109,13 @@ describe('a release', () => {
          cluster.addEventListener('error', (e) => e.message.trim());
          export const spec: PodSpec['memoryMiB'] = 64;
          // @ts-expect-error: a page that gets any would not notice.
-         cluster.kill(64);`,
+         cluster.kill(64);
+         const protections: Protections = { strategy: 'atomic', dedup: false, idempotency: true, outbox: true };
+         const multiverse = await Multiverse.open({ baseUrl: '/', workers: 1 });
+         const { failures } = await multiverse.play(protections, { count: 10, onprogress: (c) => c.from.toFixed() });
+         export const pod: string | undefined = (await multiverse.shrink(protections, failures[0]!.seed)).after.trace?.[0]?.pod;
+         // @ts-expect-error
+         multiverse.play('atomic', { count: 10 });`,
       );
       const tsc = path.join(root, 'node_modules/typescript/bin/tsc');
       const flags = '--noEmit --strict --target es2022 --module esnext --moduleResolution bundler --lib es2022,dom,dom.iterable'.split(' ');
@@ -118,7 +129,7 @@ describe('a release', () => {
   test('is refused with anything that must not be published', async () => {
     const out = await mkdtemp(path.join(tmpdir(), 'release-'));
     try {
-      const good = { 'client.js': '', 'kernel.js': 'const url = "//# sourceMappingURL=x";', 'pod.js': '', 'wasm_exec.js': '', 'client.d.ts': '', 'manifests.yaml': '', 'LICENSES.txt': '', 'images/a.wasm': Buffer.alloc(PART), 'source/a.go': '' };
+      const good = { ...Object.fromEntries(RUNTIME.map((f) => [f, ''])), 'kernel.js': 'const url = "//# sourceMappingURL=x";', 'client.d.ts': '', 'multiverse.d.ts': '', 'manifests.yaml': '', 'LICENSES.txt': '', 'images/a.wasm': Buffer.alloc(PART), 'source/a.go': '' };
       for (const [f, text] of Object.entries(good)) {
         await mkdir(path.dirname(path.join(out, f)), { recursive: true });
         await writeFile(path.join(out, f), text);

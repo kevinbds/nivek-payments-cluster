@@ -48,11 +48,11 @@ export async function goItself() {
   return complete({ name: 'Go', version: version.slice(2), source: 'https://go.dev', texts: await licensesIn(goroot) });
 }
 
-/** Go itself, and every module with a package in the program. @returns {Promise<Component[]>} */
-export async function goComponents(pkg) {
+/** Go itself, and every module with a package in the program, or in its test binary. @returns {Promise<Component[]>} */
+export async function goComponents(pkg, test = false) {
   const format = '{{.Dir}}\t{{with .Module}}{{if not .Main}}{{.Path}}\t{{.Version}}\t{{.Dir}}{{end}}{{end}}';
   const options = { cwd: root, env: { ...process.env, GOOS: 'js', GOARCH: 'wasm' }, maxBuffer: 16 << 20 };
-  const { stdout } = await run('go', ['list', '-deps', '-f', format, pkg], options);
+  const { stdout } = await run('go', ['list', '-deps', `-test=${test}`, '-f', format, pkg], options);
   /** @type {Map<string, { version: string, dirs: Set<string> }>} */
   const modules = new Map();
   for (const line of stdout.trim().split('\n')) {

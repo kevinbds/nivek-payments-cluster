@@ -107,6 +107,20 @@ export class Engine {
     return concat(out);
   }
 
+  /** `run` for who cannot wait for a promise. */
+  runNow(input: Uint8Array): Uint8Array {
+    if (this.#crash) throw this.#crash;
+    this.#said.length = 0;
+    let out: Uint8Array;
+    try {
+      out = this.#db.execProtocolRawSync(input);
+    } catch (err) {
+      throw this.#crash ?? this.#failed(err);
+    }
+    if (this.#crash) throw this.#crash;
+    return out;
+  }
+
   /** Runs statements that must not fail, such as maintenance. */
   async command(sql: string): Promise<string[][]> {
     const rows: string[][] = [];

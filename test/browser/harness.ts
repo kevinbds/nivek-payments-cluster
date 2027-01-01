@@ -33,6 +33,7 @@ export async function buildImages(images: string[]): Promise<void> {
     const fixture = path.join(root, 'test/browser/fixtures', name);
     if (await exists(path.join(fixture, 'index.ts'))) js[name] = fixture;
     else if (await exists(fixture)) go[name] = `./test/browser/fixtures/${name}`;
+    else if (await exists(path.join(root, 'images', name, 'index.ts'))) js[name] = path.join(root, 'images', name);
     else go[name] = `./cmd/${name}`;
   }
   await build({ out: dist, go, js, keep: true });

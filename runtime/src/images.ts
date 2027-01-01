@@ -112,6 +112,12 @@ export function joined({ urls, size, sha256 }: Download): ReadableStream<Uint8Ar
   return readable;
 }
 
+/** An asset of a JavaScript image, as if it were a single file. */
+export function opened(path: string, file: Download): Response {
+  const type = path.endsWith('.wasm') ? 'application/wasm' : 'application/octet-stream';
+  return new Response(joined(file), { headers: { 'content-type': type } });
+}
+
 function hex(bytes: ArrayBuffer): string {
   return Array.from(new Uint8Array(bytes), (b) => b.toString(16).padStart(2, '0')).join('');
 }

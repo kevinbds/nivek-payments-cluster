@@ -23,7 +23,9 @@ const run = promisify(execFile);
 const root = path.resolve(import.meta.dirname, '..');
 
 /** The Go images of the project. The ones without a folder yet are left out. */
-const GO_IMAGES = ['broker', 'payments-cluster', 'telemetry', 'lake-writer'];
+const GO_IMAGES = ['broker', 'payments-cluster', 'telemetry', 'lake-writer', 'multiverse'];
+/** What runs of these is their test binary: internal/multiverse says why. No pod uses them. */
+const TESTS = ['multiverse'];
 
 /**
  * @typedef {object} Options
@@ -70,7 +72,7 @@ async function buildRuntime(out, contents) {
     esbuild.build({
       absWorkingDir: root,
       metafile: true,
-      entryPoints: ['kernel', 'pod', 'client'].map((f) => path.join(root, 'runtime/src', `${f}.ts`)),
+      entryPoints: ['kernel', 'pod', 'client', 'multiverse', 'multiverse-worker'].map((f) => path.join(root, 'runtime/src', `${f}.ts`)),
       outdir: out,
       bundle: true,
       format: 'esm',
@@ -96,16 +98,17 @@ function bundled(metafile) {
 async function buildGo(images, name, pkg, old, contents) {
   const file = path.join(root, 'build/wasm', `${name}.wasm`);
   await mkdir(path.dirname(file), { recursive: true });
-  await run('go', ['build', '-trimpath', '-ldflags=-s -w', '-o', file, pkg], {
+  const test = TESTS.includes(name);
+  await run('go', [...(test ? ['test', '-c'] : ['build']), '-trimpath', '-ldflags=-s -w', '-o', file, pkg], {
     cwd: root,
     env: { ...process.env, GOOS: 'js', GOARCH: 'wasm' },
     maxBuffer: 16 << 20,
   }).catch((err) => {
-    throw new Error(`go build ${pkg} failed\n${err.stderr ?? err}`);
+    throw new Error(`go ${test ? 'test -c' : 'build'} ${pkg} failed\n${err.stderr ?? err}`);
   });
   const split = await splitFile(file, images, name, '.wasm', old);
   console.log(`${name}: ${(split.size / (1 << 20)).toFixed(1)} MiB in ${split.parts.length} part(s)`);
-  if (contents) contents.images[name] = { components: await goComponents(pkg), sources: await goSources(pkg) };
+  if (contents) contents.images[name] = { components: await goComponents(pkg, test), sources: await goSources(pkg, test) };
   return [name, { kind: 'go', ...split }];
 }
 
