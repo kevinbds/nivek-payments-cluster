@@ -67,6 +67,10 @@ spec:
 With a preference the pod runs here again when the device is gone. With `nodeSelector` instead, it waits until the device is back. Without either,
 it stays here: the scheduler takes the local node when two are equally good. A pod with a volume never leaves, because its disk is here.
 
+A phone can start a cluster that it could not hold alone. It keeps the broker, the database and the control plane, and every other service of a
+payment has a `nodeSelector` for a device that joins later (`test/browser/apart.test.ts`). Until then those pods are `Pending`. In Chromium on
+Linux, after 60 payments, the process of the page used 420 MB this way, and 630 MB with every service in it.
+
 ## When it disappears
 
 The rules are the ones of Kubernetes:

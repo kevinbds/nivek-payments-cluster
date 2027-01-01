@@ -22,6 +22,8 @@ spec:
     metadata:
       labels:
         app: loadgen
+      annotations:
+        cluster.browser/egress: payments-api:8080 telemetry:4318
     spec:
       containers:
         - name: loadgen
