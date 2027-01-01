@@ -126,7 +126,7 @@ the service that sends it until then. The routes, the subjects of the queue, the
 ```sh
 go test -race ./...        # services, control plane, lake and telemetry, on Linux
 npm run test:runtime       # the browser runtime, in Node
-npm run test:wasm          # the network layer and the multiverse, compiled to WebAssembly
+npm run test:wasm          # the network layer, the host and the multiverse, compiled to WebAssembly
 npm run test:members       # three brokers in WebAssembly, each in a process of its own, whose leaders are killed
 npm run test:images        # after npm run build: Postgres, DuckDB and the fraud model, in Node and in Chromium
 npm run test:browser       # after npm run build: pods, crashes, volumes, a payment and a second device that dies, in Chromium

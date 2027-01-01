@@ -224,12 +224,8 @@ func TestNodes(t *testing.T) {
 	running(t, h)
 	e.mu.Lock()
 	defer e.mu.Unlock()
-	if first := e.list[0]; first.Type != host.Started || first.Pod != "a" {
-		t.Errorf("first event %+v", first)
-	}
-	if !slices.ContainsFunc(e.list, func(v host.Event) bool {
-		return v.Type == host.NodeJoined && v.Node == "phone" && v.MemoryMiB == 128 && v.Labels["kind"] == "phone" && v.At == 1000
-	}) {
+	// A node comes before the pods, so that the one they name is known.
+	if v := e.list[0]; v.Type != host.NodeJoined || v.Node != "phone" || v.MemoryMiB != 128 || v.Labels["kind"] != "phone" || v.At != 1000 {
 		t.Errorf("events %+v", e.list)
 	}
 	// An empty list is not the same as none: it allows nothing.
