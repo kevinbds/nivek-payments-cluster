@@ -52,6 +52,8 @@ Nada aqui é simulado, e algumas peças precisaram ser escritas porque as de sem
   `OOMKilled`. Não há limite de CPU, porque uma página não consegue impor um.
 - **Rede.** Os bytes vão de pod a pod por canais de mensagem, com controle de fluxo e queda de conexão. Por cima correm os protocolos comuns:
   HTTP, NATS e Postgres. Matar um pod corta as conexões dele.
+- **Nós.** O cluster começa com um nó, a aba. Outro navegador pode entrar como segundo nó e rodar alguns dos serviços. Quando ele morre, os serviços
+  sobem de novo no primeiro. Veja [docs/nodes.md](docs/nodes.md) (em inglês).
 - **Disco.** Os volumes são pastas no armazenamento privado do navegador, e sobrevivem a reinícios e recargas.
 - **Object store e gravador de Iceberg.** Os dois foram escritos aqui, em Go. Os testes leem as tabelas de volta com o PyIceberg.
 - **O Postgres** tem uma sessão só no navegador, e as transações esperam umas pelas outras. A decodificação lógica não funciona ali, por isso o
@@ -62,6 +64,8 @@ Nada aqui é simulado, e algumas peças precisaram ser escritas porque as de sem
 [docs/concurrency.md](docs/concurrency.md) (em inglês) tira uma proteção por vez e diz o que quebra, como ver e o que conserta: atualizações
 perdidas, deadlocks, cobrança em dobro, entregas repetidas e um evento que nunca sai. Dá para comparar cinco jeitos de mudar um saldo sob a mesma
 carga.
+
+[docs/nodes.md](docs/nodes.md) (em inglês) põe um serviço em outro aparelho, como um celular, e o desliga no meio dos pagamentos.
 
 ## Como rodar
 
@@ -83,7 +87,7 @@ go test -race ./...        # serviços, plano de controle, lake e telemetria, no
 npm run test:runtime       # o runtime do navegador, no Node
 npm run test:wasm          # a camada de rede, compilada para WebAssembly
 npm run test:images        # depois do npm run build: Postgres, DuckDB e o modelo de fraude, no Node e no Chromium
-npm run test:browser       # depois do npm run build: pods, quedas, volumes e um pagamento, no Chromium
+npm run test:browser       # depois do npm run build: pods, quedas, volumes, um pagamento e um segundo aparelho que morre, no Chromium
 
 cd services/antifraud      # o serviço de fraude, com Python 3.14
 pip install --require-hashes -r requirements.txt

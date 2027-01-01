@@ -14,6 +14,9 @@ These are limits of the project, written down in [docs/contracts.md](docs/contra
 - The object store accepts every request until it has credentials.
 - The manifests trust every connection to Postgres inside the cluster. They are meant for generated payments, not for real ones.
 - The page that embeds the cluster is trusted: it can read and end every pod.
+- A device that joined runs the services that were sent to it, and can lie in their name. It can also publish on any subject when its service may
+  reach the queue. [docs/nodes.md](docs/nodes.md#trust) says what it cannot do.
 
 A way around one of the checks that do exist counts as a vulnerability. Examples are the signatures of the object store, the names of images
-in a manifest, the address check of the control plane API, and what a statement may read in `query`.
+in a manifest, the address check of the control plane API, what a statement may read in `query`, and everything that a device that joined must
+not reach.

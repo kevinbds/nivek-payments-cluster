@@ -50,7 +50,8 @@ service with an error that names the variable.
 
 ## Browser runtime (`runtime/`)
 
-The **kernel** runs in its own dedicated worker. Each pod is a nested worker. The page holds only a thin client.
+The **kernel** runs in its own dedicated worker. Each pod is a nested worker. The page holds only a thin client. Another device can join and run
+pods too: [nodes.md](nodes.md) explains when and why, and this page has what both sides must agree on.
 
 ### Inside a pod: `globalThis.podnet`
 
@@ -94,14 +95,21 @@ interface PodHost {
   stop(pod: string, graceMs: number): void;  // like SIGTERM, then kill after the grace period
   kill(pod: string): void;                   // immediate, like SIGKILL
   endpoints(service: string, pods: string): void;   // JSON string[]: ready pods of the service
-  watch(cb: (event: string) => void): void;  // JSON PodEvent; starts with one 'started' per running pod
+  watch(cb: (event: string) => void): void;  // JSON PodEvent or NodeEvent; starts with one 'joined' per node and one 'started' per running pod
 }
 type PodSpec = { name: string; image: string; args: string[]; env: Record<string, string>;
-                 memoryMiB: number; volume?: { name: string; path: string }; labels: Record<string, string> };
+                 memoryMiB: number; volume?: { name: string; path: string }; labels: Record<string, string>;
+                 node?: string;          // a device that joined; missing means this browser
+                 egress?: string[] };    // "service:port": all that it may dial. Missing: no limit here, nothing on another device
 type PodEvent = { pod: string; type: 'started' | 'exited' | 'log' | 'usage'; at: number;
-                  code?: number; reason?: 'Completed' | 'Error' | 'OOMKilled' | 'Killed';
+                  code?: number; reason?: 'Completed' | 'Error' | 'OOMKilled' | 'Killed' | 'NodeLost';
                   stream?: 'stdout' | 'stderr'; line?: string; memoryBytes?: number };
+type NodeEvent = { node: string; type: 'joined' | 'alive' | 'left'; at: number;
+                   labels?: Record<string, string>; memoryMiB?: number; reason?: string };   // the reason why it left
 ```
+
+`alive` comes at most twice a second while anything arrives from the device, and at least once a second while it is well. `left` comes before the
+`NodeLost` of its pods, so that nobody starts them again on a node that is gone.
 
 `memoryMiB` is enforced by the engine. The kernel turns the memory of a Go image into an import, compiles each image once, and
 gives every pod a memory with its own maximum. In JavaScript images the limit applies to each wasm memory, not to the JavaScript
@@ -116,7 +124,16 @@ class Cluster extends EventTarget {
                        signal?: AbortSignal }): Promise<Cluster>;             // the signal gives up a start that did not resolve yet
   fetch(service: string, path: string, init?: RequestInit): Promise<Response>;  // real HTTP/1.1 over the pod network
   kill(pod: string): Promise<void>;
+  join(node: string, channel: MessagePort, labels?: Record<string, string>): Promise<void>;
+  remove(node: string): Promise<void>;
   stop(graceMs?: number): Promise<void>;                                      // 5000 when left out
+}
+class Kubelet extends EventTarget {                                           // on the device that joins
+  static start(opts: { baseUrl: string; channel: MessagePort; memoryMiB: number; images: string[];
+                       onpod?: (e: PodEvent) => void }): Promise<Kubelet>;
+  readonly pods: string[];
+  stop(): void;                                                               // says goodbye
+  unplug(): void;                                                             // does not
 }
 ```
 
@@ -125,7 +142,25 @@ class Cluster extends EventTarget {
 - `fetch` goes to port 8080 of the service. Another port is part of the name: `fetch('telemetry:4318', ...)`. It uses `method`, `headers`, `body` and `signal` of its `init` and ignores the rest. It never follows a redirect. A `ReadableStream`
   and a `Blob` are sent as they are read. Read or cancel the body of every answer: a large one holds back the pod that sends it until then.
 - `stop` ends the control plane, then the pods without a volume, then the others. Each of the three groups has `graceMs` to end by itself.
+- `node` is a `CustomEvent` whose `detail` is a `NodeEvent`. `join` resolves when the device introduced itself and rejects when it does not in
+  15 seconds. The names `local` and `page` are taken. `end` of a `Kubelet` is a `CustomEvent` with the reason, and comes once.
 - The types are in `client.d.ts`, next to `client.js`.
+
+### Between two devices
+
+One channel carries everything, as frames of at most 64 KiB: a byte with the kind, a big-endian `uint32` with the connection, and the rest.
+
+| Kind | Body |
+|---|---|
+| 0 control | JSON. `hello`, `welcome`, `goodbye`, `alive`, and what the kernel and a pod say to each other (`boot`, `created`, `dial`, ...) with the `pod` it is about |
+| 1 data | at most 32 KiB of a connection |
+| 2 credit | `uint32`, the bytes that the receiver consumed |
+| 3 accepted, 4 fin, 5 close | none |
+| 6 refused | the reason, as text |
+
+`hello` has the version of this protocol, the build, and the memory on offer. Another protocol is refused. Images are compared one by one, by their
+hashes, when a pod is sent. A connection keeps its window of 1 MiB across the channel, and a side that sends more than it has credit for broke the
+rules. So did one with more than 128 connections, or with a frame that makes no sense. That ends the node.
 
 Volumes live in OPFS, one directory per claim, and survive pod restarts and page reloads. A volume has one writer: a second pod waits
 for it and then fails with a clear message. The same is true for the whole cluster, which runs in one tab at a time.
@@ -171,13 +206,14 @@ people. `errors` is there when fields are wrong:
 
 | Route | |
 |---|---|
-| `GET /api/cluster` | memory (budget, reserved, used) and how many pods are ready or waiting |
+| `GET /api/cluster` | memory of all nodes (budget, reserved, used), and how many pods and nodes are ready |
+| `GET /api/nodes` | each with `status` (`Ready`, `NotReady`) and `since`, `labels`, `taints`, `joinedAt`, `heardAt` and `memory` |
 | `GET /api/deployments`, `GET /api/deployments/{name}` | desired and observed state |
 | `PUT /api/manifests` | body is YAML with many documents; applies all or nothing. `?prune=true` removes what is not in it |
 | `PUT /api/deployments/{name}/scale` | `{"replicas": 3}` |
 | `POST /api/deployments/{name}/start` | wakes a deployment that sleeps when idle; repeat while it is in use |
 | `GET /api/services` | |
-| `GET /api/pods`, `DELETE /api/pods/{name}` | `memory.usedBytes` is missing when unknown |
+| `GET /api/pods`, `DELETE /api/pods/{name}` | `memory.usedBytes` is missing when unknown, `node` while the pod waits for one |
 | `GET /api/pods/{name}/logs?follow=&tailLines=&timestamps=` | |
 | `GET /api/events?follow=1` | newline-delimited JSON |
 
@@ -190,13 +226,18 @@ Manifests are a subset of Kubernetes: `apps/v1 Deployment`, `v1 Service`, `v1 Co
 `autoscaling/v2 HorizontalPodAutoscaler` with one external metric (`nats_consumer_pending`). An unsupported field is an error, never ignored.
 A pod has one container and at most one volume, a Service has `targetPort` equal to `port`, and there are no CPU limits, because a page cannot
 enforce them. The same files must apply to a real k3s, so browser-only choices go in annotations: `cluster.browser/image`,
-`cluster.browser/scale-to-zero` and `cluster.browser/idle-seconds`. What only Linux needs is in `deploy/kustomization.yaml`; the page sends
+`cluster.browser/scale-to-zero`, `cluster.browser/idle-seconds` and, on the pod template, `cluster.browser/egress`: the only targets that the pod
+may open connections to, as `service:port` with spaces between them. What only Linux needs is in `deploy/kustomization.yaml`; the page sends
 `deploy/base/*.yaml` alone. The image name is the same on both sides; on Linux it is a container with the same code. Images in Python and
 JavaScript keep their logic apart from the transport, because there they use ordinary sockets.
 
 - A rollout past its progress deadline goes back to the last revision that worked. Kubernetes only reports it. A rollback
   that misses its deadline too is only reported: the cause is then outside the revision.
-- The limits of all pods together must fit `CLUSTER_MEMORY_MIB` (2560). A pod that does not fit waits.
+- The limits of all pods of a node must fit its memory: `CLUSTER_MEMORY_MIB` (2560) here, and what a device offered there. A pod that fits nowhere
+  waits.
+- A pod chooses its node with `nodeSelector` and with `affinity.nodeAffinity.preferredDuringSchedulingIgnoredDuringExecution` (`In`, `NotIn`,
+  `Exists`, `DoesNotExist`). `tolerations` have the effects `NoSchedule` and `NoExecute`, and `tolerationSeconds`. `nodeName` is not supported: it
+  would go around the taints.
 - A Deployment with a volume has one replica, the strategy `Recreate` and no autoscaler. Anything else is refused.
 - `nats_consumer_pending` is what is waiting plus what was delivered and not acked (`num_pending + num_ack_pending`). Without the
   second part the autoscaler would scale down in the middle of a failure, when messages are between attempts.

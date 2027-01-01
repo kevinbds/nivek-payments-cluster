@@ -53,6 +53,8 @@ Nothing here is simulated, and some pieces had to be written because the usual o
   `OOMKilled`. There is no CPU limit, because a page cannot enforce one.
 - **Network.** Bytes go from pod to pod through message channels, with flow control and resets. On top of it run the ordinary HTTP, NATS and
   Postgres protocols. Killing a pod cuts its connections.
+- **Nodes.** The cluster starts with one node, the tab. Another browser can join as a second one and run some of the services, and when it dies
+  they start again in the first. See [docs/nodes.md](docs/nodes.md).
 - **Disk.** Volumes are folders in the private storage of the browser, and they survive restarts and reloads.
 - **Object store and Iceberg writer.** Both are written here in Go. The tests read the tables back with PyIceberg.
 - **Postgres** has a single session in the browser, so transactions wait for each other. Logical decoding does not work there, which is why
@@ -62,6 +64,8 @@ Nothing here is simulated, and some pieces had to be written because the usual o
 
 [docs/concurrency.md](docs/concurrency.md) removes one protection at a time and says what breaks, how to see it and what fixes it: lost updates,
 deadlocks, double charges, repeated deliveries and an event that never leaves. Five ways to change a balance can be compared under the same load.
+
+[docs/nodes.md](docs/nodes.md) puts a service in another device, such as a phone, and turns it off in the middle of the payments.
 
 ## Run it
 
@@ -114,7 +118,7 @@ go test -race ./...        # services, control plane, lake and telemetry, on Lin
 npm run test:runtime       # the browser runtime, in Node
 npm run test:wasm          # the network layer, compiled to WebAssembly
 npm run test:images        # after npm run build: Postgres, DuckDB and the fraud model, in Node and in Chromium
-npm run test:browser       # after npm run build: pods, crashes, volumes and a payment, in Chromium
+npm run test:browser       # after npm run build: pods, crashes, volumes, a payment and a second device that dies, in Chromium
 
 cd services/antifraud      # the fraud service, with Python 3.14
 pip install --require-hashes -r requirements.txt
