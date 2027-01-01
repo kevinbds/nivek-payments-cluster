@@ -3,7 +3,7 @@
 
 import assert from 'node:assert/strict';
 import { test, type TestContext } from 'node:test';
-import { Kubelet } from '../src/kubelet.ts';
+import { Kubelet, MAX_PODS } from '../src/kubelet.ts';
 import { Mux } from '../src/mux.ts';
 import type { PodSpec } from '../src/types.ts';
 
@@ -47,7 +47,7 @@ async function joined(t: TestContext) {
     cluster.close();
     port1.close();
   });
-  const boot = (pod: string) => cluster.tell({ t: 'boot', pod, spec: { ...SPEC }, image: 'sha' });
+  const boot = (pod: string, memoryMiB = SPEC.memoryMiB) => cluster.tell({ t: 'boot', pod, spec: { ...SPEC, memoryMiB }, image: 'sha' });
   return { kubelet, cluster, said, over, boot };
 }
 
@@ -67,6 +67,23 @@ test('the pods of a device fit in the memory that it lends, and end with it', as
   assert.deepEqual(over, []);
   kubelet.stop();
   assert.equal(alive(), 0);
+});
+
+test('small pods do not get around the limit: one too many is refused until another ends', async (t) => {
+  const { cluster, said, over, boot } = await joined(t);
+  for (let i = 1; i <= MAX_PODS; i++) boot(`web#${i}`, 1);
+  await pause();
+  assert.equal(alive(), MAX_PODS);
+  boot('web#late', 1);
+  await pause();
+  assert.deepEqual(said.at(-1), { t: 'created', pod: 'web#late', error: `this device already has ${MAX_PODS} pods, which is the most it runs` });
+  assert.equal(workers.length, MAX_PODS);
+  cluster.tell({ t: 'kill', pod: 'web#1' });
+  boot('web#next', 1);
+  await pause();
+  assert.deepEqual(said.at(-1), { t: 'created', pod: 'web#next' });
+  assert.equal(alive(), MAX_PODS);
+  assert.deepEqual(over, []);
 });
 
 test('a second boot of a pod ends the visit, and no worker stays behind', async (t) => {

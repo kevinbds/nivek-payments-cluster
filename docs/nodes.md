@@ -106,7 +106,7 @@ The two devices do not have to trust each other more than this:
   there opens connections only to the targets in the annotation `cluster.browser/egress` of its manifest (`nats:4222 telemetry:4318`), and to
   nothing without one. No other program of the cluster can be reached, and the control plane API never.
 - **The device** runs only images that its own page named, from its own origin, and only when they are the same build as the ones of the cluster. It
-  refuses volumes and anything above the memory that it offered, and leaves when the cluster breaks a rule, such as starting the same pod twice.
+  refuses volumes, anything above the memory that it offered and a ninth pod, and leaves when the cluster breaks a rule, such as starting the same pod twice.
 
 One thing remains, and no check can take it away: **whoever runs a service can lie in its name.** A hostile device with the fraud model can approve
 everything. The broker has no authorization, so a pod that may reach it can also publish on the subjects of the others. Invite the devices of
