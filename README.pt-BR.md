@@ -33,6 +33,7 @@ flowchart LR
 |---|---|---|
 | Serviços | Go 1.27, pgx, nats.go | [`internal/`](internal) |
 | Fila | o `nats-server` 2.15 oficial com JetStream, num disco que sobrevive a uma queda (uma falta de energia pode perder o último quarto de segundo) | [`cmd/broker`](cmd/broker) |
+| Fila em vários aparelhos | o mesmo servidor, com uma cópia de cada mensagem por página, por qualquer canal que a página traga | [`cmd/broker/cluster.go`](cmd/broker/cluster.go), [`docs/members.md`](docs/members.md) |
 | Banco | o PostgreSQL 19 compilado pelo PGlite, atrás de um pooler que fala o protocolo do Postgres | [`images/postgres`](images/postgres) |
 | Antifraude | CPython 3.14 (Pyodide) e nats-py | [`services/antifraud`](services/antifraud) |
 | Captura de mudanças (CDC) | triggers que gravam cada mudança na mesma transação | [`internal/cdc`](internal/cdc) |
@@ -63,6 +64,11 @@ Nada aqui é simulado, e algumas peças precisaram ser escritas porque as de sem
 perdidas, deadlocks, cobrança em dobro, entregas repetidas e um evento que nunca sai. Dá para comparar cinco jeitos de mudar um saldo sob a mesma
 carga.
 
+## Uma fila, vários aparelhos
+
+[docs/members.md](docs/members.md) (em inglês) põe a mesma fila em três páginas, cada uma com uma cópia de tudo. Feche a que lidera, e as outras duas
+escolhem um novo líder em cerca de três segundos, sem perder nada. Feche a segunda, e a última se recusa a confirmar.
+
 ## Como rodar
 
 É preciso ter Go 1.27 e Node 22.18 ou mais novo.
@@ -82,6 +88,7 @@ resposta do `cluster.fetch`: uma resposta grande segura o serviço que a envia a
 go test -race ./...        # serviços, plano de controle, lake e telemetria, no Linux
 npm run test:runtime       # o runtime do navegador, no Node
 npm run test:wasm          # a camada de rede, compilada para WebAssembly
+npm run test:members       # três filas em WebAssembly, cada uma num processo, com os líderes derrubados
 npm run test:images        # depois do npm run build: Postgres, DuckDB e o modelo de fraude, no Node e no Chromium
 npm run test:browser       # depois do npm run build: pods, quedas, volumes e um pagamento, no Chromium
 
