@@ -5,9 +5,20 @@ import { tmpdir } from 'node:os';
 import path from 'node:path';
 import { after, before, describe, test } from 'node:test';
 import { build } from './build.mjs';
+import { withSync } from './overlay.mjs';
 import { check, clientTypes, finish, goSources, join, PART } from './release.mjs';
 
 const root = path.resolve(import.meta.dirname, '..');
+
+describe('the overlay of Go', () => {
+  test('says which line moved when a version of Go changes what it replaces', async () => {
+    const { stdout } = spawnSync('go', ['env', 'GOROOT', 'GOVERSION'], { cwd: root, encoding: 'utf8' });
+    const [goroot, version] = stdout.trim().split('\n');
+    const source = await readFile(path.join(goroot, 'src/syscall/fs_js.go'), 'utf8');
+    assert.match(withSync(source, version), /f\.sync/);
+    assert.throws(() => withSync(source.replace('seeked  bool', 'seeked bool'), 'go1.99'), /fs_js\.go of go1\.99 is not the one.*\n\tseeked  bool/);
+  });
+});
 
 describe('generated assets of an image', () => {
   let dir;
