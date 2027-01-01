@@ -48,10 +48,19 @@ func newFakeHost() *fakeHost {
 }
 
 func (h *fakeHost) Watch(emit func(host.Event)) {
+	h.mu.Lock()
+	defer h.mu.Unlock()
 	h.emit = emit
 	for _, e := range h.joined {
 		emit(e)
 	}
+}
+
+// tell reports what a device said to whoever watches now.
+func (h *fakeHost) tell(e host.Event) {
+	h.mu.Lock()
+	defer h.mu.Unlock()
+	h.emit(e)
 }
 
 func (h *fakeHost) Create(ctx context.Context, spec host.Spec) error {

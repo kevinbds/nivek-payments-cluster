@@ -32,7 +32,7 @@ func (c *cluster) join(name string, memoryMiB int64) *device {
 }
 
 func (d *device) announce(memoryMiB int64) {
-	d.c.fake.emit(host.Event{Node: d.name, Type: host.NodeJoined, At: d.joined.UnixMilli(), MemoryMiB: memoryMiB, Labels: map[string]string{"kind": "phone"}})
+	d.c.fake.tell(host.Event{Node: d.name, Type: host.NodeJoined, At: d.joined.UnixMilli(), MemoryMiB: memoryMiB, Labels: map[string]string{"kind": "phone"}})
 }
 
 func (d *device) speak() {
@@ -43,7 +43,7 @@ func (d *device) speak() {
 		tick := time.NewTicker(heartbeat)
 		defer tick.Stop()
 		for {
-			d.c.fake.emit(host.Event{Node: d.name, Type: host.NodeAlive, At: time.Now().UnixMilli()})
+			d.c.fake.tell(host.Event{Node: d.name, Type: host.NodeAlive, At: time.Now().UnixMilli()})
 			select {
 			case <-ctx.Done():
 				return
@@ -56,7 +56,7 @@ func (d *device) speak() {
 // leave ends the channel of the device, as the kernel reports it.
 func (d *device) leave() {
 	d.quiet()
-	d.c.fake.emit(host.Event{Node: d.name, Type: host.NodeLeft, At: time.Now().UnixMilli(), Reason: "it left"})
+	d.c.fake.tell(host.Event{Node: d.name, Type: host.NodeLeft, At: time.Now().UnixMilli(), Reason: "it left"})
 	for _, p := range d.c.pods() {
 		if p.Node == d.name {
 			d.c.fake.exit(p.Name, 137, "NodeLost")
