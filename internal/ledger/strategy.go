@@ -3,7 +3,6 @@ package ledger
 import (
 	"context"
 	"errors"
-	"math/rand/v2"
 	"time"
 
 	"github.com/jackc/pgx/v5"
@@ -11,6 +10,7 @@ import (
 	"github.com/kevinbds/nivek-payments-cluster/internal/outbox"
 	"github.com/kevinbds/nivek-payments-cluster/internal/payments"
 	"github.com/kevinbds/nivek-payments-cluster/internal/pgxx"
+	"github.com/kevinbds/nivek-payments-cluster/internal/platform"
 	"go.opentelemetry.io/otel/attribute"
 	"go.opentelemetry.io/otel/metric"
 )
@@ -102,7 +102,7 @@ func (l *Ledger) post(ctx context.Context, t transfer) error {
 			return err
 		}
 		retries.Add(ctx, 1, metric.WithAttributes(attribute.String("ledger.strategy", l.name), attribute.String("reason", race)))
-		pause := rand.N(min(time.Millisecond<<min(attempt, 6), 50*time.Millisecond))
+		pause := platform.Jitter(min(time.Millisecond<<min(attempt, 6), 50*time.Millisecond))
 		select {
 		case <-ctx.Done():
 			return err

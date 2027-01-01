@@ -95,11 +95,7 @@ func Connect(ctx context.Context, name string) (*Client, error) {
 		nc.Close()
 		return nil, err
 	}
-	m := otel.Meter(scope)
-	c := &Client{NC: nc, JS: js, tracer: otel.Tracer(scope)}
-	c.handled, _ = m.Int64Counter("messaging.client.consumed.messages", metric.WithDescription("Messages handled, by outcome"))
-	c.duration, _ = m.Float64Histogram("messaging.process.duration", metric.WithUnit("s"),
-		metric.WithExplicitBucketBoundaries(.001, .0025, .005, .01, .025, .05, .1, .25, .5, 1, 2.5, 5, 10))
+	c := New(nc, js)
 	for _, cfg := range Streams {
 		if err := platform.WaitFor(ctx, "stream "+cfg.Name, refused, func() error { return c.declare(ctx, cfg) }); err != nil {
 			nc.Close()
@@ -107,6 +103,17 @@ func Connect(ctx context.Context, name string) (*Client, error) {
 		}
 	}
 	return c, nil
+}
+
+// New returns a client over connections that somebody else made, to a broker
+// that has the streams.
+func New(nc *nats.Conn, js jetstream.JetStream) *Client {
+	m := otel.Meter(scope)
+	c := &Client{NC: nc, JS: js, tracer: otel.Tracer(scope)}
+	c.handled, _ = m.Int64Counter("messaging.client.consumed.messages", metric.WithDescription("Messages handled, by outcome"))
+	c.duration, _ = m.Float64Histogram("messaging.process.duration", metric.WithUnit("s"),
+		metric.WithExplicitBucketBoundaries(.001, .0025, .005, .01, .025, .05, .1, .25, .5, 1, 2.5, 5, 10))
+	return c
 }
 
 func (c *Client) declare(ctx context.Context, cfg jetstream.StreamConfig) error {
