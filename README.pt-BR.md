@@ -44,7 +44,7 @@ flowchart LR
 
 ## O que muda num navegador
 
-Nada aqui é simulado, e algumas peças precisaram ser escritas porque as de sempre não cabem numa página.
+Nada no cluster é simulado, e algumas peças precisaram ser escritas porque as de sempre não cabem numa página.
 
 - **Kubernetes.** Os manifestos são `Deployment`, `Service`, `ConfigMap`, `PersistentVolumeClaim` e `HorizontalPodAutoscaler`. Quem os cumpre é
   um plano de controle feito para este projeto, com rollout, sondas, escala e escala a zero. Um campo que ele não atende é um erro, nunca ignorado.
@@ -62,6 +62,10 @@ Nada aqui é simulado, e algumas peças precisaram ser escritas porque as de sem
 [docs/concurrency.md](docs/concurrency.md) (em inglês) tira uma proteção por vez e diz o que quebra, como ver e o que conserta: atualizações
 perdidas, deadlocks, cobrança em dobro, entregas repetidas e um evento que nunca sai. Dá para comparar cinco jeitos de mudar um saldo sob a mesma
 carga.
+
+[docs/multiverse.md](docs/multiverse.md) (em inglês) roda o mesmo dia milhares de vezes, cada uma com outro azar, que sai de uma semente: pods que
+caem, respostas que se perdem. Ele acha o dia em que o cliente pagou duas vezes, encolhe esse dia e o repete passo a passo. Aqui o Postgres e a
+fila são dublês, e um Postgres de verdade confere as respostas do primeiro.
 
 ## Como rodar
 
@@ -81,7 +85,7 @@ resposta do `cluster.fetch`: uma resposta grande segura o serviço que a envia a
 ```sh
 go test -race ./...        # serviços, plano de controle, lake e telemetria, no Linux
 npm run test:runtime       # o runtime do navegador, no Node
-npm run test:wasm          # a camada de rede, compilada para WebAssembly
+npm run test:wasm          # a camada de rede e o multiverso, compilados para WebAssembly
 npm run test:images        # depois do npm run build: Postgres, DuckDB e o modelo de fraude, no Node e no Chromium
 npm run test:browser       # depois do npm run build: pods, quedas, volumes e um pagamento, no Chromium
 

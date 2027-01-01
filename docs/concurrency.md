@@ -191,3 +191,5 @@ go test -race -v -run TestKillPodsUnderLoad ./internal/payments                #
 ```
 
 The tests need the Postgres binaries on the machine.
+
+To see the same damage without waiting for luck, and step by step, use the [multiverse](multiverse.md).

@@ -125,7 +125,7 @@ class Cluster extends EventTarget {
 - `fetch` goes to port 8080 of the service. Another port is part of the name: `fetch('telemetry:4318', ...)`. It uses `method`, `headers`, `body` and `signal` of its `init` and ignores the rest. It never follows a redirect. A `ReadableStream`
   and a `Blob` are sent as they are read. Read or cancel the body of every answer: a large one holds back the pod that sends it until then.
 - `stop` ends the control plane, then the pods without a volume, then the others. Each of the three groups has `graceMs` to end by itself.
-- The types are in `client.d.ts`, next to `client.js`.
+- The types are in `client.d.ts`, next to `client.js`. `multiverse.js`, in the same folder, needs no cluster: see [multiverse.md](multiverse.md).
 
 Volumes live in OPFS, one directory per claim, and survive pod restarts and page reloads. A volume has one writer: a second pod waits
 for it and then fails with a clear message. The same is true for the whole cluster, which runs in one tab at a time.
