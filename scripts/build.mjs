@@ -72,7 +72,7 @@ async function buildRuntime(out, contents) {
     esbuild.build({
       absWorkingDir: root,
       metafile: true,
-      entryPoints: ['kernel', 'pod', 'client'].map((f) => path.join(root, 'runtime/src', `${f}.ts`)),
+      entryPoints: ['kernel', 'pod', 'client', 'member'].map((f) => path.join(root, 'runtime/src', `${f}.ts`)),
       outdir: out,
       bundle: true,
       format: 'esm',

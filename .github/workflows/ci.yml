@@ -65,6 +65,7 @@ jobs:
       - run: npm run typecheck
       - run: npm run test:runtime
       - run: npm run test:wasm
+      - run: npm run test:members
       - run: npm run build
       - run: npm run test:images
       - run: npm run test:browser

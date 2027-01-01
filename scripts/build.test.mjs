@@ -6,7 +6,7 @@ import path from 'node:path';
 import { after, before, describe, test } from 'node:test';
 import { build } from './build.mjs';
 import { withSync } from './overlay.mjs';
-import { check, clientTypes, finish, goSources, join, PART } from './release.mjs';
+import { check, finish, goSources, join, pageTypes, PART } from './release.mjs';
 
 const root = path.resolve(import.meta.dirname, '..');
 
@@ -88,7 +88,7 @@ describe('a release', () => {
     try {
       const out = path.join(dir, 'dist');
       await mkdir(path.join(dir, 'manifests'));
-      for (const f of ['client.js', 'kernel.js', 'pod.js', 'wasm_exec.js', 'images/index.json', 'source/old.go', 'index.html']) {
+      for (const f of ['client.js', 'member.js', 'kernel.js', 'pod.js', 'wasm_exec.js', 'images/index.json', 'source/old.go', 'index.html']) {
         await mkdir(path.dirname(path.join(out, f)), { recursive: true });
         await writeFile(path.join(out, f), f);
       }
@@ -100,13 +100,14 @@ describe('a release', () => {
     }
   });
 
-  test('has the types of its client in one file', async () => {
+  test('has the types of what a page imports in one file each', async () => {
     const dir = await mkdtemp(path.join(tmpdir(), 'types-'));
     try {
-      await writeFile(path.join(dir, 'client.d.ts'), await clientTypes());
+      for (const [file, text] of Object.entries(await pageTypes())) await writeFile(path.join(dir, file), text);
       await writeFile(
         path.join(dir, 'page.ts'),
         `import { Cluster, type ClusterEvent, type ClusterOptions, type PodEvent, type PodSpec } from './client.js';
+         import { type Link, Member, type MemberOptions, type Reply, type RequestInfo } from './member.js';
          const onpod = (e: PodEvent): number => e.at;
          const options: ClusterOptions = { baseUrl: '/', manifests: '', onpod, signal: new AbortController().signal };
          const cluster: Cluster = await Cluster.start(options);
@@ -114,8 +115,14 @@ describe('a release', () => {
          cluster.removeEventListener('pod', (e: ClusterEvent) => onpod(e.detail));
          cluster.addEventListener('error', (e) => e.message.trim());
          export const spec: PodSpec['memoryMiB'] = 64;
+         const member: Member = await Member.start({ baseUrl: '/', name: 'a', members: ['a', 'b', 'c'], volume: 'a', onpod, signal: new AbortController().signal } satisfies MemberOptions);
+         const link: Link = member.link('b', (bytes) => link.receive(bytes));
+         const reply: Reply = await member.request('x', 'y', { headers: {} } satisfies RequestInfo);
+         reply.headers['nats-sequence'] satisfies string | undefined;
          // @ts-expect-error: a page that gets any would not notice.
-         cluster.kill(64);`,
+         cluster.kill(64);
+         // @ts-expect-error
+         member.link(64);`,
       );
       const tsc = path.join(root, 'node_modules/typescript/bin/tsc');
       const flags = '--noEmit --strict --target es2022 --module esnext --moduleResolution bundler --lib es2022,dom,dom.iterable'.split(' ');
@@ -129,7 +136,7 @@ describe('a release', () => {
   test('is refused with anything that must not be published', async () => {
     const out = await mkdtemp(path.join(tmpdir(), 'release-'));
     try {
-      const good = { 'client.js': '', 'kernel.js': 'const url = "//# sourceMappingURL=x";', 'pod.js': '', 'wasm_exec.js': '', 'client.d.ts': '', 'manifests.yaml': '', 'LICENSES.txt': '', 'images/a.wasm': Buffer.alloc(PART), 'source/a.go': '' };
+      const good = { 'client.js': '', 'member.js': '', 'member.d.ts': '', 'kernel.js': 'const url = "//# sourceMappingURL=x";', 'pod.js': '', 'wasm_exec.js': '', 'client.d.ts': '', 'manifests.yaml': '', 'LICENSES.txt': '', 'images/a.wasm': Buffer.alloc(PART), 'source/a.go': '' };
       for (const [f, text] of Object.entries(good)) {
         await mkdir(path.dirname(path.join(out, f)), { recursive: true });
         await writeFile(path.join(out, f), text);
