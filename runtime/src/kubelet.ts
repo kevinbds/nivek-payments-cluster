@@ -16,6 +16,11 @@ import type { PodEvent, PodSpec } from './types.ts';
 
 /** The cluster answers the introduction at once, unless it is not there. */
 const WELCOME_PATIENCE = 15_000;
+/**
+ * Each pod costs the browser more than the memory of its program, and the limit of memory does not see that.
+ * The five services that may move and `telemetry` are six. The rest is for a pod that arrives before the old one is gone.
+ */
+export const MAX_PODS = 8;
 
 export interface KubeletOptions {
   /** Directory with the output of `npm run build`. Must be on the origin of the page, and the same build that the cluster runs. */
@@ -176,6 +181,7 @@ export class Kubelet extends EventTarget {
     if (spec.volume) throw new Error('this device runs no pod with a volume');
     if (!images.includes(spec.image)) throw new Error(`this device did not agree to run ${JSON.stringify(spec.image)}`);
     if (image !== this.#images.identity(spec.image)) throw new Error(`the image ${spec.image} is not the same on both devices: load the same version of the page`);
+    if (this.#pods.size >= MAX_PODS) throw new Error(`this device already has ${MAX_PODS} pods, which is the most it runs`);
     const used = [...this.#pods.values()].reduce((n, { spec }) => n + spec.memoryMiB, 0);
     if (used + spec.memoryMiB > memoryMiB) throw new Error(`this device has ${memoryMiB - used} of ${memoryMiB} MiB left`);
     return spec;
