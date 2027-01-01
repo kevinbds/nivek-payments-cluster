@@ -1,5 +1,6 @@
 // Command broker embeds the official NATS server. In the browser it accepts
 // connections from the kernel; on Linux the regular nats image does this job.
+// With NATS_MEMBERS it is one of several that keep the same streams.
 package main
 
 import (
@@ -31,15 +32,31 @@ func run() error {
 	if err != nil {
 		return err
 	}
+	others, err := membersFromEnv()
+	if err != nil {
+		return err
+	}
 	// The server confirms a message before it is on the disk, and whoever sent it
 	// forgets it then. A power cut loses what came after the last sync. The option
-	// that syncs every message opens files with O_SYNC, which js/wasm refuses.
-	s, err := server.NewServer(&server.Options{ServerName: platform.PodName(), DontListen: true, NoSigs: true, JetStream: true,
-		StoreDir: platform.Env("NATS_STORE_DIR", "/data"), SyncInterval: 250 * time.Millisecond, JetStreamMaxMemory: int64(maxMem) << 20, JetStreamMaxStore: int64(maxStore) << 20})
+	// that syncs every message would flush the whole volume each time.
+	opts := &server.Options{ServerName: platform.PodName(), DontListen: true, NoSigs: true, JetStream: true,
+		StoreDir: platform.Env("NATS_STORE_DIR", "/data"), SyncInterval: 250 * time.Millisecond, JetStreamMaxMemory: int64(maxMem) << 20, JetStreamMaxStore: int64(maxStore) << 20}
+	if others != nil {
+		if err := tuneRaft(quickTimes); err != nil {
+			return err
+		}
+		others.join(opts)
+	}
+	s, err := server.NewServer(opts)
 	if err != nil {
 		return err
 	}
 	s.ConfigureLogger()
+	if others != nil {
+		if err := others.bridge(); err != nil {
+			return err
+		}
+	}
 	s.Start()
 	if !s.ReadyForConnections(20 * time.Second) {
 		return os.ErrDeadlineExceeded
