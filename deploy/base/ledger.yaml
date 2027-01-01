@@ -17,6 +17,8 @@ spec:
     metadata:
       labels:
         app: ledger
+      annotations:
+        cluster.browser/egress: nats:4222 postgres:5432 telemetry:4318
     spec:
       containers:
         - name: ledger
