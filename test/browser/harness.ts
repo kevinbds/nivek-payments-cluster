@@ -8,7 +8,7 @@ import type { AddressInfo } from 'node:net';
 import { tmpdir } from 'node:os';
 import path from 'node:path';
 import { type BrowserContext, chromium, type Page } from 'playwright';
-import type { Cluster, ClusterOptions } from '../../runtime/src/client.ts';
+import type { Cluster, ClusterOptions, Kubelet } from '../../runtime/src/client.ts';
 import type { PodEvent, PodSpec } from '../../runtime/src/types.ts';
 
 const root = path.resolve(import.meta.dirname, '../..');
@@ -20,6 +20,10 @@ declare global {
   var start: (options?: Partial<ClusterOptions>) => Promise<void>;
   var events: PodEvent[];
   var until: (test: (e: PodEvent) => boolean, ms?: number) => Promise<PodEvent>;
+  /** The side of a page on a WebRTC connection: what it says to the other one, and the channel. */
+  var wire: { local: (remote?: string) => Promise<string>; accept: (remote: string) => Promise<void>; port: Promise<MessagePort> };
+  var kubelet: Kubelet;
+  var lend: (memoryMiB: number, images: string[]) => Promise<void>;
 }
 
 /** Builds the fixtures and the images a test file needs. Go's cache makes the repeated ones cheap. */
@@ -31,7 +35,9 @@ export async function buildImages(images: string[]): Promise<void> {
   const js: Record<string, string> = {};
   for (const name of images) {
     const fixture = path.join(root, 'test/browser/fixtures', name);
+    const image = path.join(root, 'images', name);
     if (await exists(path.join(fixture, 'index.ts'))) js[name] = fixture;
+    else if (await exists(path.join(image, 'index.ts'))) js[name] = image;
     else if (await exists(fixture)) go[name] = `./test/browser/fixtures/${name}`;
     else go[name] = `./cmd/${name}`;
   }
@@ -51,11 +57,33 @@ export class Browser {
     this.#profile = profile;
   }
 
+  /** Joins another browser to the cluster of this one, through a WebRTC connection between the two. */
+  async join(device: Browser, node: string, memoryMiB: number, images: string[], labels: Record<string, string> = {}): Promise<void> {
+    await device.page.goto(this.page.url()); // the same files
+    const offer = await this.page.evaluate(() => wire.local());
+    const answer = await device.page.evaluate((o) => wire.local(o), offer);
+    await this.page.evaluate((a) => wire.accept(a), answer);
+    await Promise.all([
+      device.page.evaluate(([memoryMiB, images]) => lend(memoryMiB, images), [memoryMiB, images] as const),
+      this.page.evaluate(async ([node, labels]) => cluster.join(node, await wire.port, labels), [node, labels] as const),
+    ]);
+  }
+
+  /** The process of the page dies with everything that runs in it, and nobody says a word about it. */
+  async crash(): Promise<void> {
+    const devtools = await this.#context.newCDPSession(this.page);
+    const gone = this.page.waitForEvent('crash');
+    devtools.send('Page.crash').catch(() => {}); // it never answers
+    await gone;
+  }
+
   /** A real profile on disk: in a private window OPFS lives in memory, which is not what visitors have. */
   static async open(folder = dist): Promise<Browser> {
     const server = await serveFiles(folder);
     const profile = await mkdtemp(path.join(tmpdir(), 'payments-cluster-'));
-    const context = await chromium.launchPersistentContext(profile);
+    // Two browsers on one machine find each other by its own addresses, and there may be no network around it.
+    const args = ['--disable-features=WebRtcHideLocalIpsWithMdns', '--allow-loopback-in-peer-connection'];
+    const context = await chromium.launchPersistentContext(profile, { args });
     const page = context.pages()[0] ?? (await context.newPage());
     page.on('pageerror', (err) => console.error('page:', err));
     page.on('console', (m) => {
@@ -163,7 +191,7 @@ export class Browser {
 const PAGE = `<!doctype html>
 <title>test</title>
 <script type="module">
-  import { Cluster } from '/cluster/client.js';
+  import { Cluster, Kubelet } from '/cluster/client.js';
   const waiting = new Set();
   window.events = [];
   const onpod = (e) => { events.push(e); for (const check of waiting) check(e); };
@@ -185,6 +213,37 @@ const PAGE = `<!doctype html>
     const check = (e) => { if (test(e)) { clearTimeout(timer); waiting.delete(check); resolve(e); } };
     waiting.add(check);
   });
+  window.lend = async (memoryMiB, images) => {
+    window.kubelet = await Kubelet.start({ baseUrl: '/cluster/', channel: await wire.port, memoryMiB, images, onpod });
+  };
+
+  // docs/nodes.md explains this function.
+  function portOf(channel) {
+    const { port1, port2 } = new MessageChannel();
+    const waiting = [];
+    const flush = () => { while (waiting.length > 0 && channel.readyState === 'open' && channel.bufferedAmount < 1 << 20) channel.send(waiting.shift()); };
+    channel.binaryType = 'arraybuffer';
+    channel.bufferedAmountLowThreshold = 1 << 19;
+    channel.onopen = channel.onbufferedamountlow = flush;
+    channel.onmessage = ({ data }) => port1.postMessage(new Uint8Array(data), [data]);
+    port1.onmessage = ({ data }) => { waiting.push(data); flush(); };
+    return port2;
+  }
+  const connection = new RTCPeerConnection();
+  const { promise: port, resolve: found } = Promise.withResolvers();
+  connection.ondatachannel = ({ channel }) => found(portOf(channel));
+  window.wire = {
+    port,
+    async local(remote) {
+      if (remote) await connection.setRemoteDescription(JSON.parse(remote));
+      else found(portOf(connection.createDataChannel('node')));
+      const gathered = new Promise((done) => { connection.onicegatheringstatechange = () => connection.iceGatheringState === 'complete' && done(); });
+      await connection.setLocalDescription();
+      await gathered;
+      return JSON.stringify(connection.localDescription);
+    },
+    accept: (remote) => connection.setRemoteDescription(JSON.parse(remote)),
+  };
 </script>`;
 
 const TYPES: Record<string, string> = { '.js': 'text/javascript', '.mjs': 'text/javascript', '.json': 'application/json', '.wasm': 'application/wasm' };
