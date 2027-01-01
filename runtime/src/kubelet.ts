@@ -130,7 +130,11 @@ export class Kubelet extends EventTarget {
     if (t === 'welcome') return this.#welcome.resolve();
     if (t === 'goodbye') return this.#finish(typeof m.reason === 'string' ? m.reason : 'the cluster ended');
     if (typeof uid !== 'string') throw new Violation(`a message ${JSON.stringify(t)} about no pod`);
-    if (t === 'boot') return void this.#boot(uid, m.spec, m.image);
+    if (t === 'boot') {
+      // Every pod has its own uid. A second one would take the place of the first, whose worker nobody would count or end.
+      if (this.#pods.has(uid)) throw new Violation(`a second boot of the pod ${JSON.stringify(uid)}`);
+      return void this.#boot(uid, m.spec, m.image);
+    }
     const pod = this.#pods.get(uid);
     if (!pod) return void via?.close();
     if (t === 'kill') return this.#end(uid);
