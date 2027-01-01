@@ -52,21 +52,24 @@ export async function finish(out, images, contents, manifests = path.join(root, 
   await check(out);
 }
 
-/** The types of client.js in one file: the interfaces that client.ts takes from types.ts are copied into it. */
+/** The types of client.js in one file: the interfaces of types.ts and the whole of kubelet.ts are copied into it. */
 export async function clientTypes() {
   const types = await readFile(path.join(root, 'runtime/src/types.ts'), 'utf8');
   const to = await mkdtemp(path.join(tmpdir(), 'client-types-'));
   let outputText;
+  let kubelet;
   try {
     const tsc = path.join(root, 'node_modules/typescript/bin/tsc');
     await run(process.execPath, [tsc, '--project', root, '--noEmit', 'false', '--declaration', '--emitDeclarationOnly', '--rootDir', root, '--outDir', to]);
     outputText = await readFile(path.join(to, 'runtime/src/client.d.ts'), 'utf8');
+    kubelet = await readFile(path.join(to, 'runtime/src/kubelet.d.ts'), 'utf8');
   } finally {
     await rm(to, { recursive: true, force: true });
   }
   const copy = (name) => new RegExp(`^export interface ${name} \\{.*?^\\}\\n`, 'ms').exec(types)[0];
   return outputText
     .replace(/^export type \{.*\} from '\.\/types\.ts';\n/m, '')
+    .replace(/^export \{.*\} from '\.\/kubelet\.ts';\n/m, () => kubelet.replace(/^import .*\n/gm, '').replace(/^export \{\};\n/m, ''))
     .replace(/^import type \{ (.*) \} from '\.\/types\.ts';\n/m, (_, names) => names.split(', ').map(copy).join(''));
 }
 

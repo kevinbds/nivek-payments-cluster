@@ -46,6 +46,14 @@ export class Images {
     return program;
   }
 
+  /** Says what the image is made of. Two copies with the same answer are the same image. */
+  identity(name: string): string {
+    const image = this.#index[name];
+    if (!image) throw new Error(`image ${JSON.stringify(name)} does not exist`);
+    if (image.kind === 'go') return image.sha256;
+    return [image.sha256, ...Object.values(image.assets).map((a) => a.sha256)].join();
+  }
+
   #download({ parts, size, sha256 }: SplitFile): Download {
     return { urls: parts.map((p) => this.#url(p, sha256)), size, sha256 };
   }

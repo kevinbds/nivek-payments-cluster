@@ -3,9 +3,10 @@
 import { request } from './http.ts';
 import { Network } from './net.ts';
 import type { KernelToPage, PageToKernel } from './protocol.ts';
-import type { PodEvent, PodSpec } from './types.ts';
+import type { NodeEvent, PodEvent, PodSpec } from './types.ts';
 
-export type { PodEvent, PodSpec } from './types.ts';
+export type { NodeEvent, PodEvent, PodSpec } from './types.ts';
+export { Kubelet, type KubeletEnd, type KubeletOptions } from './kubelet.ts';
 
 export interface ClusterOptions {
   /** Directory with the output of `npm run build`. Must be on the origin of the page. */
@@ -30,11 +31,15 @@ const CONTROL_PLANE: PodSpec = {
   labels: { app: 'control-plane' },
 };
 
-/** Fired as `pod` for everything that happens to a pod, log lines included. `error` means that the kernel broke. */
+/**
+ * Fired as `pod` for everything that happens to a pod, log lines included, and as
+ * `node` when a device joins or leaves. `error` means that the kernel broke.
+ */
 export type ClusterEvent = CustomEvent<PodEvent>;
 
 interface ClusterEvents {
   pod: ClusterEvent;
+  node: CustomEvent<NodeEvent>;
   error: ErrorEvent;
 }
 
@@ -118,6 +123,22 @@ export class Cluster extends EventTarget {
   }
 
   /**
+   * Lets another device run pods. `channel` is this end of whatever joins the two,
+   * and a Kubelet waits at the other. Resolves when the device is in the cluster,
+   * and then only pods whose manifest asks for it go there.
+   */
+  join(node: string, channel: MessagePort, labels: Record<string, string> = {}): Promise<void> {
+    if (this.#stopped) return Promise.reject(new Error('the cluster was asked to stop'));
+    return this.#call((call) => ({ t: 'join', call, node, labels, via: channel }), [channel]);
+  }
+
+  /** Takes a device out of the cluster. What ran there starts again somewhere else. */
+  remove(node: string): Promise<void> {
+    if (this.#stopped) return Promise.resolve();
+    return this.#call((call) => ({ t: 'remove', call, node }));
+  }
+
+  /**
    * Asks every pod to stop and kills the ones that take longer than the grace
    * period: first the control plane, then the pods without a volume, then the
    * rest. Volumes stay. The browser takes back the memory when it resolves.
@@ -145,11 +166,11 @@ export class Cluster extends EventTarget {
     throw new Error('the control plane did not become ready', { cause: last });
   }
 
-  #call(m: (call: number) => PageToKernel): Promise<void> {
+  #call(m: (call: number) => PageToKernel, transfer: Transferable[] = []): Promise<void> {
     const call = ++this.#called;
     return new Promise((resolve, reject) => {
       this.#calls.set(call, (error) => (error === undefined ? resolve() : reject(new Error(error))));
-      this.#send(m(call));
+      this.#send(m(call), transfer);
     });
   }
 
@@ -169,6 +190,9 @@ export class Cluster extends EventTarget {
         return;
       case 'event':
         this.dispatchEvent(new CustomEvent('pod', { detail: m.event }));
+        return;
+      case 'node':
+        this.dispatchEvent(new CustomEvent('node', { detail: m.event }));
         return;
       default:
         return this.#network.handle(m);

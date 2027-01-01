@@ -4,10 +4,13 @@
 
 import { Images } from './images.ts';
 import type { Frame } from './net.ts';
+import { type Process, RemoteNode } from './node.ts';
 import type { KernelToNet, KernelToPage, KernelToPod, NetToKernel, PageToKernel, PodToKernel } from './protocol.ts';
-import type { PodEvent, PodSpec } from './types.ts';
+import { isName, isRecord, PAGE, parseSpec } from './spec.ts';
+import type { NodeEvent, PodEvent, PodSpec } from './types.ts';
 
-const PAGE = 'page';
+/** What the control plane calls this browser. */
+const LOCAL_NODE = 'local';
 /** Delay before the control plane starts again: doubles until it stays up for a while. */
 const RESTART_MIN = 200;
 const RESTART_MAX = 10_000;
@@ -18,6 +21,8 @@ const MAX_DELAY = 2 ** 31 - 1;
 /** Someone with a side of a connection: a pod or the page. */
 interface Peer {
   readonly name: string;
+  /** Whether it may open connections there. */
+  mayDial(service: string, port: number): boolean;
   send(m: KernelToNet, transfer: Transferable[]): void;
 }
 
@@ -38,12 +43,14 @@ class Switch {
 
   handle(from: Peer, m: NetToKernel): void {
     if (m.t === 'closed') {
-      this.#conns.delete(m.id);
+      const conn = this.#conns.get(m.id);
+      if (conn?.from === from || conn?.to === from) this.#conns.delete(m.id);
       return;
     }
-    const to = this.#route(m.service);
+    const allowed = from.mayDial(m.service, m.port);
+    const to = allowed ? this.#route(m.service) : undefined;
     if (!to) {
-      m.via.postMessage({ refused: `no ready pod for ${m.service}` } satisfies Frame);
+      m.via.postMessage({ refused: allowed ? `no ready pod for ${m.service}` : `${m.service}:${m.port} is not in the egress of ${from.name}` } satisfies Frame);
       m.via.close();
       return;
     }
@@ -74,8 +81,10 @@ class Switch {
 class Pod implements Peer {
   readonly uid: string;
   readonly spec: PodSpec;
+  /** The device where it runs, or null for this browser. */
+  readonly node: RemoteNode | null;
   /** Null while the image is being downloaded and compiled. */
-  worker: Worker | null = null;
+  process: Process | null = null;
   startedAt = 0;
   dead = false;
   /** When the grace period of a stop ends, on the clock of performance.now(). */
@@ -83,18 +92,31 @@ class Pod implements Peer {
   killer: ReturnType<typeof setTimeout> | undefined;
   readonly ended = Promise.withResolvers<void>();
 
-  constructor(uid: string, spec: PodSpec) {
+  constructor(uid: string, spec: PodSpec, node: RemoteNode | null) {
     this.uid = uid;
     this.spec = spec;
+    this.node = node;
   }
 
   get name(): string {
     return this.spec.name;
   }
 
-  send(m: KernelToPod, transfer: Transferable[] = []): void {
-    this.worker?.postMessage(m, transfer);
+  mayDial(service: string, port: number): boolean {
+    const { egress } = this.spec;
+    return egress ? egress.includes(`${service}:${port}`) : !this.node;
   }
+
+  send(m: KernelToPod, transfer: Transferable[] = []): void {
+    this.process?.post(m, transfer);
+  }
+}
+
+/** A device that joined. */
+interface Node {
+  readonly remote: RemoteNode;
+  /** What was said about it when it joined, or null before that. */
+  joined: NodeEvent | null;
 }
 
 class Kernel {
@@ -102,9 +124,10 @@ class Kernel {
   readonly #controlPlane: PodSpec;
   readonly #page: (m: KernelToPage, transfer?: Transferable[]) => void;
   readonly #pods = new Map<string, Pod>();
+  readonly #nodes = new Map<string, Node>();
   readonly #switch = new Switch((name) => {
     const pod = this.#pods.get(name);
-    return pod?.worker ? pod : undefined;
+    return pod?.process ? pod : undefined;
   });
   #created = 0;
   #watcher: Pod | null = null;
@@ -118,7 +141,7 @@ class Kernel {
     this.#switch.setEndpoints(controlPlane.name, [controlPlane.name]);
   }
 
-  readonly page: Peer = { name: PAGE, send: (m, transfer) => this.#page(m, transfer) };
+  readonly page: Peer = { name: PAGE, mayDial: () => true, send: (m, transfer) => this.#page(m, transfer) };
 
   net(from: Peer, m: NetToKernel): void {
     this.#switch.handle(from, m);
@@ -128,26 +151,74 @@ class Kernel {
   async create(spec: PodSpec): Promise<void> {
     if (this.#stopping) throw new Error('the cluster is stopping');
     if (this.#pods.has(spec.name)) throw new Error(`pod ${spec.name} already exists`);
-    const pod = new Pod(`${spec.name}#${++this.#created}`, spec);
+    const node = spec.node === undefined ? null : this.#nodes.get(spec.node);
+    if (node === undefined || (node && !node.joined)) throw new Error(`node ${spec.node} is not in the cluster`);
+    const pod = new Pod(`${spec.name}#${++this.#created}`, spec, node?.remote ?? null);
     this.#pods.set(spec.name, pod);
-    let program;
+    let process;
     try {
-      program = await this.#images.program(spec);
+      process = await this.#start(pod);
     } catch (err) {
       // It may have been killed meanwhile, and the name may belong to another pod.
       if (!pod.dead) this.#pods.delete(spec.name);
       throw err;
     }
+    pod.process = process;
+  }
+
+  async #start(pod: Pod): Promise<Process> {
+    const { uid, spec, node } = pod;
+    if (node) return node.start(uid, spec, this.#images.identity(spec.image), (m) => this.#fromPod(pod, m));
+    const program = await this.#images.program(spec);
     if (pod.dead) throw new Error(`pod ${spec.name} was killed before it started`);
     const worker = new Worker(new URL(`pod.js?v=${BUILD}`, import.meta.url), { type: 'module', name: spec.name });
-    pod.worker = worker;
     worker.onmessage = (e: MessageEvent<PodToKernel>) => this.#fromPod(pod, e.data);
     worker.onerror = (e) => {
       e.preventDefault();
       this.#emit({ pod: spec.name, type: 'log', at: Date.now(), stream: 'stderr', line: e.message || 'the worker could not start' });
       this.#end(pod, 1, 'Error');
     };
-    pod.send({ t: 'boot', uid: pod.uid, spec, program, host: spec === this.#controlPlane });
+    const process: Process = { post: (m, transfer) => worker.postMessage(m, transfer), end: () => worker.terminate() };
+    process.post({ t: 'boot', uid, spec, program, host: spec === this.#controlPlane }, []);
+    return process;
+  }
+
+  /** Resolves when the device at the other end of the channel introduced itself. */
+  async join(name: string, labels: Record<string, string>, channel: MessagePort): Promise<void> {
+    if (!isName(name) || name === LOCAL_NODE) throw new Error(`invalid name for a node: ${JSON.stringify(name)}`);
+    if (!isRecord(labels)) throw new Error('invalid labels');
+    if (this.#stopping) throw new Error('the cluster is stopping');
+    if (this.#nodes.has(name)) throw new Error(`node ${name} already exists`);
+    const remote = new RemoteNode(channel, {
+      alive: () => this.#tellWatcher({ node: name, type: 'alive', at: Date.now() }),
+      lost: (reason) => this.#leave(name, node, reason),
+    });
+    const node: Node = { remote, joined: null };
+    this.#nodes.set(name, node);
+    const memoryMiB = await remote.ready;
+    node.joined = { node: name, type: 'joined', at: Date.now(), labels, memoryMiB };
+    this.#page({ t: 'node', event: node.joined });
+    this.#tellWatcher(node.joined);
+  }
+
+  /** Lets a device go. Its pods are over, and the control plane puts others in their place. */
+  remove(name: string): void {
+    const node = this.#nodes.get(name);
+    if (!node) return;
+    node.remote.close('the cluster let this device go');
+    this.#leave(name, node, 'it was removed');
+  }
+
+  #leave(name: string, node: Node, reason: string): void {
+    if (this.#nodes.get(name) !== node) return;
+    this.#nodes.delete(name);
+    if (node.joined) {
+      // Before the ends of its pods, or they would count as crashes.
+      const event: NodeEvent = { node: name, type: 'left', at: Date.now(), reason };
+      this.#page({ t: 'node', event });
+      this.#tellWatcher(event);
+    }
+    for (const pod of [...this.#pods.values()]) if (pod.node === node.remote) this.#end(pod, 137, 'NodeLost');
   }
 
   kill(name: string): void {
@@ -160,7 +231,7 @@ class Kernel {
     const pod = this.#pods.get(name);
     if (!pod) return;
     // While the image is on its way nothing runs that could be left half done.
-    if (!pod.worker) return this.kill(name);
+    if (!pod.process) return this.kill(name);
     const asked = pod.deadline !== Infinity;
     const deadline = performance.now() + graceMs;
     if (deadline < pod.deadline) {
@@ -188,6 +259,7 @@ class Kernel {
       for (const p of pods) this.stop(p.name, graceMs);
       await Promise.all(pods.map((p) => p.ended.promise));
     }
+    for (const { remote } of this.#nodes.values()) remote.close('the cluster stopped');
   }
 
   #fromPod(pod: Pod, m: PodToKernel): void {
@@ -211,12 +283,10 @@ class Kernel {
     if (pod.spec !== this.#controlPlane) return;
     switch (m.t) {
       case 'create':
-        parseSpec(m.spec)
-          .then((spec) => this.create(spec))
-          .then(
-            () => pod.send({ t: 'created', call: m.call }),
-            (err: unknown) => pod.send({ t: 'created', call: m.call, error: message(err) }),
-          );
+        this.#createFrom(m.spec).then(
+          () => pod.send({ t: 'created', call: m.call }),
+          (err: unknown) => pod.send({ t: 'created', call: m.call, error: message(err) }),
+        );
         return;
       case 'stop':
         return this.stop(m.pod, m.graceMs);
@@ -226,9 +296,10 @@ class Kernel {
         return this.#switch.setEndpoints(m.service, JSON.parse(m.pods) as string[]);
       case 'watch':
         this.#watcher = pod;
-        // A control plane that came back must find the pods that kept running.
+        // A control plane that came back must find the devices and the pods that kept running.
+        for (const { joined } of this.#nodes.values()) if (joined) this.#tellWatcher(joined);
         for (const p of this.#pods.values()) {
-          if (p !== pod && p.startedAt > 0) this.#notify({ pod: p.name, type: 'started', at: p.startedAt });
+          if (p !== pod && p.startedAt > 0) this.#tellWatcher({ pod: p.name, type: 'started', at: p.startedAt });
         }
         return;
     }
@@ -237,7 +308,8 @@ class Kernel {
   #end(pod: Pod, code: number, reason: NonNullable<PodEvent['reason']>): void {
     if (pod.dead) return;
     pod.dead = true;
-    pod.worker?.terminate();
+    if (pod.node) pod.node.end(pod.uid);
+    else pod.process?.end();
     clearTimeout(pod.killer);
     if (this.#pods.get(pod.name) === pod) this.#pods.delete(pod.name);
     this.#switch.drop(pod);
@@ -259,29 +331,18 @@ class Kernel {
     this.#restartDelay = Math.min(this.#restartDelay * 2, RESTART_MAX);
   }
 
+  async #createFrom(text: string): Promise<void> {
+    await this.create(parseSpec(JSON.parse(text)));
+  }
+
   #emit(event: PodEvent): void {
     this.#page({ t: 'event', event });
-    this.#notify(event);
+    this.#tellWatcher(event);
   }
 
-  #notify(event: PodEvent): void {
+  #tellWatcher(event: PodEvent | NodeEvent): void {
     this.#watcher?.send({ t: 'event', event: JSON.stringify(event) });
   }
-}
-
-async function parseSpec(text: string): Promise<PodSpec> {
-  const s = JSON.parse(text) as Partial<PodSpec>;
-  if (typeof s.name !== 'string' || !/^[a-z0-9]([a-z0-9-]*[a-z0-9])?$/.test(s.name)) throw new Error(`invalid pod name ${JSON.stringify(s.name)}`);
-  if (s.name === PAGE) throw new Error(`pod name ${PAGE} is reserved`);
-  if (typeof s.image !== 'string') throw new Error('pod without an image');
-  if (typeof s.memoryMiB !== 'number' || !Number.isInteger(s.memoryMiB) || s.memoryMiB < 1 || s.memoryMiB > 4096) {
-    throw new Error(`invalid memoryMiB ${JSON.stringify(s.memoryMiB)}`);
-  }
-  if (s.volume && (typeof s.volume.name !== 'string' || typeof s.volume.path !== 'string')) throw new Error('invalid volume');
-  // Go sends null for empty slices and maps.
-  const spec: PodSpec = { name: s.name, image: s.image, args: s.args ?? [], env: s.env ?? {}, memoryMiB: s.memoryMiB, labels: s.labels ?? {} };
-  if (s.volume) spec.volume = s.volume;
-  return spec;
 }
 
 function message(err: unknown): string {
@@ -307,6 +368,15 @@ self.onmessage = ({ data: m }: MessageEvent<PageToKernel>) => {
     case 'stop':
       void kernel.stopAll(m.graceMs).then(() => toPage({ t: 'done', call: m.call }));
       return;
+    case 'join':
+      kernel.join(m.node, m.labels, m.via).then(
+        () => toPage({ t: 'done', call: m.call }),
+        (err: unknown) => toPage({ t: 'done', call: m.call, error: message(err) }),
+      );
+      return;
+    case 'remove':
+      kernel.remove(m.node);
+      return toPage({ t: 'done', call: m.call });
     default:
       return kernel.net(kernel.page, m);
   }

@@ -95,13 +95,18 @@ describe('a release', () => {
       await writeFile(path.join(dir, 'client.d.ts'), await clientTypes());
       await writeFile(
         path.join(dir, 'page.ts'),
-        `import { Cluster, type ClusterEvent, type ClusterOptions, type PodEvent, type PodSpec } from './client.js';
+        `import { Cluster, type ClusterEvent, type ClusterOptions, Kubelet, type PodEvent, type PodSpec } from './client.js';
          const onpod = (e: PodEvent): number => e.at;
          const options: ClusterOptions = { baseUrl: '/', manifests: '', onpod, signal: new AbortController().signal };
          const cluster: Cluster = await Cluster.start(options);
          cluster.addEventListener('pod', (e) => e.detail.reason satisfies string | undefined);
          cluster.removeEventListener('pod', (e: ClusterEvent) => onpod(e.detail));
          cluster.addEventListener('error', (e) => e.message.trim());
+         const { port1, port2 } = new MessageChannel();
+         await cluster.join('phone', port1);
+         cluster.addEventListener('node', (e) => e.detail.reason satisfies string | undefined);
+         const kubelet = await Kubelet.start({ baseUrl: '/', channel: port2, memoryMiB: 64, images: ['antifraud'], onpod });
+         kubelet.unplug();
          export const spec: PodSpec['memoryMiB'] = 64;
          // @ts-expect-error: a page that gets any would not notice.
          cluster.kill(64);`,

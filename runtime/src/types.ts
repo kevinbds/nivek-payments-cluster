@@ -28,6 +28,13 @@ export interface PodSpec {
   memoryMiB: number;
   volume?: { name: string; path: string };
   labels: Record<string, string>;
+  /** The joined device where it runs. Missing means this browser. */
+  node?: string;
+  /**
+   * The only services it may open connections to, as `service:port`. Without the
+   * list there is no limit in this browser, and nothing is allowed on another device.
+   */
+  egress?: string[];
 }
 
 export interface PodEvent {
@@ -35,10 +42,22 @@ export interface PodEvent {
   type: 'started' | 'exited' | 'log' | 'usage';
   at: number;
   code?: number;
-  reason?: 'Completed' | 'Error' | 'OOMKilled' | 'Killed';
+  /** `NodeLost`: the device where it ran is gone. */
+  reason?: 'Completed' | 'Error' | 'OOMKilled' | 'Killed' | 'NodeLost';
   stream?: 'stdout' | 'stderr';
   line?: string;
   memoryBytes?: number;
+}
+
+/** What happens to a device that lends its memory. */
+export interface NodeEvent {
+  node: string;
+  type: 'joined' | 'alive' | 'left';
+  at: number;
+  labels?: Record<string, string>;
+  memoryMiB?: number;
+  /** Why it left. */
+  reason?: string;
 }
 
 export interface PodHost {

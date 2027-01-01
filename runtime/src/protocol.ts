@@ -1,6 +1,6 @@
 // Messages between the kernel worker and what runs around it.
 
-import type { PodEvent, PodSpec } from './types.ts';
+import type { NodeEvent, PodEvent, PodSpec } from './types.ts';
 
 /** From any network participant: a pod or the page. */
 export type NetToKernel =
@@ -48,14 +48,17 @@ export type PageToKernel =
   | NetToKernel
   | { t: 'start'; uid: string; controlPlane: PodSpec }
   | { t: 'kill'; call: number; pod: string }
-  | { t: 'stop'; call: number; graceMs: number };
+  | { t: 'stop'; call: number; graceMs: number }
+  | { t: 'join'; call: number; node: string; labels: Record<string, string>; via: MessagePort }
+  | { t: 'remove'; call: number; node: string };
 
 export type KernelToPage =
   | KernelToNet
   | { t: 'ready' }
   | { t: 'failed'; error: string }
   | { t: 'done'; call: number; error?: string }
-  | { t: 'event'; event: PodEvent };
+  | { t: 'event'; event: PodEvent }
+  | { t: 'node'; event: NodeEvent };
 
 declare global {
   /** Hash of the runtime, written by scripts/build.mjs. */
