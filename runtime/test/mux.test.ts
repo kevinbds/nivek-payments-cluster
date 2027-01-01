@@ -123,10 +123,77 @@ test('what a pod sent before it died still arrives, and then the connection is g
   const events: (number | string)[] = [];
   conn.bind((b) => events.push(b.byteLength), () => {}, (reset) => events.push(reset ? 'reset' : 'end'));
   client.handle({ t: 'reset', id: 'client/1' });
-  here.end('client/1');
+  here.end('client', 'client/1');
   await until(() => events.includes('reset'));
   assert.equal(events.length, 501);
   await until(() => here.size + there.size === 0);
+});
+
+test('two pods of one device talk to each other through the other device', async (t) => {
+  const { port1, port2 } = new MessageChannel();
+  const pods = new Map<string, Network>();
+  const cluster: Mux = new Mux({
+    side: 'kernel',
+    send: (f) => port1.postMessage(f, [f.buffer]),
+    control: ({ id, port }, via) => via && cluster.tell({ t: 'conn', pod: 'server', id: String(id), port, from: 'client' }, via),
+  });
+  const device: Mux = new Mux({
+    side: 'node',
+    send: (f) => port2.postMessage(f, [f.buffer]),
+    control: (c, via) => pods.get(String(c.pod))?.handle({ ...c, via } as KernelToNet),
+  });
+  port1.onmessage = ({ data }) => cluster.receive(data);
+  port2.onmessage = ({ data }) => device.receive(data);
+  t.after(() => {
+    cluster.close();
+    device.close();
+    port1.close();
+  });
+  const client = new Network('client', (m) => {
+    if (m.t === 'dial') device.tell({ t: 'dial', pod: 'client', id: m.id, port: m.port }, m.via);
+  });
+  const server = new Network('server', () => {});
+  pods.set('client', client).set('server', server);
+  server.listen(1, (c) => {
+    const s = new Stream(c);
+    void read(s).then(async (chunks) => {
+      for (const c of chunks) await s.write(c);
+      s.close();
+    });
+  });
+  const talk = async (): Promise<number> => {
+    const s = new Stream(await client.dial('server', 1));
+    await s.write(new Uint8Array(3 * WINDOW));
+    s.closeWrite();
+    const got = size(await read(s));
+    s.close();
+    return got;
+  };
+  assert.equal(await talk(), 3 * WINDOW);
+  await until(() => cluster.size + device.size === 0);
+
+  // Each pod holds one half, and only what is said about that pod ends it.
+  server.listen(2, () => {});
+  await client.dial('server', 2);
+  device.end('another', 'client/2');
+  device.end('client', 'client/2');
+  await until(() => device.size < 2);
+  assert.equal(device.size, 1);
+  device.end('server', 'client/2');
+  await until(() => device.size === 0);
+});
+
+test('a cluster cannot open two connections with one name, whoever has that name here', () => {
+  const ports: MessagePort[] = [];
+  const device = new Mux({ side: 'node', send: () => {}, control: (_, via) => void (via && ports.push(via)) });
+  const { port1, port2 } = new MessageChannel();
+  device.tell({ t: 'dial', pod: 'p', id: 'p/1' }, port2);
+  const conn = json({ t: 'conn', pod: 'q', id: 'p/1' });
+  device.receive(frame(0, 2, conn));
+  assert.equal(ports.length, 1);
+  assert.throws(() => device.receive(frame(0, 4, conn)), Violation);
+  device.close();
+  for (const p of [port1, ...ports]) p.close();
 });
 
 test('a frame that a correct peer never sends is a violation', () => {

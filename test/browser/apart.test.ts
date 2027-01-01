@@ -6,6 +6,9 @@ import { after, before, describe, test } from 'node:test';
 import { ANCHORED, Bank, manifests, STATELESS } from './bank.ts';
 import { Browser, buildImages } from './harness.ts';
 
+/** They talk to each other there: every one sends its traces to `telemetry`. */
+const MOVED = [...STATELESS, 'telemetry'];
+
 /** Nowhere but on a computer that joined. */
 const ELSEWHERE = `
       nodeSelector: {kind: computer}
@@ -18,7 +21,7 @@ describe('a cluster that is too large for one device', () => {
   let other: Browser;
 
   before(async () => {
-    await buildImages(['payments-cluster', 'broker', 'postgres', 'antifraud']);
+    await buildImages(['payments-cluster', 'broker', 'postgres', 'antifraud', 'telemetry']);
     [b, other] = await Promise.all([Browser.open(), Browser.open()]);
   });
   after(async () => {
@@ -28,16 +31,16 @@ describe('a cluster that is too large for one device', () => {
 
   test('every service without a disk runs on the other one', async () => {
     const bank = new Bank(b);
-    const stateless = async () => (await bank.pods()).filter((p) => STATELESS.includes(p.deployment));
-    await b.start({ manifests: [...(await manifests(ANCHORED)), ...(await manifests(STATELESS)).map((m) => m.replace('\n      containers:', ELSEWHERE))].join('\n---\n'), controlPlane: {} });
+    const moved = async () => (await bank.pods()).filter((p) => MOVED.includes(p.deployment));
+    await b.start({ manifests: [...(await manifests(ANCHORED)), ...(await manifests(MOVED)).map((m) => m.replace('\n      containers:', ELSEWHERE))].join('\n---\n'), controlPlane: {} });
     await bank.poll('pods that wait for a device', async () => {
-      const pods = await stateless();
-      return STATELESS.every((s) => pods.some((p) => p.deployment === s)) && pods.every((p) => p.reason === 'Unschedulable');
+      const pods = await moved();
+      return MOVED.every((s) => pods.some((p) => p.deployment === s)) && pods.every((p) => p.reason === 'Unschedulable');
     });
 
-    await b.join(other, 'computer', 512, ['payments-cluster', 'antifraud'], { kind: 'computer' });
+    await b.join(other, 'computer', 640, ['payments-cluster', 'antifraud', 'telemetry'], { kind: 'computer' });
     await bank.poll('all of them there', async () => {
-      const pods = await stateless();
+      const pods = await moved();
       return pods.every((p) => p.ready && p.node === 'computer');
     }, 90_000);
     for (let i = 0; i < 20; i++) {
