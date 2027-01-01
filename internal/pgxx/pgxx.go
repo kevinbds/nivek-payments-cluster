@@ -4,7 +4,6 @@ package pgxx
 import (
 	"context"
 	"errors"
-	"math/rand/v2"
 	"net"
 	"regexp"
 	"strings"
@@ -31,6 +30,23 @@ const scope = "github.com/kevinbds/nivek-payments-cluster/internal/pgxx"
 //
 // A pool has 4 connections, or as many as pool_max_conns in the URL says.
 func Open(ctx context.Context, service string) (*pgxpool.Pool, error) {
+	cfg, err := Config(service)
+	if err != nil {
+		return nil, err
+	}
+	pool, err := pgxpool.NewWithConfig(ctx, cfg)
+	if err != nil {
+		return nil, err
+	}
+	if err := platform.WaitFor(ctx, "postgres", refused, func() error { return pool.Ping(ctx) }); err != nil {
+		pool.Close()
+		return nil, err
+	}
+	return pool, nil
+}
+
+// Config is what Open connects with.
+func Config(service string) (*pgxpool.Config, error) {
 	url := platform.Env("DATABASE_URL", "postgres://postgres@postgres:5432/postgres?sslmode=disable")
 	cfg, err := pgxpool.ParseConfig(url)
 	if err != nil {
@@ -44,15 +60,7 @@ func Open(ctx context.Context, service string) (*pgxpool.Pool, error) {
 	cfg.ConnConfig.LookupFunc = func(_ context.Context, host string) ([]string, error) { return []string{host}, nil }
 	cfg.ConnConfig.RuntimeParams["application_name"] = service
 	cfg.ConnConfig.Tracer = queryTracer{otel.Tracer(scope)}
-	pool, err := pgxpool.NewWithConfig(ctx, cfg)
-	if err != nil {
-		return nil, err
-	}
-	if err := platform.WaitFor(ctx, "postgres", refused, func() error { return pool.Ping(ctx) }); err != nil {
-		pool.Close()
-		return nil, err
-	}
-	return pool, nil
+	return cfg, nil
 }
 
 // refused tells a wrong password, user or database from a server that is
@@ -120,7 +128,7 @@ func InTx(ctx context.Context, pool *pgxpool.Pool, opts pgx.TxOptions, f func(pg
 		select {
 		case <-ctx.Done():
 			return err
-		case <-time.After(wait/2 + rand.N(wait)):
+		case <-time.After(wait/2 + platform.Jitter(wait)):
 		}
 	}
 }

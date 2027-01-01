@@ -17,13 +17,16 @@ import { pathToFileURL } from 'node:url';
 import { promisify } from 'node:util';
 import * as esbuild from 'esbuild';
 import { described, generatedComponents, goComponents, goItself, npmComponents } from './notices.mjs';
+import { goOverlay } from './overlay.mjs';
 import { finish, goSources, PART } from './release.mjs';
 
 const run = promisify(execFile);
 const root = path.resolve(import.meta.dirname, '..');
 
 /** The Go images of the project. The ones without a folder yet are left out. */
-const GO_IMAGES = ['broker', 'payments-cluster', 'telemetry', 'lake-writer'];
+const GO_IMAGES = ['broker', 'payments-cluster', 'telemetry', 'lake-writer', 'multiverse'];
+/** What runs of these is their test binary: internal/multiverse says why. No pod uses them. */
+const TESTS = ['multiverse'];
 
 /**
  * @typedef {object} Options
@@ -42,11 +45,12 @@ export async function build(options = {}) {
   const images = path.join(out, 'images');
   await mkdir(images, { recursive: true });
   const old = await readIndex(images);
+  const overlay = await goOverlay();
   /** What went into each image, for a release. */
   const contents = options.release ? { known: await described(), images: {} } : null;
   const [, ...entries] = await Promise.all([
     buildRuntime(out, contents),
-    ...Object.entries(go).map(([name, pkg]) => buildGo(images, name, pkg, old[name], contents)),
+    ...Object.entries(go).map(([name, pkg]) => buildGo(images, name, pkg, old[name], contents, overlay)),
     ...Object.entries(js).map(([name, dir]) => buildJs(images, name, dir, contents)),
   ]);
   /** @type {Record<string, any>} */
@@ -70,7 +74,7 @@ async function buildRuntime(out, contents) {
     esbuild.build({
       absWorkingDir: root,
       metafile: true,
-      entryPoints: ['kernel', 'pod', 'client'].map((f) => path.join(root, 'runtime/src', `${f}.ts`)),
+      entryPoints: ['kernel', 'pod', 'client', 'member', 'multiverse', 'multiverse-worker'].map((f) => path.join(root, 'runtime/src', `${f}.ts`)),
       outdir: out,
       bundle: true,
       format: 'esm',
@@ -93,19 +97,20 @@ function bundled(metafile) {
   return files.flatMap(([f, { bytesInOutput }]) => (bytesInOutput > 0 && !f.startsWith('(disabled):') ? [f] : []));
 }
 
-async function buildGo(images, name, pkg, old, contents) {
+async function buildGo(images, name, pkg, old, contents, overlay) {
   const file = path.join(root, 'build/wasm', `${name}.wasm`);
   await mkdir(path.dirname(file), { recursive: true });
-  await run('go', ['build', '-trimpath', '-ldflags=-s -w', '-o', file, pkg], {
+  const test = TESTS.includes(name);
+  await run('go', [...(test ? ['test', '-c'] : ['build']), '-trimpath', '-overlay', overlay, '-ldflags=-s -w', '-o', file, pkg], {
     cwd: root,
     env: { ...process.env, GOOS: 'js', GOARCH: 'wasm' },
     maxBuffer: 16 << 20,
   }).catch((err) => {
-    throw new Error(`go build ${pkg} failed\n${err.stderr ?? err}`);
+    throw new Error(`go ${test ? 'test -c' : 'build'} ${pkg} failed\n${err.stderr ?? err}`);
   });
   const split = await splitFile(file, images, name, '.wasm', old);
   console.log(`${name}: ${(split.size / (1 << 20)).toFixed(1)} MiB in ${split.parts.length} part(s)`);
-  if (contents) contents.images[name] = { components: await goComponents(pkg), sources: await goSources(pkg) };
+  if (contents) contents.images[name] = { components: await goComponents(pkg, test), sources: await goSources(pkg, test) };
   return [name, { kind: 'go', ...split }];
 }
 

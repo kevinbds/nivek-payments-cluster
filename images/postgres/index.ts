@@ -84,7 +84,21 @@ export const run: JsPodMain = async (ctx) => {
   log('stopped after a checkpoint');
 };
 
-async function load({ fetchAsset }: JsPodContext) {
+/**
+ * A Postgres with an empty database in memory, without a pod. Each call blocks
+ * the thread, which is what a program that cannot wait for a promise needs.
+ */
+export async function alone(fetchAsset: Load['fetchAsset']): Promise<(messages: Uint8Array) => Uint8Array> {
+  const { wasm, bundle, seed } = await load({ fetchAsset });
+  const data = new PgData(Volume.memory(new MemoryDevice()));
+  data.create(...(await seed()));
+  const engine = await Engine.start(data, { wasm, bundle });
+  return (messages) => engine.runNow(messages);
+}
+
+type Load = Pick<JsPodContext, 'fetchAsset'>;
+
+async function load({ fetchAsset }: Load) {
   const [wasm, bundle] = await Promise.all([WebAssembly.compileStreaming(fetchAsset('pglite.wasm')), fetchAsset('pglite.data').then((r) => r.blob())]);
   const seed = async (): Promise<[Seed, Uint8Array]> => {
     const [index, packed] = await Promise.all([fetchAsset('seed.json'), fetchAsset('seed.bin')]);

@@ -33,6 +33,7 @@ flowchart LR
 |---|---|---|
 | Services | Go 1.27, pgx, nats.go | [`internal/`](internal) |
 | Queue | the official `nats-server` 2.15 with JetStream, on a disk that survives a crash (a power cut may lose the last quarter of a second) | [`cmd/broker`](cmd/broker) |
+| Queue on several devices | the same server with one copy of every message per page, over any channel the page brings | [`cmd/broker/cluster.go`](cmd/broker/cluster.go), [`docs/members.md`](docs/members.md) |
 | Database | PostgreSQL 19 as built by PGlite, behind a pooler that speaks the Postgres protocol | [`images/postgres`](images/postgres) |
 | Fraud model | CPython 3.14 (Pyodide) and nats-py | [`services/antifraud`](services/antifraud) |
 | Change data capture | triggers that write the change log in the same transaction | [`internal/cdc`](internal/cdc) |
@@ -44,7 +45,7 @@ flowchart LR
 
 ## What a browser changes
 
-Nothing here is simulated, and some pieces had to be written because the usual ones do not fit in a page.
+Nothing in the cluster is simulated, and some pieces had to be written because the usual ones do not fit in a page.
 
 - **Kubernetes.** The manifests are `Deployment`, `Service`, `ConfigMap`, `PersistentVolumeClaim` and `HorizontalPodAutoscaler`. The program
   that carries them out is a control plane written for this project. It does rollouts, probes, scaling and scale to zero. A field that it does
@@ -65,7 +66,16 @@ Nothing here is simulated, and some pieces had to be written because the usual o
 [docs/concurrency.md](docs/concurrency.md) removes one protection at a time and says what breaks, how to see it and what fixes it: lost updates,
 deadlocks, double charges, repeated deliveries and an event that never leaves. Five ways to change a balance can be compared under the same load.
 
+[docs/multiverse.md](docs/multiverse.md) plays the same day thousands of times, each with other bad luck that comes from a seed: pods that crash,
+answers that get lost. It finds the day when a customer paid twice, makes it small and plays it again, step by step. Here Postgres and the queue
+are doubles, and a real Postgres checks the answers of the first.
+
 [docs/nodes.md](docs/nodes.md) puts a service in another device, such as a phone, and turns it off in the middle of the payments.
+
+## One queue, several devices
+
+[docs/members.md](docs/members.md) puts the same queue on three pages, each with a copy of everything. Close the one that leads, and the other two
+choose a new leader in about three seconds with nothing lost. Close a second one, and the last refuses to confirm.
 
 ## Run it
 
@@ -116,7 +126,8 @@ the service that sends it until then. The routes, the subjects of the queue, the
 ```sh
 go test -race ./...        # services, control plane, lake and telemetry, on Linux
 npm run test:runtime       # the browser runtime, in Node
-npm run test:wasm          # the network layer, compiled to WebAssembly
+npm run test:wasm          # the network layer and the multiverse, compiled to WebAssembly
+npm run test:members       # three brokers in WebAssembly, each in a process of its own, whose leaders are killed
 npm run test:images        # after npm run build: Postgres, DuckDB and the fraud model, in Node and in Chromium
 npm run test:browser       # after npm run build: pods, crashes, volumes, a payment and a second device that dies, in Chromium
 

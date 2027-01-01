@@ -60,6 +60,13 @@ export type KernelToPage =
   | { t: 'event'; event: PodEvent }
   | { t: 'node'; event: NodeEvent };
 
+/** To and from a worker of multiverse.ts. Input and output are the JSON of cmd/multiverse. */
+export type PageToMultiverse =
+  | { t: 'boot'; program: Program & { kind: 'go' }; memoryMiB: number; postgres: Program & { kind: 'js' } }
+  | { t: 'call'; method: 'play' | 'tell' | 'shrink' | 'check'; input: string };
+
+export type MultiverseToPage = { t: 'ready' } | { t: 'answer'; error: string | null; output: string };
+
 declare global {
   /** Hash of the runtime, written by scripts/build.mjs. */
   const BUILD: string;

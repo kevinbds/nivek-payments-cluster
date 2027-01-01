@@ -15,7 +15,7 @@ Everything two parts of the system must agree on. Change this file and the code 
 
 | Pod | Image | Command | Port | Notes |
 |---|---|---|---|---|
-| `nats` | `broker.wasm` | | 4222, 8080 | official NATS server, JetStream, volume `/data` |
+| `nats` | `broker.wasm` | | 4222, 8080 | official NATS server, JetStream, volume `/data`. With `NATS_MEMBERS` it is one of several, on port 6222 |
 | `postgres` | JS (PGlite) | | 5432, 8080 | one session behind a pooler in transaction mode, volume `/data` |
 | `control-plane` | `payments-cluster.wasm` | `control-plane` | 8080 | started by the kernel, starts everything else |
 | `telemetry` | `telemetry.wasm` | | 4318, 8080 | OTLP in, PromQL and trace queries out |
@@ -82,7 +82,7 @@ interface PodConn {
 
 ### Images
 
-`npm run build` writes `dist/`: `kernel.js`, `client.js`, `images/<name>.wasm` split in parts of at most 20 MiB with a manifest
+`npm run build` writes `dist/`: `kernel.js`, `client.js`, `member.js`, `images/<name>.wasm` split in parts of at most 20 MiB with a manifest
 (`images/index.json`: size, sha256, parts), and `images/<name>/index.js` for JavaScript images. A JavaScript image lives in
 `images/<name>/` and exports `run: JsPodMain` (`runtime/src/types.ts`). It may import from `runtime/src/` (HTTP server and client
 over `PodConn` are in `runtime/src/http.ts`).
@@ -144,7 +144,27 @@ class Kubelet extends EventTarget {                                           //
 - `stop` ends the control plane, then the pods without a volume, then the others. Each of the three groups has `graceMs` to end by itself.
 - `node` is a `CustomEvent` whose `detail` is a `NodeEvent`. `join` resolves when the device introduced itself and rejects when it does not in
   15 seconds. The names `local` and `page` are taken. `end` of a `Kubelet` is a `CustomEvent` with the reason, and comes once.
-- The types are in `client.d.ts`, next to `client.js`.
+- The types are in `client.d.ts`, next to `client.js`. `multiverse.js`, in the same folder, needs no cluster: see [multiverse.md](multiverse.md).
+
+### A broker shared by several pages
+
+```ts
+class Member {
+  static start(opts: { baseUrl: string; name: string; members: string[]; volume: string;   // members: the same list on every page
+                       memoryMiB?: number; env?: Record<string, string>;
+                       onpod?: (e: PodEvent) => void; signal?: AbortSignal }): Promise<Member>;
+  link(to: string, send: (bytes: Uint8Array) => void): { receive(bytes: Uint8Array): void; close(): void };
+  request(subject: string, body?: Uint8Array | string, opts?: { headers?: Record<string, string>; timeoutMs?: number }): Promise<Reply>;
+  requestMany(...): Promise<Reply[]>;       // the same arguments, for an answer in many messages
+  fetch(path: string): Promise<Response>;   // the monitoring endpoints of the server
+  ended: Promise<void>;
+  kill(): void;
+  stop(graceMs?: number): Promise<void>;
+}
+```
+
+It is in `member.js`, with no kernel and no control plane. [members.md](members.md) says what the channel must do and what each answer means.
+A member and a whole cluster may run in the same browser, because their volumes have different names.
 
 ### Between two devices
 

@@ -13,7 +13,7 @@ missing, except in CI. The fraud service needs Python 3.14.
 ```sh
 gofmt -l . && go vet ./... && staticcheck ./...
 go test -race ./...
-npm run typecheck && npm run test:runtime && npm run test:wasm
+npm run typecheck && npm run test:runtime && npm run test:wasm && npm run test:members
 npm run build && npm run test:images && npm run test:browser
 ```
 
