@@ -249,7 +249,11 @@ const PAGE = `<!doctype html>
     async local(remote) {
       if (remote) await connection.setRemoteDescription(JSON.parse(remote));
       else found(portOf(connection.createDataChannel('node')));
-      const gathered = new Promise((done) => { connection.onicegatheringstatechange = () => connection.iceGatheringState === 'complete' && done(); });
+      // The addresses of this machine are there at once. Without a network around it, the end of the search takes longer than the test.
+      const gathered = new Promise((done) => {
+        connection.onicegatheringstatechange = () => connection.iceGatheringState === 'complete' && done();
+        setTimeout(done, 1000);
+      });
       await connection.setLocalDescription();
       await gathered;
       return JSON.stringify(connection.localDescription);
