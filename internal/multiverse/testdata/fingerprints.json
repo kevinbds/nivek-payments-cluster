@@ -1,0 +1,13 @@
+{
+  "atomic": "d51d085aae10c48b",
+  "atomic, many sessions": "fcb4b2227c67120e",
+  "naive": "97139626ac002316",
+  "naive, many sessions": "0c7561ed8f49fa3e",
+  "optimistic": "7f245e5e50ba8671",
+  "optimistic, many sessions": "a4b23512110ead21",
+  "pessimistic": "71e87094fb1b5c5f",
+  "pessimistic, many sessions": "42d8c26d1bc4f54b",
+  "without dedup": "d51d085aae10c48b",
+  "without idempotency": "e8ac3dddc682e311",
+  "without outbox": "6c1955db22f2633e"
+}
