@@ -23,6 +23,6 @@
   "include": [
     "runtime/**/*.ts",
     "images/**/*.ts",
-    "test/browser/**/*.ts"
+    "test/**/*.ts"
   ]
 }

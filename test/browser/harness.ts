@@ -9,14 +9,16 @@ import { tmpdir } from 'node:os';
 import path from 'node:path';
 import { type BrowserContext, chromium, type Page } from 'playwright';
 import type { Cluster, ClusterOptions } from '../../runtime/src/client.ts';
+import type { Member } from '../../runtime/src/member.ts';
 import type { PodEvent, PodSpec } from '../../runtime/src/types.ts';
 
 const root = path.resolve(import.meta.dirname, '../..');
 const dist = path.join(root, 'build/test-dist');
 
 declare global {
-  // What page.html puts in the window.
+  // What the page puts in the window.
   var cluster: Cluster;
+  var startMember: typeof Member.start;
   var start: (options?: Partial<ClusterOptions>) => Promise<void>;
   var events: PodEvent[];
   var until: (test: (e: PodEvent) => boolean, ms?: number) => Promise<PodEvent>;
@@ -64,6 +66,14 @@ export class Browser {
     });
     await page.goto(`http://localhost:${(server.address() as AddressInfo).port}/`);
     return new Browser(page, context, server, profile);
+  }
+
+  /** One more page of the same site, in the same browser. */
+  async another(): Promise<Page> {
+    const page = await this.#context.newPage();
+    page.on('pageerror', (err) => console.error('page:', err));
+    await page.goto(this.page.url());
+    return page;
   }
 
   async close(): Promise<void> {
@@ -165,6 +175,8 @@ const PAGE = `<!doctype html>
 <title>test</title>
 <script type="module">
   import { Cluster } from '/cluster/client.js';
+  import { Member } from '/cluster/member.js';
+  window.startMember = Member.start;
   const waiting = new Set();
   window.events = [];
   const onpod = (e) => { events.push(e); for (const check of waiting) check(e); };

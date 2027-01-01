@@ -1,9 +1,9 @@
 // What turns the runtime and the images in dist/ into a folder that a static
 // host can serve:
 //
-//   client.js, kernel.js, pod.js, wasm_exec.js, images/   what build.mjs made
+//   client.js, member.js, kernel.js, pod.js, wasm_exec.js, images/   what build.mjs made
 //   multiverse.js, multiverse-worker.js   plays universes without a cluster, see docs/multiverse.md
-//   client.d.ts, multiverse.d.ts          the types of client.js and multiverse.js
+//   client.d.ts, member.d.ts, multiverse.d.ts   the types of what a page imports
 //   manifests.yaml   everything in deploy/base, to give to Cluster.start
 //   source/          the code inside the images and the manifests, at the paths that
 //                    code.file.path has in a span; index.json lists them, because
@@ -23,8 +23,10 @@ const root = path.resolve(import.meta.dirname, '..');
 /** Static hosts limit the size of a file; the smallest limit in common use is 25 MB. */
 export const PART = 20 << 20;
 
-const RUNTIME = ['client.js', 'kernel.js', 'pod.js', 'multiverse.js', 'multiverse-worker.js', 'wasm_exec.js', 'images'];
-const ADDED = ['client.d.ts', 'multiverse.d.ts', 'manifests.yaml', 'source', 'LICENSES.txt'];
+/** What a page imports. */
+const ENTRIES = ['client', 'member', 'multiverse'];
+const RUNTIME = [...ENTRIES.map((e) => `${e}.js`), 'kernel.js', 'pod.js', 'multiverse-worker.js', 'wasm_exec.js', 'images'];
+const ADDED = [...ENTRIES.map((e) => `${e}.d.ts`), 'manifests.yaml', 'source', 'LICENSES.txt'];
 /** What is worth reading. The inputs of an image may also have models and test data. */
 const CODE = /\.(go|ts|py|sql|yaml|txt)$/;
 
@@ -44,7 +46,7 @@ export async function goSources(pkg, test = false) {
  */
 export async function finish(out, images, contents, manifests = path.join(root, 'deploy/base')) {
   for (const f of ADDED) await rm(path.join(out, f), { recursive: true, force: true });
-  for (const [name, text] of Object.entries(await pageTypes())) await writeFile(path.join(out, name), text);
+  for (const [file, text] of Object.entries(await pageTypes())) await writeFile(path.join(out, file), text);
   const yaml = (await readdir(manifests)).filter((f) => f.endsWith('.yaml')).sort().map((f) => path.join(manifests, f));
   await writeFile(path.join(out, 'manifests.yaml'), join(await Promise.all(yaml.map((f) => readFile(f, 'utf8'))), images));
   await copySources(path.join(out, 'source'), [...yaml, ...Object.values(contents).flatMap((c) => c.sources)]);
@@ -54,26 +56,33 @@ export async function finish(out, images, contents, manifests = path.join(root, 
   await check(out);
 }
 
-/** The types of client.js and of multiverse.js, each in one file: the interfaces that client.ts takes from types.ts are copied into it. */
+/** The types of what a page imports, each in one file: the interfaces that come from another module are copied into it. */
 export async function pageTypes() {
-  const types = await readFile(path.join(root, 'runtime/src/types.ts'), 'utf8');
   const to = await mkdtemp(path.join(tmpdir(), 'page-types-'));
-  let client;
-  let multiverse;
   try {
     const tsc = path.join(root, 'node_modules/typescript/bin/tsc');
     await run(process.execPath, [tsc, '--project', root, '--noEmit', 'false', '--declaration', '--emitDeclarationOnly', '--rootDir', root, '--outDir', to]);
-    [client, multiverse] = await Promise.all(['client', 'multiverse'].map((f) => readFile(path.join(to, 'runtime/src', `${f}.d.ts`), 'utf8')));
+    const read = (name) => readFile(path.join(to, 'runtime/src', name), 'utf8');
+    return Object.fromEntries(await Promise.all(ENTRIES.map(async (e) => [`${e}.d.ts`, await inOneFile(await read(`${e}.d.ts`), read)])));
   } finally {
     await rm(to, { recursive: true, force: true });
   }
-  const copy = (name) => new RegExp(`^export interface ${name} \\{.*?^\\}\\n`, 'ms').exec(types)[0];
-  return {
-    'client.d.ts': client
-      .replace(/^export type \{.*\} from '\.\/types\.ts';\n/m, '')
-      .replace(/^import type \{ (.*) \} from '\.\/types\.ts';\n/m, (_, names) => names.split(', ').map(copy).join('')),
-    'multiverse.d.ts': multiverse,
-  };
+}
+
+const FROM = /^(?:import|export) type \{ (.*) \} from '\.\/(.*)\.ts';\n/gm;
+
+async function inOneFile(text, read) {
+  /** Each interface once, also when it is both imported and exported. */
+  const copies = new Map();
+  for (const [, names, module] of text.matchAll(FROM)) {
+    const types = await read(`${module}.d.ts`);
+    for (const name of names.split(', ')) {
+      const copy = new RegExp(`^export interface ${name} \\{.*?^\\}\\n`, 'ms').exec(types);
+      if (!copy) throw new Error(`release: ${module}.ts has no interface ${name}, and a page needs its type`);
+      copies.set(name, copy[0]);
+    }
+  }
+  return [...copies.values(), text.replace(FROM, '')].join('');
 }
 
 /** One YAML document after the other. A pod whose image is missing would only fail in the browser. */
