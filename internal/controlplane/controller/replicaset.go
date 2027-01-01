@@ -90,7 +90,7 @@ func leastUseful(a, b *store.Pod) int {
 	}
 	return cmp.Or(
 		cmp.Compare(yes(a.Scheduled), yes(b.Scheduled)),
-		cmp.Compare(yes(a.Ready), yes(b.Ready)),
+		cmp.Compare(yes(a.Serving()), yes(b.Serving())),
 		cmp.Compare(b.Restarts, a.Restarts),
 		cmp.Compare(b.Sequence, a.Sequence))
 }

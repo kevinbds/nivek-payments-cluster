@@ -40,13 +40,19 @@ type fakeHost struct {
 	routeErr  error // of SetEndpoints
 	stopping  map[string]bool
 	stopTime  time.Duration // that a pod takes to stop when it is asked to
+	joined    []host.Event  // repeated to whoever watches
 }
 
 func newFakeHost() *fakeHost {
 	return &fakeHost{pods: map[string]host.Spec{}, endpoints: map[string][]string{}, stopping: map[string]bool{}}
 }
 
-func (h *fakeHost) Watch(emit func(host.Event)) { h.emit = emit }
+func (h *fakeHost) Watch(emit func(host.Event)) {
+	h.emit = emit
+	for _, e := range h.joined {
+		emit(e)
+	}
+}
 
 func (h *fakeHost) Create(ctx context.Context, spec host.Spec) error {
 	h.mu.Lock()

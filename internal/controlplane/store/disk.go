@@ -19,7 +19,8 @@ import (
 )
 
 // snapshot is the content of a state file. Endpoints are not in it: they are
-// computed again and sent to the host after a restart.
+// computed again and sent to the host after a restart. Neither are nodes: the
+// host says which ones are still there.
 type snapshot struct {
 	Sequence    int64                          `json:"sequence"`
 	ConfigMaps  map[string]*manifest.ConfigMap `json:"configMaps"`

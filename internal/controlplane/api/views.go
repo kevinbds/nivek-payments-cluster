@@ -60,7 +60,7 @@ func viewDeployment(t *store.Tables, d *store.Deployment) deploymentView {
 		r := revisionView{Name: rs.Name, Hash: rs.Hash, Revision: rs.Revision, Current: rs.Hash == d.Status.Rollout.Hash, Proven: rs.Proven,
 			Replicas: rs.Replicas, CreatedAt: rs.CreatedAt, Template: *rs.Template}
 		for _, p := range t.PodsOf(rs.Name) {
-			if p.Ready && !p.Deleting() {
+			if p.Serving() {
 				r.Ready++
 			}
 		}
@@ -100,6 +100,7 @@ func viewService(t *store.Tables, s *store.Service) serviceView {
 type podView struct {
 	Name       string            `json:"name"`
 	Deployment string            `json:"deployment"`
+	Node       string            `json:"node,omitempty"` // missing while it waits for one
 	Hash       string            `json:"hash"`
 	Labels     map[string]string `json:"labels"`
 	Image      string            `json:"image"`
@@ -122,12 +123,45 @@ type podMemory struct {
 }
 
 func viewPod(p *store.Pod, output *journal.Pods) podView {
-	v := podView{Name: p.Name, Deployment: p.Deployment, Hash: p.Hash, Labels: p.Labels, Image: p.Template.Image(), Phase: p.Phase(),
-		Ready: p.Ready && !p.Deleting(), Reason: p.Reason, Message: p.Message, Restarts: p.Restarts, LastExit: p.LastExit,
+	v := podView{Name: p.Name, Deployment: p.Deployment, Node: p.NodeName(), Hash: p.Hash, Labels: p.Labels, Image: p.Template.Image(), Phase: p.Phase(),
+		Ready: p.Serving(), Reason: p.Reason, Message: p.Message, Restarts: p.Restarts, LastExit: p.LastExit,
 		CreatedAt: p.CreatedAt, StartedAt: optional(p.StartedAt), DeletedAt: optional(p.DeletedAt),
 		Memory: podMemory{LimitBytes: p.Memory(), UsedBytes: used(p, output)}}
 	if p.Reason == store.ReasonCrashLoop {
 		v.RetryAt = optional(p.RetryAt)
+	}
+	if p.Unreachable {
+		v.Reason, v.Message = store.ReasonNodeNotReady, "node "+p.Node+" does not answer"
+	}
+	return v
+}
+
+type nodeView struct {
+	Name     string            `json:"name"`
+	Labels   map[string]string `json:"labels"`
+	Taints   []manifest.Taint  `json:"taints"`
+	Status   string            `json:"status"` // Ready or NotReady
+	Since    time.Time         `json:"since"`  // of the status
+	JoinedAt time.Time         `json:"joinedAt"`
+	// HeardAt is the last sign of life, missing for the device of the control plane.
+	HeardAt *time.Time `json:"heardAt,omitempty"`
+	Memory  nodeMemory `json:"memory"`
+}
+
+type nodeMemory struct {
+	CapacityBytes int64 `json:"capacityBytes"`
+	ReservedBytes int64 `json:"reservedBytes"`
+	UsedBytes     int64 `json:"usedBytes"`
+}
+
+func viewNode(n *store.Node, heard time.Time, reserved, used int64) nodeView {
+	v := nodeView{Name: n.Name, Labels: n.Labels, Taints: n.Taints, Status: "Ready", Since: n.ReadyAt, JoinedAt: n.JoinedAt, HeardAt: optional(heard),
+		Memory: nodeMemory{CapacityBytes: n.Memory, ReservedBytes: reserved, UsedBytes: used}}
+	if !n.Ready {
+		v.Status = "NotReady"
+	}
+	if v.Taints == nil {
+		v.Taints = []manifest.Taint{}
 	}
 	return v
 }
@@ -150,7 +184,7 @@ func optional(t time.Time) *time.Time {
 
 type clusterView struct {
 	Memory struct {
-		BudgetBytes   int64 `json:"budgetBytes"`
+		BudgetBytes   int64 `json:"budgetBytes"`   // of all nodes
 		ReservedBytes int64 `json:"reservedBytes"` // limits of the scheduled pods
 		UsedBytes     int64 `json:"usedBytes"`     // last measurement
 	} `json:"memory"`
@@ -159,4 +193,8 @@ type clusterView struct {
 		Ready   int `json:"ready"`
 		Pending int `json:"pending"`
 	} `json:"pods"`
+	Nodes struct {
+		Total int `json:"total"`
+		Ready int `json:"ready"`
+	} `json:"nodes"`
 }

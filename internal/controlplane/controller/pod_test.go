@@ -297,7 +297,7 @@ func TestMemoryBudget(t *testing.T) {
 	synctest.Test(t, func(t *testing.T) {
 		s := memoryStore(t)
 		most := int64(0)
-		watch(s, func(tables *store.Tables) { most = max(most, MemoryInUse(tables)) })
+		watch(s, func(tables *store.Tables) { most = max(most, MemoryInUse(tables)[store.LocalNode]) })
 		c := start(t, s, newFakeHost(), Config{MemoryBudget: 160 << 20})
 		c.apply(options{name: "small", replicas: 2, memory: "32Mi"}.yaml())
 		c.apply(options{name: "large", replicas: 2, memory: "64Mi"}.yaml())

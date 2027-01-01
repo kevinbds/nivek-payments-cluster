@@ -31,7 +31,7 @@ globalThis.podhost = (() => {
     emit({ pod: name, type: 'exited', code, reason });
   };
   return {
-    pods, calls: [], images: new Map(),
+    pods, calls: [], images: new Map(), nodes: [],
     create(text) {
       const spec = JSON.parse(text);
       return new Promise((resolve, reject) => later(async () => {
@@ -56,6 +56,7 @@ globalThis.podhost = (() => {
     endpoints(service, list) { this.calls.push('endpoints ' + service + ' ' + list); },
     watch(cb) {
       watcher = cb;
+      for (const node of this.nodes) emit(node);
       later(() => { for (const [name, p] of pods) if (p.started) emit({ pod: name, type: 'started' }); });
     },
     crash(name) { later(() => end(name, 1, 'Error')); },
@@ -209,6 +210,32 @@ func TestStop(t *testing.T) {
 	}
 	if got := k.Get("calls").Call("join", "|").String(); got != "stop a 20|stop b 20|stop a 60000|stop a 20|stop b 20|stop a 60000" {
 		t.Errorf("calls %s", got)
+	}
+}
+
+func TestNodes(t *testing.T) {
+	h, e, k := setup(t)
+	k.Get("nodes").Call("push", js.Global().Get("JSON").Call("parse", `{"node": "phone", "type": "joined", "memoryMiB": 128, "labels": {"kind": "phone"}}`))
+	s := spec("a", "x")
+	s.Node, s.Egress = "phone", []string{}
+	if err := h.Create(t.Context(), s); err != nil {
+		t.Fatal(err)
+	}
+	running(t, h)
+	e.mu.Lock()
+	defer e.mu.Unlock()
+	if first := e.list[0]; first.Type != host.Started || first.Pod != "a" {
+		t.Errorf("first event %+v", first)
+	}
+	if !slices.ContainsFunc(e.list, func(v host.Event) bool {
+		return v.Type == host.NodeJoined && v.Node == "phone" && v.MemoryMiB == 128 && v.Labels["kind"] == "phone" && v.At == 1000
+	}) {
+		t.Errorf("events %+v", e.list)
+	}
+	// An empty list is not the same as none: it allows nothing.
+	got := js.Global().Get("JSON").Call("stringify", k.Get("pods").Call("get", "a").Get("spec")).String()
+	if !strings.Contains(got, `"node":"phone"`) || !strings.Contains(got, `"egress":[]`) {
+		t.Errorf("spec %s", got)
 	}
 }
 

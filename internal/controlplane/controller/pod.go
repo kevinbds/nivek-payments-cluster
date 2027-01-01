@@ -58,6 +58,8 @@ func (c *Cluster) reconcilePod(ctx context.Context, name string) (time.Duration,
 		return 0, nil
 	case p.Deleting():
 		return c.finish(p)
+	case p.Unreachable:
+		return 0, nil // nobody would hear it, and the node controller decides
 	case p.State == store.PodWaiting && p.Scheduled:
 		if wait := time.Until(p.RetryAt); wait > 0 {
 			return wait, nil
@@ -69,7 +71,12 @@ func (c *Cluster) reconcilePod(ctx context.Context, name string) (time.Duration,
 	return 0, nil
 }
 
+// grace is zero for a pod that cannot hear that it should stop. Its connections
+// must end, or the queue would keep giving it messages.
 func grace(p *store.Pod) time.Duration {
+	if p.Unreachable {
+		return 0
+	}
 	return time.Duration(*p.Template.Spec.TerminationGracePeriodSeconds) * time.Second
 }
 
@@ -264,7 +271,7 @@ func hostSpec(t *store.Tables, p *store.Pod) (host.Spec, error) {
 		args[i] = expand(args[i], env)
 	}
 	spec := host.Spec{Name: p.Name, Image: p.Template.Image(), Args: args, Env: env, MemoryMiB: p.Memory() >> 20, Labels: p.Labels,
-		Services: names(t.Services.List(), serviceName)}
+		Services: names(t.Services.List(), serviceName), Node: p.Node, Egress: p.Template.Egress()}
 	if claim := p.Template.Claim(); claim != "" {
 		spec.Volume = &host.Volume{Name: claim, Path: c.VolumeMounts[0].MountPath}
 	}

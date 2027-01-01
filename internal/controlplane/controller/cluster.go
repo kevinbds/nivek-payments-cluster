@@ -31,6 +31,10 @@ type Config struct {
 	RestartBackoff, RestartBackoffMax time.Duration
 	// AutoscalerPeriod is the time between two readings of a metric.
 	AutoscalerPeriod time.Duration
+	// NodeMonitorGracePeriod is how long a joined device may be silent before
+	// its node is NotReady. UnreachableToleration is how long a pod stays on it
+	// after that when its manifest does not say.
+	NodeMonitorGracePeriod, UnreachableToleration time.Duration
 }
 
 func (c *Config) defaults() {
@@ -46,6 +50,9 @@ func (c *Config) defaults() {
 	def(&c.RestartBackoff, 10*time.Second)
 	def(&c.RestartBackoffMax, 5*time.Minute)
 	def(&c.AutoscalerPeriod, 5*time.Second)
+	// The defaults of Kubernetes since 1.32.
+	def(&c.NodeMonitorGracePeriod, 50*time.Second)
+	def(&c.UnreachableToleration, 5*time.Minute)
 }
 
 // Cluster is the state, the host and the controllers between them.
@@ -59,19 +66,21 @@ type Cluster struct {
 	// Pending reads how many messages a consumer still has to finish.
 	Pending func(ctx context.Context, stream, consumer string) (int64, error)
 
-	loops    []*loop
-	observer *observer
-	probes   *http.Client
-	probers  probers
-	scaling  scalingHistory
-	creating sync.Map // name of a pod to the context.CancelFunc of its Host.Create
+	loops      []*loop
+	nodes      *loop
+	heartbeats heartbeats
+	observer   *observer
+	probes     *http.Client
+	probers    probers
+	scaling    scalingHistory
+	creating   sync.Map // name of a pod to the context.CancelFunc of its Host.Create
 }
 
 // New wires the controllers. Nothing runs before Run.
 func New(s *store.Store, h host.Host, cfg Config) *Cluster {
 	cfg.defaults()
 	c := &Cluster{Store: s, Host: h, Events: journal.NewEvents(1000), Output: journal.NewPods(256 << 10), Config: cfg,
-		observer: newObserver(), probers: probers{active: map[string]*prober{}}, scaling: scalingHistory{}}
+		observer: newObserver(), probers: probers{active: map[string]*prober{}}, scaling: scalingHistory{}, heartbeats: heartbeats{last: map[string]time.Time{}}}
 	// Each request gets its own connection: a probe must notice a pod that no
 	// longer accepts them.
 	client := func() *http.Client {
@@ -92,8 +101,9 @@ func New(s *store.Store, h host.Host, cfg Config) *Cluster {
 	}
 	c.probes = client()
 	c.Pending = brokerPending(client())
+	c.nodes = c.nodeLoop()
 	c.loops = []*loop{
-		c.deploymentLoop(), c.replicaSetLoop(), c.schedulerLoop(), c.podLoop(), c.probeLoop(), c.endpointsLoop(), c.autoscalerLoop(),
+		c.deploymentLoop(), c.replicaSetLoop(), c.schedulerLoop(), c.podLoop(), c.probeLoop(), c.endpointsLoop(), c.autoscalerLoop(), c.nodes,
 	}
 	s.Subscribe(func(changes []store.Change) {
 		for _, l := range c.loops {
@@ -105,6 +115,7 @@ func New(s *store.Store, h host.Host, cfg Config) *Cluster {
 		}
 	})
 	s.Subscribe(c.stopCreating)
+	c.addLocalNode()
 	return c
 }
 
@@ -248,6 +259,7 @@ func names[T any](list []*T, name func(*T) string) []string {
 func podName(p *store.Pod) string               { return p.Name }
 func deploymentName(d *store.Deployment) string { return d.Metadata.Name }
 func serviceName(s *store.Service) string       { return s.Metadata.Name }
+func nodeName(n *store.Node) string             { return n.Name }
 func autoscalerName(a *store.Autoscaler) string { return a.Metadata.Name }
 
 func earliest(a, b time.Duration) time.Duration {

@@ -123,6 +123,7 @@ const (
 	ReasonLivenessFailed  = "LivenessProbeFailed"
 	ReasonStartupFailed   = "StartupProbeFailed"
 	ReasonReadinessFailed = "ReadinessProbeFailed"
+	ReasonNodeNotReady    = "NodeNotReady"
 )
 
 // Pod is one replica. It keeps its name when its container restarts.
@@ -136,10 +137,16 @@ type Pod struct {
 	Sequence   int64                 `json:"sequence"` // creation order
 	CreatedAt  time.Time             `json:"createdAt"`
 
-	Scheduled bool     `json:"scheduled"` // holds its memory and its volume
-	State     PodState `json:"state"`
-	Reason    string   `json:"reason,omitempty"`
-	Message   string   `json:"message,omitempty"`
+	Scheduled bool `json:"scheduled"` // holds its memory and its volume
+	// Node is the device that joined where the pod runs, and empty for this one.
+	Node string `json:"node,omitempty"`
+	// Unreachable is true while that device does not answer. Nobody knows then
+	// how the pod is.
+	Unreachable bool `json:"unreachable,omitempty"`
+
+	State   PodState `json:"state"`
+	Reason  string   `json:"reason,omitempty"`
+	Message string   `json:"message,omitempty"`
 
 	Starts    int       `json:"starts"`   // containers created, also tells one from the next
 	Restarts  int       `json:"restarts"` // restarts after an exit
@@ -174,9 +181,24 @@ func (p *Pod) Memory() int64 { return p.Template.Container().Resources.Limits.Me
 // Deleting is true from the request to remove the pod until it is gone.
 func (p *Pod) Deleting() bool { return !p.DeletedAt.IsZero() }
 
+// Serving is true while the pod takes work: it passed its probes, its node
+// answers and nobody asked it to stop.
+func (p *Pod) Serving() bool { return p.Ready && !p.Unreachable && !p.Deleting() }
+
 // AvailableAt tells when a ready pod counts as available.
 func (p *Pod) AvailableAt(minReady time.Duration) (time.Time, bool) {
-	return p.ReadyAt.Add(minReady), p.Ready && !p.Deleting()
+	return p.ReadyAt.Add(minReady), p.Serving()
+}
+
+// NodeName is where the pod runs, or "" while it waits for a place.
+func (p *Pod) NodeName() string {
+	switch {
+	case !p.Scheduled:
+		return ""
+	case p.Node == "":
+		return LocalNode
+	}
+	return p.Node
 }
 
 // Phase is the one-word summary people read: the reason when there is one.
@@ -192,6 +214,20 @@ func (p *Pod) Phase() string {
 		return ReasonCreating
 	}
 	return p.Reason
+}
+
+// LocalNode is this device. It always answers: the control plane runs on it.
+const LocalNode = "local"
+
+// Node is a device that runs pods.
+type Node struct {
+	Name     string
+	Labels   map[string]string
+	Taints   []manifest.Taint
+	Memory   int64 // what its pods may have, in bytes
+	JoinedAt time.Time
+	Ready    bool
+	ReadyAt  time.Time // when Ready became what it is
 }
 
 // Service is the manifest as it was applied.

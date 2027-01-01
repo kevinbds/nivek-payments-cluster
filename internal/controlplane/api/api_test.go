@@ -156,6 +156,36 @@ func TestMemoryOfAPodThatDoesNotRun(t *testing.T) {
 	}
 }
 
+func TestNodes(t *testing.T) {
+	c, srv, _ := newServer(t)
+	addPod(t, c, "web-1", store.PodRunning)
+	addPod(t, c, "web-2", store.PodRunning)
+	c.Output.SetMemory("web-2", 20<<20)
+	_ = c.Store.Update(func(t *store.Tables) error {
+		t.Nodes.Put("phone", &store.Node{Name: "phone", Memory: 128 << 20, Taints: []manifest.Taint{{Key: manifest.TaintGuest, Effect: manifest.NoSchedule}}})
+		t.Pods.Modify("web-2", func(p *store.Pod) { p.Node, p.Ready, p.Unreachable = "phone", true, true })
+		return nil
+	})
+	var v struct{ Items []nodeView }
+	_, body := get(t, srv.URL+"/api/nodes")
+	if err := json.Unmarshal([]byte(body), &v); err != nil || len(v.Items) != 2 {
+		t.Fatalf("%s %v", body, err)
+	}
+	local, phone := v.Items[0], v.Items[1]
+	if local.Name != store.LocalNode || local.Status != "Ready" || local.HeardAt != nil || local.Memory.ReservedBytes != 64<<20 {
+		t.Errorf("%+v", local)
+	}
+	if phone.Status != "NotReady" || len(phone.Taints) != 1 || phone.Memory != (nodeMemory{128 << 20, 64 << 20, 20 << 20}) {
+		t.Errorf("%+v", phone)
+	}
+	var pods struct{ Items []podView }
+	_, body = get(t, srv.URL+"/api/pods")
+	if err := json.Unmarshal([]byte(body), &pods); err != nil || pods.Items[0].Node != store.LocalNode || pods.Items[1].Node != "phone" ||
+		pods.Items[1].Ready || pods.Items[1].Reason != store.ReasonNodeNotReady {
+		t.Errorf("%s %v", body, err)
+	}
+}
+
 // A page whose name was changed to point here sends its own name as the host.
 func TestOnlyThisMachine(t *testing.T) {
 	ok := http.HandlerFunc(func(http.ResponseWriter, *http.Request) {})

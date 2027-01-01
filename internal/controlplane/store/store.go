@@ -96,6 +96,7 @@ type Tables struct {
 	ReplicaSets Table[ReplicaSet]
 	Pods        Table[Pod]
 	Endpoints   Table[Endpoints]
+	Nodes       Table[Node]
 	// Sequence numbers pods in creation order.
 	Sequence int64
 }
@@ -141,6 +142,7 @@ func Open(dir string) (*Store, error) {
 	fill(s, &s.t.ReplicaSets, snap.ReplicaSets)
 	fill(s, &s.t.Pods, snap.Pods)
 	fill(s, &s.t.Endpoints, nil)
+	fill(s, &s.t.Nodes, nil)
 	return s, nil
 }
 

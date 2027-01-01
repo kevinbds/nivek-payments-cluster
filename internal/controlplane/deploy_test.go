@@ -84,6 +84,11 @@ func TestBaseManifests(t *testing.T) {
 			for _, e := range container.Env {
 				check(name+"/"+e.Name, e.Value)
 			}
+			for _, v := range pod.Egress() {
+				if !reachable[v] {
+					t.Errorf("%s: nothing listens on %s", name, v)
+				}
+			}
 			for _, from := range container.EnvFrom {
 				if tables.ConfigMaps.Get(from.ConfigMapRef.Name) == nil {
 					t.Errorf("%s: no ConfigMap %s", name, from.ConfigMapRef.Name)

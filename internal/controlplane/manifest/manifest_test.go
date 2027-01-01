@@ -3,6 +3,7 @@ package manifest
 import (
 	"encoding/json"
 	"errors"
+	"slices"
 	"strings"
 	"testing"
 )
@@ -77,6 +78,25 @@ spec:
           resources: {limits: {memory: 128Mi}}
           volumeMounts: [{name: data, mountPath: /data}]
       volumes: [{name: data, persistentVolumeClaim: {claimName: data}}]
+---
+apiVersion: apps/v1
+kind: Deployment
+metadata: {name: guest}
+spec:
+  selector: {matchLabels: {app: guest}}
+  template:
+    metadata: {labels: {app: guest}, annotations: {cluster.browser/egress: "nats:4222 telemetry:4318"}}
+    spec:
+      nodeSelector: {kubernetes.io/hostname: phone}
+      affinity:
+        nodeAffinity:
+          preferredDuringSchedulingIgnoredDuringExecution:
+            - weight: 100
+              preference: {matchExpressions: [{key: kind, operator: In, values: [phone]}]}
+      tolerations:
+        - {key: cluster.browser/guest, operator: Exists}
+        - {key: team, value: risk, effect: NoExecute, tolerationSeconds: 2}
+      containers: [{name: guest, image: guest, resources: {limits: {memory: 32Mi}}}]
 `
 
 func TestDefaultsAreTheOnesOfKubernetes(t *testing.T) {
@@ -84,7 +104,7 @@ func TestDefaultsAreTheOnesOfKubernetes(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if len(objects) != 6 {
+	if len(objects) != 7 {
 		t.Fatalf("got %d objects", len(objects))
 	}
 	d := objects[3].Value.(*Deployment)
@@ -133,6 +153,42 @@ func TestJSONRoundTrip(t *testing.T) {
 	}
 }
 
+func TestPlacement(t *testing.T) {
+	objects, err := Parse([]byte(valid))
+	if err != nil {
+		t.Fatal(err)
+	}
+	guest, api := objects[6].Value.(*Deployment).Spec.Template, objects[3].Value.(*Deployment).Spec.Template
+	if got := guest.Egress(); !slices.Equal(got, []string{"nats:4222", "telemetry:4318"}) || api.Egress() != nil {
+		t.Errorf("egress %q and %q", got, api.Egress())
+	}
+	if got := guest.Spec.Preference(map[string]string{"kind": "phone"}); got != 100 || guest.Spec.Preference(nil) != 0 {
+		t.Errorf("preference %d", got)
+	}
+	taints := []Taint{{Key: TaintGuest, Effect: NoSchedule}, {Key: "team", Value: "risk", Effect: NoExecute}}
+	if got := guest.Spec.Untolerated(taints); got != nil {
+		t.Errorf("does not tolerate %v", got)
+	}
+	taints[1].Value = "fraud"
+	if got := guest.Spec.Untolerated(taints); got == nil || got.Key != "team" {
+		t.Errorf("untolerated %v", got)
+	}
+	labels := map[string]string{"a": "1"}
+	for _, c := range []struct {
+		e    NodeExpression
+		want bool
+	}{
+		{NodeExpression{"a", OpIn, []string{"0", "1"}}, true}, {NodeExpression{"b", OpIn, []string{"1"}}, false},
+		{NodeExpression{"a", OpNotIn, []string{"1"}}, false}, {NodeExpression{"b", OpNotIn, []string{"1"}}, true},
+		{NodeExpression{"a", OpExists, nil}, true}, {NodeExpression{"b", OpExists, nil}, false},
+		{NodeExpression{"a", OpDoesNotExist, nil}, false}, {NodeExpression{"b", OpDoesNotExist, nil}, true},
+	} {
+		if got := (&NodeTerm{[]NodeExpression{c.e}}).Matches(labels); got != c.want {
+			t.Errorf("%v is %v", c.e, got)
+		}
+	}
+}
+
 // Each case edits the valid file and must fail in the right place.
 func TestProblems(t *testing.T) {
 	cases := map[string]struct{ old, new, object, path, message string }{
@@ -167,6 +223,15 @@ func TestProblems(t *testing.T) {
 		"name of a target port":    {"targetPort: http", "targetPort: HTTP", "Service/api", "spec.ports[0].targetPort", "at most 15 lowercase"},
 		"name of a pod port":       {"{name: http, containerPort: 8080}", "{name: http, containerPort: 8080}, {name: longer-than-that, containerPort: 1}", "Deployment/api", "spec.template.spec.containers[0].ports[1].name", "at most 15 lowercase"},
 		"port name without letter": {"{name: http, containerPort: 8080}", "{name: http, containerPort: 8080}, {name: \"80\", containerPort: 1}", "Deployment/api", "spec.template.spec.containers[0].ports[1].name", "at least one letter"},
+		"required affinity":        {"preferredDuringSchedulingIgnoredDuringExecution:", "requiredDuringSchedulingIgnoredDuringExecution:", "Deployment/guest", "spec.template.spec.affinity.nodeAffinity.requiredDuringSchedulingIgnoredDuringExecution", "unknown or unsupported"},
+		"weight of a preference":   {"weight: 100", "weight: 101", "Deployment/guest", "spec.template.spec.affinity.nodeAffinity.preferredDuringSchedulingIgnoredDuringExecution[0].weight", "from 1 to 100"},
+		"operator of a preference": {"operator: In,", "operator: Gt,", "Deployment/guest", "spec.template.spec.affinity.nodeAffinity.preferredDuringSchedulingIgnoredDuringExecution[0].preference.matchExpressions[0].operator", "must be In"},
+		"expression without value": {"values: [phone]", "values: []", "Deployment/guest", "spec.template.spec.affinity.nodeAffinity.preferredDuringSchedulingIgnoredDuringExecution[0].preference.matchExpressions[0].values", "is required"},
+		"key of a toleration":      {"key: team,", "key: my team,", "Deployment/guest", "spec.template.spec.tolerations[1].key", "the name of a label"},
+		"effect of a toleration":   {"effect: NoExecute,", "effect: Sometimes,", "Deployment/guest", "spec.template.spec.tolerations[1].tolerationSeconds", "only has effect"},
+		"seconds without effect":   {"{key: cluster.browser/guest, operator: Exists}", "{key: cluster.browser/guest, operator: Exists, tolerationSeconds: 1}", "Deployment/guest", "spec.template.spec.tolerations[0].tolerationSeconds", "only has effect"},
+		"egress to no service":     {"nats:4222 telemetry:4318", "nats", "Deployment/guest", `spec.template.metadata.annotations["cluster.browser/egress"]`, "not a service and a port"},
+		"name of a node":           {"nodeSelector: {", "nodeName: phone\n      nodeSelector: {", "Deployment/guest", "spec.template.spec.nodeName", "unknown or unsupported"},
 		"two kinds":                {"kind: ConfigMap", "kind: ConfigMap\nkind: Service", "ConfigMap/shared", "kind", "repeated"},
 		"volume mounted elsewhere": {"volumeMounts: [{name: data", "volumeMounts: [{name: cache", "Deployment/store", "spec.template.spec.containers[0].volumeMounts[0].name", "name of a volume"},
 	}

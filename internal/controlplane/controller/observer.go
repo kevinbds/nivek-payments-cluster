@@ -79,9 +79,15 @@ func (c *Cluster) handleEvents() {
 			err = c.markRunning(e.Pod, e.Time())
 		case host.Exited:
 			err = c.ended(e.Pod, store.Exit{Code: e.Code, Reason: e.Reason, At: e.Time()})
+		case host.NodeJoined:
+			err = c.nodeJoined(e)
+		case host.NodeAlive:
+			c.nodeAlive(e.Node)
+		case host.NodeLeft:
+			err = c.nodeLeft(e.Node, e.Reason)
 		}
 		if err != nil {
-			slog.Error("event of the host not recorded", "pod", e.Pod, "type", e.Type, "err", err)
+			slog.Error("event of the host not recorded", "pod", e.Pod, "node", e.Node, "type", e.Type, "err", err)
 		}
 	}
 }
@@ -124,6 +130,7 @@ func (c *Cluster) synchronize(ctx context.Context, first bool) error {
 	var orphans []string
 	err = c.update(func(t *store.Tables, say say) error {
 		now := time.Now()
+		collectPods(t, now, say) // of devices that left while nobody was looking
 		for name, starts := range before {
 			p := t.Pods.Get(name)
 			if p == nil || p.State == store.PodWaiting || p.Starts != starts {

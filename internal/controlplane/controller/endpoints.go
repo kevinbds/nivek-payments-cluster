@@ -39,7 +39,7 @@ func (c *Cluster) endpointsLoop() *loop {
 	return l
 }
 
-func serving(p *store.Pod) bool { return p != nil && p.Ready && !p.Deleting() }
+func serving(p *store.Pod) bool { return p != nil && p.Serving() }
 
 // publish tells the host which pods are behind a service. Endpoints in the
 // store always mean "the host has this list": the pod controller relies on it

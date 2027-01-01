@@ -40,6 +40,7 @@ func New(c *controller.Cluster, done <-chan struct{}) http.Handler {
 	mux.HandleFunc("PUT /api/deployments/{name}/scale", s.scale)
 	mux.HandleFunc("POST /api/deployments/{name}/start", s.start)
 	mux.HandleFunc("PUT /api/manifests", s.apply)
+	mux.HandleFunc("GET /api/nodes", s.nodes)
 	mux.HandleFunc("GET /api/services", s.services)
 	mux.HandleFunc("GET /api/pods", s.pods)
 	mux.HandleFunc("DELETE /api/pods/{name}", s.deletePod)
@@ -187,6 +188,26 @@ func (s *server) services(w http.ResponseWriter, _ *http.Request) {
 	reply(w, http.StatusOK, map[string]any{"items": items})
 }
 
+func (s *server) nodes(w http.ResponseWriter, _ *http.Request) {
+	items := []nodeView{}
+	s.c.Store.View(func(t *store.Tables) {
+		reserved, used := controller.MemoryInUse(t), s.used(t)
+		for _, n := range t.Nodes.List() {
+			items = append(items, viewNode(n, s.c.HeardFrom(n.Name), reserved[n.Name], used[n.Name]))
+		}
+	})
+	reply(w, http.StatusOK, map[string]any{"items": items})
+}
+
+// used adds up the last measurements of the pods, by node.
+func (s *server) used(t *store.Tables) map[string]int64 {
+	sum := map[string]int64{}
+	for _, p := range t.Pods.List() {
+		sum[p.NodeName()] += used(p, s.c.Output)
+	}
+	return sum
+}
+
 func (s *server) pods(w http.ResponseWriter, _ *http.Request) {
 	items := []podView{}
 	s.c.Store.View(func(t *store.Tables) {
@@ -208,13 +229,20 @@ func (s *server) deletePod(w http.ResponseWriter, r *http.Request) {
 
 func (s *server) cluster(w http.ResponseWriter, _ *http.Request) {
 	var v clusterView
-	v.Memory.BudgetBytes = s.c.Config.MemoryBudget
 	s.c.Store.View(func(t *store.Tables) {
-		v.Memory.ReservedBytes = controller.MemoryInUse(t)
+		reserved, used := controller.MemoryInUse(t), s.used(t)
+		for _, n := range t.Nodes.List() {
+			v.Memory.BudgetBytes += n.Memory
+			v.Memory.ReservedBytes += reserved[n.Name]
+			v.Memory.UsedBytes += used[n.Name]
+			v.Nodes.Total++
+			if n.Ready {
+				v.Nodes.Ready++
+			}
+		}
 		for _, p := range t.Pods.List() {
-			v.Memory.UsedBytes += used(p, s.c.Output)
 			v.Pods.Total++
-			if p.Ready && !p.Deleting() {
+			if p.Serving() {
 				v.Pods.Ready++
 			}
 			if !p.Scheduled {

@@ -157,6 +157,10 @@ func (c *Cluster) repeat(ctx context.Context, p *store.Pod, container *manifest.
 		if ctx.Err() != nil {
 			return
 		}
+		if err != nil && c.silent(p.Node) {
+			timer.Reset(time.Duration(probe.PeriodSeconds) * time.Second)
+			continue
+		}
 		if err == nil {
 			successes, failures = successes+1, 0
 			if !state && successes >= probe.SuccessThreshold {

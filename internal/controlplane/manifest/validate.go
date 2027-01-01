@@ -18,6 +18,7 @@ var (
 	qualified = regexp.MustCompile(`^[a-zA-Z0-9]([-._a-zA-Z0-9]{0,61}[a-zA-Z0-9])?$`)
 	subdomain = regexp.MustCompile(`^[a-z0-9]([-a-z0-9]*[a-z0-9])?(\.[a-z0-9]([-a-z0-9]*[a-z0-9])?)*$`)
 	portName  = regexp.MustCompile(`^([a-z0-9]+-)*[a-z0-9]+$`)
+	address   = regexp.MustCompile(`^[a-z0-9]([-a-z0-9]*[a-z0-9])?:[1-9][0-9]{0,4}$`)
 )
 
 // maxGrace is the longest timer of a browser, 2^31-1 milliseconds. A longer one
@@ -80,16 +81,24 @@ func (d *decoder) metadata(m Metadata, limit int) {
 // labels also checks selectors.
 func (d *decoder) labels(path string, m map[string]string) {
 	for k, v := range m {
-		prefix, name, prefixed := strings.Cut(k, "/")
-		if !prefixed {
-			name = k
-		}
-		if !qualified.MatchString(name) || prefixed && (len(prefix) > 253 || !subdomain.MatchString(prefix)) {
-			d.fail(join(path, k), "the name of a label must have at most 63 letters, digits, '-', '_' and '.', start and end with a letter or digit, and only have a DNS name and '/' before that")
-		}
-		if v != "" && !qualified.MatchString(v) {
-			d.fail(join(path, k), "the value of a label must have at most 63 letters, digits, '-', '_' and '.', and start and end with a letter or digit")
-		}
+		d.labelName(join(path, k), k)
+		d.labelValue(join(path, k), v)
+	}
+}
+
+func (d *decoder) labelName(path, k string) {
+	prefix, name, prefixed := strings.Cut(k, "/")
+	if !prefixed {
+		name = k
+	}
+	if !qualified.MatchString(name) || prefixed && (len(prefix) > 253 || !subdomain.MatchString(prefix)) {
+		d.fail(path, "the name of a label must have at most 63 letters, digits, '-', '_' and '.', start and end with a letter or digit, and only have a DNS name and '/' before that")
+	}
+}
+
+func (d *decoder) labelValue(path, v string) {
+	if v != "" && !qualified.MatchString(v) {
+		d.fail(path, "the value of a label must have at most 63 letters, digits, '-', '_' and '.', and start and end with a letter or digit")
 	}
 }
 
@@ -232,11 +241,17 @@ func (d *decoder) deployment(o *Deployment) {
 	}
 	d.labels("spec.selector.matchLabels", s.Selector.MatchLabels)
 	d.labels("spec.template.metadata.labels", s.Template.Metadata.Labels)
-	d.annotations("spec.template.metadata.annotations", s.Template.Metadata.Annotations, AnnotationImage)
+	d.annotations("spec.template.metadata.annotations", s.Template.Metadata.Annotations, AnnotationImage, AnnotationEgress)
 	if v := s.Template.Metadata.Annotations[AnnotationImage]; v != "" && !ValidImage(v) {
 		d.fail(join("spec.template.metadata.annotations", AnnotationImage), imageRule)
 	}
+	for _, v := range s.Template.Egress() {
+		if !address.MatchString(v) {
+			d.fail(join("spec.template.metadata.annotations", AnnotationEgress), "%q is not a service and a port, such as nats:4222", v)
+		}
+	}
 	d.podSpec(&s.Template.Spec)
+	d.placement("spec.template.spec", &s.Template.Spec)
 
 	// Two processes that write to one directory corrupt it, and a rollout that
 	// waits for the new pod before it stops the old one would never end.
@@ -318,6 +333,63 @@ func (d *decoder) podSpec(s *PodSpec) {
 		if p := mounts[i].MountPath; !path.IsAbs(p) || path.Clean(p) != p || p == "/" {
 			d.fail(at(base+".containers[0].volumeMounts", i)+".mountPath", "must be a clean absolute path other than /")
 		}
+	}
+}
+
+// placement is where the pods may run and where they would rather.
+func (d *decoder) placement(base string, s *PodSpec) {
+	d.labels(base+".nodeSelector", s.NodeSelector)
+	if s.Affinity != nil && s.Affinity.NodeAffinity != nil {
+		path := base + ".affinity.nodeAffinity.preferredDuringSchedulingIgnoredDuringExecution"
+		for i, p := range s.Affinity.NodeAffinity.Preferred {
+			if p.Weight < 1 || p.Weight > 100 {
+				d.fail(at(path, i)+".weight", "must be from 1 to 100")
+			}
+			if len(p.Preference.MatchExpressions) == 0 {
+				d.fail(at(path, i)+".preference.matchExpressions", "is required")
+			}
+			for j, e := range p.Preference.MatchExpressions {
+				d.expression(at(at(path, i)+".preference.matchExpressions", j), e)
+			}
+		}
+	}
+	for i := range s.Tolerations {
+		t, path := &s.Tolerations[i], at(base+".tolerations", i)
+		fallback(&t.Operator, OpEqual)
+		switch {
+		case t.Operator != OpEqual && t.Operator != OpExists:
+			d.fail(path+".operator", "must be Equal or Exists")
+		case t.Operator == OpExists && t.Value != "":
+			d.fail(path+".value", "must be empty with the operator Exists")
+		case t.Operator == OpEqual && t.Key == "":
+			d.fail(path+".operator", "must be Exists without a key")
+		}
+		if t.Key != "" {
+			d.labelName(path+".key", t.Key)
+		}
+		d.labelValue(path+".value", t.Value)
+		if t.Effect != "" && t.Effect != NoSchedule && t.Effect != NoExecute {
+			d.fail(path+".effect", "must be NoSchedule or NoExecute")
+		}
+		if t.TolerationSeconds != nil && t.Effect != NoExecute {
+			d.fail(path+".tolerationSeconds", "only has effect with NoExecute")
+		}
+	}
+}
+
+func (d *decoder) expression(path string, e NodeExpression) {
+	d.labelName(path+".key", e.Key)
+	switch e.Operator {
+	case OpIn, OpNotIn:
+		if len(e.Values) == 0 {
+			d.fail(path+".values", "is required with the operator %s", e.Operator)
+		}
+	case OpExists, OpDoesNotExist:
+		if len(e.Values) > 0 {
+			d.fail(path+".values", "must be empty with the operator %s", e.Operator)
+		}
+	default:
+		d.fail(path+".operator", "must be In, NotIn, Exists or DoesNotExist")
 	}
 }
 

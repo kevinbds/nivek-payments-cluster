@@ -24,7 +24,22 @@ const (
 	// AnnotationIdleSeconds stops a scale-to-zero Deployment that long after
 	// the last request to start it. Without it the pods stay.
 	AnnotationIdleSeconds = annotationPrefix + "idle-seconds"
+	// AnnotationEgress, on the pod template, lists the only services that the
+	// pod may connect to, as service:port with spaces between them. On another
+	// cluster this is a NetworkPolicy. A pod without it reaches everything on
+	// this device and nothing on one that joined.
+	AnnotationEgress = annotationPrefix + "egress"
 )
+
+// TaintGuest is on every device that joined. A pod only goes there when its
+// manifest tolerates it, because the device may belong to anybody.
+const TaintGuest = annotationPrefix + "guest"
+
+// TaintUnreachable is on a node that stopped answering, as in Kubernetes.
+const TaintUnreachable = "node.kubernetes.io/unreachable"
+
+// LabelHostname is on every node, with its name.
+const LabelHostname = "kubernetes.io/hostname"
 
 // MetricConsumerPending counts the messages of a JetStream consumer that were
 // not acknowledged yet, waiting or in progress.
@@ -143,10 +158,73 @@ type TemplateMetadata struct {
 
 // PodSpec has exactly one container.
 type PodSpec struct {
-	TerminationGracePeriodSeconds *int        `json:"terminationGracePeriodSeconds,omitempty"`
-	RestartPolicy                 string      `json:"restartPolicy,omitempty"`
-	Containers                    []Container `json:"containers"`
-	Volumes                       []Volume    `json:"volumes,omitempty"`
+	TerminationGracePeriodSeconds *int              `json:"terminationGracePeriodSeconds,omitempty"`
+	RestartPolicy                 string            `json:"restartPolicy,omitempty"`
+	NodeSelector                  map[string]string `json:"nodeSelector,omitempty"`
+	Affinity                      *Affinity         `json:"affinity,omitempty"`
+	Tolerations                   []Toleration      `json:"tolerations,omitempty"`
+	Containers                    []Container       `json:"containers"`
+	Volumes                       []Volume          `json:"volumes,omitempty"`
+}
+
+// Affinity only knows nodes.
+type Affinity struct {
+	NodeAffinity *NodeAffinity `json:"nodeAffinity,omitempty"`
+}
+
+// NodeAffinity is a preference: the pod goes elsewhere when it cannot have it.
+// What it requires is said with NodeSelector.
+type NodeAffinity struct {
+	Preferred []PreferredNode `json:"preferredDuringSchedulingIgnoredDuringExecution,omitempty"`
+}
+
+// PreferredNode adds its weight to the nodes that match.
+type PreferredNode struct {
+	Weight     int      `json:"weight"`
+	Preference NodeTerm `json:"preference"`
+}
+
+// NodeTerm matches a node when all its expressions do.
+type NodeTerm struct {
+	MatchExpressions []NodeExpression `json:"matchExpressions"`
+}
+
+// NodeExpression is about one label of a node.
+type NodeExpression struct {
+	Key      string   `json:"key"`
+	Operator string   `json:"operator"`
+	Values   []string `json:"values,omitempty"`
+}
+
+// Operators of an expression and of a toleration.
+const (
+	OpIn           = "In"
+	OpNotIn        = "NotIn"
+	OpExists       = "Exists"
+	OpDoesNotExist = "DoesNotExist"
+	OpEqual        = "Equal"
+)
+
+// Effects of a taint.
+const (
+	NoSchedule = "NoSchedule"
+	NoExecute  = "NoExecute"
+)
+
+// Taint keeps pods away from a node. Only the control plane sets them.
+type Taint struct {
+	Key    string `json:"key"`
+	Value  string `json:"value,omitempty"`
+	Effect string `json:"effect"`
+}
+
+// Toleration lets a pod be where a taint is. An empty effect or key means all.
+type Toleration struct {
+	Key               string `json:"key,omitempty"`
+	Operator          string `json:"operator,omitempty"`
+	Value             string `json:"value,omitempty"`
+	Effect            string `json:"effect,omitempty"`
+	TolerationSeconds *int   `json:"tolerationSeconds,omitempty"`
 }
 
 // Container is the program of the pod.

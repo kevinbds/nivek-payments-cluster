@@ -10,6 +10,8 @@
 //	RESTART_BACKOFF        first delay of a container that keeps ending, default 10s
 //	RESTART_BACKOFF_MAX    longest delay, default 5m
 //	AUTOSCALER_PERIOD      time between two readings of the queue, default 5s
+//	NODE_MONITOR_GRACE_PERIOD      silence after which a joined device is NotReady, default 50s
+//	DEFAULT_UNREACHABLE_TOLERATION how long its pods stay after that, default 5m
 //	NATS_MONITOR_URL       monitoring endpoint of the queue, default http://nats:8080
 //	CONTROL_PLANE_PORT     port of the API, default 8080
 //
@@ -117,6 +119,7 @@ func configuration() (cfg controller.Config, port int, err error) {
 	cfg = controller.Config{
 		MemoryBudget: int64(number("CLUSTER_MEMORY_MIB", 2560, 1<<20)) << 20, AutoscalerPeriod: duration("AUTOSCALER_PERIOD"),
 		RestartBackoff: duration("RESTART_BACKOFF"), RestartBackoffMax: duration("RESTART_BACKOFF_MAX"),
+		NodeMonitorGracePeriod: duration("NODE_MONITOR_GRACE_PERIOD"), UnreachableToleration: duration("DEFAULT_UNREACHABLE_TOLERATION"),
 	}
 	port = number("CONTROL_PLANE_PORT", platform.PortHTTP, 65_535)
 	return cfg, port, err

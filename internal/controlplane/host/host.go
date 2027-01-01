@@ -20,6 +20,8 @@ type Spec struct {
 	MemoryMiB int64             `json:"memoryMiB"`
 	Volume    *Volume           `json:"volume,omitempty"`
 	Labels    map[string]string `json:"labels"`
+	Node      string            `json:"node,omitempty"`  // the device that joined where it runs
+	Egress    []string          `json:"egress,omitzero"` // nil sets no limit on this device
 	// Services are the names the pod may dial. The browser kernel resolves
 	// names when they are used and does not need them.
 	Services []string `json:"-"`
@@ -34,12 +36,16 @@ type Volume struct {
 // EventType says what an Event is about.
 type EventType string
 
-// Types of events, the ones of PodEvent in docs/contracts.md.
+// Types of events, the ones of PodEvent and NodeEvent in docs/contracts.md.
 const (
 	Started EventType = "started"
 	Exited  EventType = "exited"
 	Log     EventType = "log"
 	Usage   EventType = "usage"
+
+	NodeJoined EventType = "joined"
+	NodeAlive  EventType = "alive"
+	NodeLeft   EventType = "left"
 )
 
 // Reasons of an exit.
@@ -50,7 +56,8 @@ const (
 	Killed    = "Killed"
 )
 
-// Event is the PodEvent of docs/contracts.md. At is in milliseconds.
+// Event is the PodEvent of docs/contracts.md or, with Node instead of Pod, the
+// NodeEvent. At is in milliseconds.
 type Event struct {
 	Pod         string    `json:"pod"`
 	Type        EventType `json:"type"`
@@ -60,6 +67,10 @@ type Event struct {
 	Stream      string    `json:"stream"`
 	Line        string    `json:"line"`
 	MemoryBytes int64     `json:"memoryBytes"`
+
+	Node      string            `json:"node"`
+	Labels    map[string]string `json:"labels"`
+	MemoryMiB int64             `json:"memoryMiB"`
 }
 
 // Time is when the event happened.
@@ -68,7 +79,8 @@ func (e Event) Time() time.Time { return time.UnixMilli(e.At) }
 // Host creates and kills pods. A host never restarts anything by itself.
 type Host interface {
 	// Watch starts to deliver events, in order. emit must not block. Call it
-	// once, before anything else.
+	// once, before anything else. A device that is there already joins again,
+	// with the time of the first time.
 	Watch(emit func(Event))
 	// Create returns when the pod exists. After an error it does not exist, and
 	// no event tells about it. The name of a pod is free again after its exited

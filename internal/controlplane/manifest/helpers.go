@@ -1,6 +1,7 @@
 package manifest
 
 import (
+	"slices"
 	"strconv"
 	"strings"
 	"time"
@@ -58,6 +59,87 @@ func (t *PodTemplate) Claim() string {
 		return ""
 	}
 	return t.Spec.Volumes[0].PersistentVolumeClaim.ClaimName
+}
+
+// Egress is what the pods may connect to, as service:port. It is nil without
+// the annotation, which is not the same as an empty list.
+func (t *PodTemplate) Egress() []string {
+	v, ok := t.Metadata.Annotations[AnnotationEgress]
+	if !ok {
+		return nil
+	}
+	return append([]string{}, strings.Fields(v)...)
+}
+
+// Matches tells whether a node with these labels satisfies the term.
+func (t *NodeTerm) Matches(labels map[string]string) bool {
+	return !slices.ContainsFunc(t.MatchExpressions, func(e NodeExpression) bool {
+		v, ok := labels[e.Key]
+		switch e.Operator {
+		case OpIn:
+			return !ok || !slices.Contains(e.Values, v)
+		case OpNotIn:
+			return ok && slices.Contains(e.Values, v)
+		case OpExists:
+			return !ok
+		default:
+			return ok
+		}
+	})
+}
+
+// Preference adds up the weights of the terms that a node satisfies.
+func (s *PodSpec) Preference(labels map[string]string) int {
+	sum := 0
+	if s.Affinity != nil && s.Affinity.NodeAffinity != nil {
+		for _, p := range s.Affinity.NodeAffinity.Preferred {
+			if p.Preference.Matches(labels) {
+				sum += p.Weight
+			}
+		}
+	}
+	return sum
+}
+
+// Tolerates tells whether the toleration covers the taint.
+func (t Toleration) Tolerates(taint Taint) bool {
+	return (t.Effect == "" || t.Effect == taint.Effect) &&
+		(t.Key == "" || t.Key == taint.Key) &&
+		(t.Operator == OpExists || t.Value == taint.Value)
+}
+
+// Untolerated returns the first taint that keeps new pods away, or nil.
+func (s *PodSpec) Untolerated(taints []Taint) *Taint {
+	for i, taint := range taints {
+		if !slices.ContainsFunc(s.Tolerations, func(t Toleration) bool { return t.Tolerates(taint) }) {
+			return &taints[i]
+		}
+	}
+	return nil
+}
+
+// ToleratesFor is how long a pod stays on a node after it got a NoExecute
+// taint: the shortest time among the tolerations that cover it. always means
+// that none of them has a limit, and fallback is for a pod that says nothing.
+func (s *PodSpec) ToleratesFor(taint Taint, fallback time.Duration) (limit time.Duration, always bool) {
+	covered := false
+	always = true
+	for _, t := range s.Tolerations {
+		if !t.Tolerates(taint) {
+			continue
+		}
+		covered = true
+		if t.TolerationSeconds == nil {
+			continue
+		}
+		if d := max(0, time.Duration(*t.TolerationSeconds)*time.Second); always || d < limit {
+			limit, always = d, false
+		}
+	}
+	if !covered {
+		return fallback, false
+	}
+	return limit, always
 }
 
 // ResolvePort turns the name of a container port into its number.
