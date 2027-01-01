@@ -72,7 +72,11 @@ export class Mux {
   readonly #send: MuxOptions['send'];
   readonly #control: MuxOptions['control'];
   readonly #links = new Map<number, Link>();
-  readonly #names = new Map<string, number>();
+  /**
+   * By who opened them here. Two pods of one device may talk to each other: their connection goes out and
+   * comes back through the same channel, with one name.
+   */
+  readonly #names = { ours: new Map<string, number>(), theirs: new Map<string, number>() };
   #next: number;
   /** The last connection that the other side opened. Numbers only grow, so a late frame is told from a made up one. */
   #theirs: number;
@@ -121,15 +125,17 @@ export class Mux {
     if (number === 0 || !known) throw new Violation(`a frame for connection ${number}, which nobody opened`);
   }
 
-  /** One side of the connection is dead. What it had sent may still be on its way to here. */
-  end(name: string): void {
-    const number = this.#names.get(name);
-    if (number !== undefined) setTimeout(() => this.#release(number), LINGER);
+  /** The side of the connection that this pod does not hold is dead. What it had sent may still be on its way to here. */
+  end(owner: string, name: string): void {
+    for (const names of [this.#names.ours, this.#names.theirs]) {
+      const number = names.get(name);
+      if (number !== undefined && this.#links.get(number)?.owner === owner) this.#releaseLater(number);
+    }
   }
 
   /** The same for everything that a pod had open. */
   endAll(owner: string): void {
-    for (const [name, number] of this.#names) if (this.#links.get(number)?.owner === owner) this.end(name);
+    for (const [number, link] of this.#links) if (link.owner === owner) this.#releaseLater(number);
   }
 
   close(): void {
@@ -140,15 +146,19 @@ export class Mux {
   #hold(number: number, port: MessagePort, { pod, id }: Control, ours: boolean): void {
     if (pod === undefined || id === undefined) throw new Error('a connection without a pod or a name');
     this.#links.set(number, { port, owner: pod, name: id, ours, accepted: false, finished: false, out: 0, in: 0 });
-    this.#names.set(id, number);
+    (ours ? this.#names.ours : this.#names.theirs).set(id, number);
     port.onmessage = ({ data }: MessageEvent<Frame>) => this.#forward(number, data);
+  }
+
+  #releaseLater(number: number): void {
+    setTimeout(() => this.#release(number), LINGER);
   }
 
   #release(number: number): void {
     const link = this.#links.get(number);
     if (!link) return;
     this.#links.delete(number);
-    this.#names.delete(link.name);
+    (link.ours ? this.#names.ours : this.#names.theirs).delete(link.name);
     link.port.onmessage = null;
     link.port.close();
   }
@@ -186,7 +196,7 @@ export class Mux {
     if (number <= this.#theirs || number % 2 === this.#next % 2) throw new Violation(`connection ${number} opened out of turn`);
     if (this.#links.size >= MAX_LINKS) throw new Violation(`more than ${MAX_LINKS} connections`);
     const { pod, id } = m;
-    if (typeof pod !== 'string' || typeof id !== 'string' || this.#names.has(id)) throw new Violation('a connection without a pod or a name of its own');
+    if (typeof pod !== 'string' || typeof id !== 'string' || this.#names.theirs.has(id)) throw new Violation('a connection without a pod or a name of its own');
     this.#theirs = number;
     const { port1, port2 } = new MessageChannel();
     this.#hold(number, port1, { t: '', pod, id }, false);

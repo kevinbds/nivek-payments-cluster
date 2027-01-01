@@ -143,12 +143,12 @@ export class Kubelet extends EventTarget {
     const pod = this.#pods.get(uid);
     if (!pod) return void via?.close();
     if (t === 'kill') return this.#end(uid);
-    this.#post(pod, understand(m, via));
+    this.#post(uid, pod, understand(m, via));
   }
 
-  #post({ worker }: Running, m: KernelToPod): void {
+  #post(uid: string, { worker }: Running, m: KernelToPod): void {
     worker?.postMessage(m, m.t === 'conn' ? [m.via] : []);
-    if (m.t === 'reset') this.#mux.end(m.id);
+    if (m.t === 'reset') this.#mux.end(uid, m.id);
   }
 
   async #boot(uid: string, text: unknown, image: unknown): Promise<void> {

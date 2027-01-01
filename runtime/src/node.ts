@@ -149,7 +149,7 @@ export class RemoteNode {
         return;
       case 'reset':
         this.#mux.tell({ t: 'reset', pod: uid, id: m.id });
-        return this.#mux.end(m.id);
+        return this.#mux.end(uid, m.id);
       case 'stop':
         return this.#mux.tell({ t: 'stop', pod: uid });
       default:
