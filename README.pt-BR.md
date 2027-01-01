@@ -95,7 +95,7 @@ resposta do `cluster.fetch`: uma resposta grande segura o serviço que a envia a
 ```sh
 go test -race ./...        # serviços, plano de controle, lake e telemetria, no Linux
 npm run test:runtime       # o runtime do navegador, no Node
-npm run test:wasm          # a camada de rede e o multiverso, compilados para WebAssembly
+npm run test:wasm          # a camada de rede, o host e o multiverso, compilados para WebAssembly
 npm run test:members       # três filas em WebAssembly, cada uma num processo, com os líderes derrubados
 npm run test:images        # depois do npm run build: Postgres, DuckDB e o modelo de fraude, no Node e no Chromium
 npm run test:browser       # depois do npm run build: pods, quedas, volumes, um pagamento e um segundo aparelho que morre, no Chromium
